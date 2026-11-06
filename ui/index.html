@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="night">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Lira Clean, grupos de conversa entre pares com visual ASCII.">
+  <title>Lira Clean — Grupos</title>
+  <link rel="icon" href="/assets/lira.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/room.css">
+  <script src="/room.js" type="module"></script>
+</head>
+<body>
+  <a class="skip" href="#chat">Pular para a conversa</a>
+  <div class="shell">
+    <main class="workspace">
+      <nav class="group-rail" aria-label="Grupos">
+        <button class="brand" id="friends-home" type="button" aria-label="Amizades do Lira" title="Amizades">
+          <img src="/assets/lira.svg" width="42" height="42" alt="">
+        </button>
+        <ul id="groups" aria-label="Grupos abertos"></ul>
+        <div class="rail-actions">
+          <button class="group-bubble group-action" id="create-group" type="button" aria-label="Criar grupo" title="Criar grupo" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+          </button>
+          <button class="group-bubble group-action" id="join-group" type="button" aria-label="Entrar com código" title="Entrar com código" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13 4h7v16h-7M4 12h11m-4-4 4 4-4 4"></path></svg>
+          </button>
+        </div>
+        <div id="profile-rail"></div>
+      </nav>
+
+      <aside class="sidebar" id="group-panel" aria-label="Painel do grupo">
+        <header class="group-header">
+          <h2 id="active-group-name">Abrindo grupo…</h2>
+        </header>
+        <div class="sidebar-body">
+          <nav class="channel-nav" aria-label="Canais do grupo">
+            <div class="channel-heading">
+              <p class="label">Canais de texto</p>
+              <button class="quiet-button channel-add" id="create-channel" type="button" aria-label="Criar canal" title="Criar canal" aria-controls="channel-form" aria-expanded="false" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+              </button>
+            </div>
+            <ul id="channels" class="channel-list"></ul>
+            <form id="channel-form" hidden>
+              <label for="channel-code">Nome do canal</label>
+              <input id="channel-code" autocomplete="off" autocapitalize="none" maxlength="32" placeholder="Ex. jogos" required>
+              <p id="channel-error" role="status"></p>
+              <button class="primary-button" id="save-channel" type="submit">Adicionar</button>
+            </form>
+          </nav>
+          <div class="group-meta">
+            <span class="label">Código público</span>
+            <code id="room-code">—</code>
+            <button class="quiet-button" id="copy-group" type="button" disabled>Copiar código</button>
+            <p id="group-status" role="status"></p>
+          </div>
+          <details id="connection">
+            <summary>Conexão P2P</summary>
+            <p id="discovery">Aguardando dados do nó local.</p>
+            <p>Entre com o mesmo código de grupo em ambos os nós.</p>
+            <div id="addresses"></div>
+            <p id="copy-status" role="status"></p>
+          </details>
+        </div>
+        <div class="sidebar-body" id="friends-panel" hidden>
+          <p id="friends-empty" class="label">Abra um grupo e selecione uma pessoa para enviar um convite.</p>
+          <div id="friend-lists"></div>
+          <p id="friends-status" role="status"></p>
+        </div>
+        <div id="profile-slot"></div>
+      </aside>
+
+      <section class="chat" id="chat" tabindex="-1" aria-labelledby="chat-title">
+        <header class="chat-header">
+          <div class="chat-heading">
+            <h1 id="chat-title"><span id="conversation-marker" aria-hidden="true">#</span> <span id="active-channel-name">geral</span></h1>
+            <p class="label" id="friend-bio" hidden></p>
+          </div>
+          <div class="chat-header-actions">
+            <button class="quiet-button panel-toggle" id="toggle-group-panel" type="button" aria-label="Painel do grupo" title="Painel do grupo" aria-controls="group-panel" aria-expanded="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 5h18v14H3zM10 5v14"></path></svg>
+            </button>
+            <button class="quiet-button panel-toggle" id="toggle-users-panel" type="button" aria-label="Usuários do grupo" title="Usuários do grupo" aria-controls="users-panel" aria-expanded="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M12 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm-6 8v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2M4 13l-2 3m18-3 2 3"></path></svg>
+            </button>
+            <button class="theme-button" id="theme" type="button" aria-label="Tema Noite. Alternar para Dia.">
+              <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M20 15a8 8 0 0 1-11-11 8.5 8.5 0 1 0 11 11Z" data-icon="night"></path>
+                <path d="M9 9h6v6H9zM12 2v4m0 12v4M2 12h4m12 0h4M4 4l3 3m10 10 3 3M4 20l3-3M17 7l3-3" data-icon="day" hidden></path>
+                <path d="M12 22V10m0 6C4 16 3 12 3 7c5 0 9 1 9 9Zm0-4c0-7 4-10 9-10 0 6-3 10-9 10Z" data-icon="nature" hidden></path>
+              </svg>
+            </button>
+          </div>
+        </header>
+        <section class="call-bar" id="call-bar" aria-label="Chamada do grupo">
+          <div class="call-actions">
+            <button id="call-enter" class="quiet-button" type="button" disabled>Entrar na chamada</button>
+            <button id="call-mic" class="quiet-button" type="button" hidden>Silenciar</button>
+            <button id="call-screen" class="quiet-button" type="button" hidden>Compartilhar tela</button>
+            <button id="call-audio" class="quiet-button" type="button" hidden>Ouvir chamada</button>
+            <button id="call-leave" class="quiet-button call-leave" type="button" hidden>Sair da chamada</button>
+          </div>
+          <p id="call-status" role="status">Chamada de voz do grupo</p>
+        </section>
+        <div id="call-media" hidden></div>
+        <div id="call-stage" class="call-stage" role="region" tabindex="0" aria-label="Telas compartilhadas" hidden></div>
+        <div class="chat-scroll" id="chat-scroll" tabindex="0" role="region" aria-label="Histórico da conversa">
+          <div class="chat-empty" id="chat-empty">
+            <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M7 9h34v24H22l-9 7v-7H7zM14 19h20m-20 6h13"></path>
+            </svg>
+            <p id="empty-title">Ainda sem mensagens</p>
+            <p id="empty-copy">Dê um oi para começar a conversa.</p>
+          </div>
+          <div id="chat-log" role="log" aria-label="Mensagens em geral"><ol id="messages"></ol></div>
+        </div>
+        <form id="composer" class="composer">
+          <label id="draft-label" for="draft" class="sr-only">Mensagem para geral</label>
+          <div class="compose-line">
+            <input id="draft" autocomplete="off" placeholder="Mensagem em #geral" disabled>
+            <button id="send" type="submit" disabled aria-label="Enviar mensagem" title="Enviar mensagem">
+              <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m3 4 18 8-18 8 4-8-4-8Zm4 8h13"></path></svg>
+            </button>
+          </div>
+          <div class="compose-footer"><p id="compose-status" role="status">Conectando…</p><output id="draft-count" for="draft" aria-live="off" aria-label="Caracteres digitados">0/500</output></div>
+        </form>
+      </section>
+      <aside class="sidebar users-panel" id="users-panel" aria-labelledby="users-title" tabindex="-1">
+        <header class="group-header">
+          <h2 id="users-title">Usuários</h2>
+        </header>
+        <div class="sidebar-body">
+          <section class="presence" aria-labelledby="presence-title">
+            <div class="presence-heading">
+              <h2 id="presence-title">No grupo</h2>
+              <span id="member-count" class="label">—</span>
+            </div>
+            <p id="presence-empty">Aguardando o nó local.</p>
+            <ul id="members" aria-label="Pessoas no grupo" hidden></ul>
+          </section>
+        </div>
+      </aside>
+      <div class="profile" id="profile-dock">
+        <button class="profile-button" id="settings-open" type="button" title="Configurações" disabled>
+          <span class="avatar" id="local-avatar" aria-hidden="true">·</span>
+          <strong class="profile-info" id="local-name">Perfil local</strong>
+          <span class="sr-only">Configurações do meu perfil</span>
+          <span class="profile-symbol" aria-hidden="true">⚙</span>
+        </button>
+        <p class="node-status" id="node-status" role="status" data-state="loading"><span class="signal"></span><span id="node-label">Conectando ao nó…</span></p>
+      </div>
+    </main>
+
+    <dialog id="group-dialog" aria-labelledby="group-dialog-title">
+      <form id="group-form">
+        <h2 id="group-dialog-title">Criar grupo</h2>
+        <p>Qualquer pessoa com o código pode entrar pela rede P2P.</p>
+        <label id="group-name-field" for="group-name">Nome do grupo
+          <input id="group-name" autocomplete="off" maxlength="48" placeholder="Ex. Mesa de jogos">
+        </label>
+        <label for="group-code">Código do grupo
+          <input id="group-code" autocomplete="off" autocapitalize="none" maxlength="32" pattern="[a-z0-9\-]{1,32}" required aria-describedby="group-code-hint">
+        </label>
+        <p id="group-code-hint">Use letras minúsculas, números e hífens.</p>
+        <p id="group-error" role="status"></p>
+        <div class="dialog-actions">
+          <button class="quiet-button" id="cancel-group" type="button">Cancelar</button>
+          <button class="primary-button" id="save-group" type="submit">Criar grupo</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="person-dialog" aria-labelledby="person-title">
+      <div class="social-dialog">
+        <h2 id="person-title">Usuário</h2>
+        <p id="person-status" role="status"></p>
+        <div class="dialog-actions">
+          <button class="quiet-button" id="person-close" type="button">Fechar</button>
+          <button class="primary-button" id="person-invite" type="button">Enviar solicitação de amizade</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="settings-dialog" aria-labelledby="settings-title">
+      <form id="settings-form">
+        <h2 id="settings-title">Meu perfil</h2>
+        <fieldset>
+          <legend>Identidade</legend>
+          <label class="settings-field">Nickname <input name="nickname" maxlength="24" required autocomplete="off"></label>
+          <label class="settings-field">Descrição <textarea name="bio" maxlength="160" rows="2"></textarea></label>
+        </fieldset>
+        <fieldset>
+          <legend>Áudio e voz</legend>
+          <label class="settings-field">Entrada de áudio <select name="input"></select></label>
+          <label class="settings-field">Saída de áudio <select name="output" aria-describedby="output-hint"></select></label>
+          <p class="label" id="output-hint"></p>
+          <div class="settings-devices">
+            <button class="quiet-button" id="settings-devices" type="button">Atualizar dispositivos</button>
+            <button class="quiet-button" id="settings-output-picker" type="button" hidden>Permitir outra saída</button>
+          </div>
+          <label class="settings-field settings-range" for="settings-volume">Volume de saída <span id="level-volume">100%</span></label>
+          <input id="settings-volume" name="volume" type="range" min="0" max="200" step="1">
+          <label class="settings-field settings-range" for="settings-microphone">Ganho do microfone <span id="level-microphone">100%</span></label>
+          <input id="settings-microphone" name="microphone" type="range" min="0" max="200" step="1">
+          <label class="settings-check"><input name="sounds" type="checkbox"> Efeitos sonoros do Lira</label>
+          <label class="settings-check"><input name="noise" type="checkbox"> Supressão de ruído · RNNoise</label>
+          <label class="settings-check"><input name="echo" type="checkbox"> Cancelamento de eco</label>
+          <label class="settings-check"><input name="attenuation" type="checkbox"> Atenuação enquanto eu falo</label>
+          <p class="label">A atenuação reduz o áudio recebido no Lira enquanto seu microfone detecta voz. Entrada, supressão e eco são aplicados ao abrir o microfone.</p>
+        </fieldset>
+        <p id="settings-status" role="status"></p>
+        <div class="dialog-actions">
+          <button class="quiet-button" id="settings-close" type="button">Cancelar</button>
+          <button class="primary-button" id="settings-save" type="submit">Salvar configurações</button>
+        </div>
+      </form>
+    </dialog>
+
+    <noscript><p class="notice">Ative o JavaScript para usar o chat e ver a presença do grupo.</p></noscript>
+  </div>
+</body>
+</html>

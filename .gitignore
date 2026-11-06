@@ -1,0 +1,8 @@
+/target/
+/.toolchain/
+/node_modules/
+/test-results/
+/playwright-report/
+/.lira-data/
+/dist/
+/debug.log

@@ -1,0 +1,22 @@
+[graph]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2024-0436", reason = "paste é uma macro transitiva usada pelo netlink-packet-core no build Linux. O aviso é de manutenção, sem vulnerabilidade reportada nem atualização compatível." },
+]
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[licenses.private]
+ignore = true
+

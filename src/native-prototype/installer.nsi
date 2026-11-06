@@ -1,0 +1,67 @@
+Unicode true
+!include "MUI2.nsh"
+
+!ifdef NATIVE_APP
+  !define APP_NAME "Lira Clean Nativo"
+  !define APP_EXE "lira-native.exe"
+  !define APP_SETUP "Lira-Clean-Nativo-Windows-x64-Setup.exe"
+  !define APP_FOLDER "lira-clean-native"
+  !define APP_REGISTRY "LiraCleanNative"
+!else
+  !define APP_NAME "Lira Nativo - Prototipo"
+  !define APP_EXE "lira-native-prototype.exe"
+  !define APP_SETUP "Lira-Nativo-Prototipo-Windows-x64-Setup.exe"
+  !define APP_FOLDER "lira-native-prototype"
+  !define APP_REGISTRY "LiraNativePrototype"
+!endif
+
+Name "${APP_NAME}"
+OutFile "${ROOT}\dist\${APP_SETUP}"
+InstallDir "$LOCALAPPDATA\Programs\${APP_FOLDER}"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+
+!define MUI_ICON "${ROOT}\desktop\lira.ico"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_REGISTRY}"
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "PortugueseBR"
+
+Section
+  SetShellVarContext current
+  SetOutPath "$INSTDIR"
+  File "${ROOT}\target\native-prototype\release\${APP_EXE}"
+  File "${ROOT}\target\native-prototype\windows-runtime\vcruntime140.dll"
+  File "${ROOT}\target\native-prototype\windows-notices\Dependencias-Rust.txt"
+  !ifdef NATIVE_APP
+    File "${ROOT}\desktop\lira.ico"
+    File "${ROOT}\ui\assets\Martian-OFL.txt"
+    File "${ROOT}\ui\assets\Pixelify-OFL.txt"
+    CreateShortCut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\lira.ico"
+    CreateShortCut "$SMPROGRAMS\${APP_NAME} - Duas contas.lnk" "$INSTDIR\${APP_EXE}" "--duas-contas" "$INSTDIR\lira.ico"
+  !else
+    CreateShortCut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+  !endif
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "0.1.0"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
+SectionEnd
+
+Section "Uninstall"
+  SetShellVarContext current
+  Delete "$SMPROGRAMS\${APP_NAME}.lnk"
+  !ifdef NATIVE_APP
+    Delete "$SMPROGRAMS\${APP_NAME} - Duas contas.lnk"
+    Delete "$INSTDIR\lira.ico"
+    Delete "$INSTDIR\Martian-OFL.txt"
+    Delete "$INSTDIR\Pixelify-OFL.txt"
+  !endif
+  Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\vcruntime140.dll"
+  Delete "$INSTDIR\Dependencias-Rust.txt"
+  Delete "$INSTDIR\Uninstall.exe"
+  DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  RMDir "$INSTDIR"
+SectionEnd

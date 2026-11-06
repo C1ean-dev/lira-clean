@@ -1,0 +1,89 @@
+{
+  "name": "lira-clean",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node --check ui/room.js && node --check ui/call.js && node --check ui/rtc.js && node --check ui/settings.js && node --check ui/audio.js && node --check ui/assets/rnnoise-worklet.js && node --check desktop/main.cjs && node --check desktop/picker-preload.cjs && node --check desktop/picker.js && node --check scripts/windows-resources.cjs",
+    "test": "playwright test",
+    "desktop": "electron .",
+    "test:desktop": "node --test tests/desktop.smoke.cjs",
+    "test:native-lira": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-lira.e2e.ps1",
+    "test:native-prototype": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-prototype.e2e.ps1",
+    "dist:win": "install-electron && cargo build --release --locked && node scripts/windows-resources.cjs && electron-builder --win nsis --x64"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "@playwright/test": "1.64.1",
+    "electron": "45.2.3",
+    "electron-builder": "26.18.0"
+  },
+  "version": "0.1.2",
+  "productName": "Lira Clean",
+  "description": "Chat, chamadas e amizades entre pares com visual ASCII",
+  "author": "Lira Clean",
+  "main": "desktop/main.cjs",
+  "build": {
+    "appId": "com.lira.clean",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "desktop/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "target/release/lira-clean.exe",
+        "to": "node/lira-clean.exe"
+      },
+      {
+        "from": "target/windows-runtime/vcruntime140.dll",
+        "to": "node/vcruntime140.dll"
+      },
+      {
+        "from": "target/windows-notices",
+        "to": "licenses"
+      },
+      {
+        "from": "ui/assets",
+        "to": "licenses",
+        "filter": [
+          "*LICENSE*.txt",
+          "*COPYING*.txt",
+          "*-OFL.txt"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "desktop/lira.ico",
+      "electronLanguages": [
+        "en-US",
+        "pt-BR"
+      ],
+      "target": [
+        "nsis"
+      ],
+      "forceCodeSigning": false
+    },
+    "nsis": {
+      "include": "scripts/installer.nsh",
+      "differentialPackage": false,
+      "artifactName": "Lira-Clean-${version}-Windows-${arch}-Setup.${ext}",
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": false,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Lira Clean",
+      "installerLanguages": [
+        "pt_BR"
+      ]
+    },
+    "electronDist": "node_modules/electron/dist"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "overrides": {
+    "minimatch@>=7.0.0 <=11.0.0": "11.0.5"
+  }
+}
