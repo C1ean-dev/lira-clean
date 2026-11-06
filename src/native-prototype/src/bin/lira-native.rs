@@ -241,6 +241,20 @@ fn main() -> Result<(), ErrorBox> {
     Ok(())
 }
 
+fn window_icon() -> Option<egui::IconData> {
+    let ico = include_bytes!("../../../../desktop/lira.ico");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let entries = ico.get(6..6 + count * 16)?;
+    let entry = entries
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .find(|entry| entry[0] == 48)?;
+    let len = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+    let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+    eframe::icon_data::from_png_bytes(ico.get(offset..offset.checked_add(len)?)?).ok()
+}
+
 fn run() -> Result<(), ErrorBox> {
     let mut options = Options::parse()?;
     if options.show_fixture {
@@ -266,10 +280,13 @@ fn run() -> Result<(), ErrorBox> {
         options.quiet,
     )?;
     let marker = if options.quiet { " [--muted]" } else { "" };
-    let title = format!("Lira - {}{marker}", snapshot.local.name);
+    let title = format!("Lira Clean Nativo — {}{marker}", snapshot.local.name);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 720.0])
         .with_min_inner_size([640.0, 530.0]);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     if options.local_pair || options.second {
         viewport = viewport
             .with_inner_size([660.0, 650.0])

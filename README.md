@@ -6,6 +6,8 @@ Aplicativo de desktop para conversar entre pares com uma interface ASCII. Cada i
 
 Execute **Lira-Clean-Nativo-Windows-x64-Setup.exe** da pasta **dist** e abra **Lira Clean Nativo** no menu Iniciar. Para testar Mika e Nara no mesmo PC, abra **Lira Clean Nativo - Duas contas** no menu Iniciar ou dê dois cliques em **abrir-lira-nativo.bat** na raiz do projeto. As duas contas têm perfis independentes e começam no mesmo grupo.
 
+Na janela nativa, a lira abre **Amizades**. As bolhas da esquerda alternam entre grupos, e os dois botões abaixo delas criam um grupo ou entram com um código. Abra **Usuários do grupo** pelo ícone no cabeçalho para mostrar os participantes na coluna de canais. O perfil fica no rodapé dessa coluna.
+
 A versão nativa usa Rust para a interface, a rede P2P e a mídia. As chamadas nativas funcionam entre instalações do Lira Clean Nativo. Em **Compartilhar tela**, escolha uma janela ou monitor. No Windows 11, **Compartilhar áudio da fonte** inclui o som do aplicativo da janela ou o som do sistema quando a fonte é um monitor. O microfone pode ficar silenciado durante a transmissão.
 
 Os dados da versão nativa ficam em **%APPDATA%/Lira Nativo**. Em dois computadores na mesma rede local, abra o mesmo grupo nas duas instalações. Para conectar por endereço, copie o endereço QUIC em **Conexão P2P** e passe-o ao outro executável com `--peer "<endereço>"`. Para compilar, empacotar ou validar a interface com duas contas em modo silencioso, consulte [Compilação e testes nativos](src/native-prototype/README.md).

@@ -8,7 +8,7 @@ node scripts/windows-resources.cjs src/native-prototype/Cargo.toml target/native
 makensis "/DROOT=$($PWD.Path)" /DNATIVE_APP src/native-prototype/installer.nsi
 ~~~
 
-Abra **dist/Lira-Clean-Nativo-Windows-x64-Setup.exe** para instalar por usuário. **abrir-lira-nativo.bat** usa o executável instalado ou a compilação local e abre Mika e Nara.
+Abra **dist/Lira-Clean-Nativo-Windows-x64-Setup.exe** para instalar por usuário. **abrir-lira-nativo.bat** abre Mika e Nara a partir da compilação local, com o executável instalado como alternativa. **abrir-prototipo-nativo.bat** abre a bancada de mídia descrita abaixo.
 
 Execute **npm run test:native-lira** em uma sessão gráfica do Windows para validar as duas contas da compilação local. O teste usa os controles da janela e verifica chat, perfil, grupos, canais, amizade, mensagem privada e chamada pela rede P2P. O sinal de teste é medido antes da saída física e as janelas mostram **[--muted]**.
 
