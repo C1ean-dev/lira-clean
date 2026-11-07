@@ -182,6 +182,9 @@ jobs:
         run: |
           cd dist
           sha256sum --check SHA256SUMS.txt
+          if gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GH_REPO/commits/v$VERSION" --jq .sha)" = "$RELEASE_SHA"
+          fi
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             test "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = true
             gh release upload "v$VERSION" ./* --clobber
