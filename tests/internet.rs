@@ -657,6 +657,23 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
         let task = tokio::spawn(node.run());
         join(&handle, invite.clone()).await;
         viewers.push((hub, handle, task, count, stop));
+        // Finish discovery before adding the next viewer. Starting 33 DHT joins at
+        // once measures a bootstrap storm rather than the media distribution tree.
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let viewer = snapshot(&viewers.last().unwrap().1, &invite.group_id()).await;
+                if viewer
+                    .members
+                    .iter()
+                    .any(|member| member.id == source_peer.to_string())
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| panic!("Viewer {index} did not discover the source: {error}"));
     }
     let publisher = tokio::spawn({
         let hub = source_hub.clone();
