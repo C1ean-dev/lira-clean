@@ -62,7 +62,7 @@ impl Tree {
         {
             // A reported failure applies to subsequent assignments too. Otherwise
             // recovering viewers take turns selecting the departed forwarder.
-            self.unavailable.insert(failed, time + 30);
+            self.unavailable.insert(failed, time + 10);
         }
         if peer == self.source {
             return None;
@@ -210,6 +210,7 @@ struct Track {
     children: Arc<Semaphore>,
     publisher: Option<(Invite, Tree)>,
     upstream: Option<watch::Sender<bool>>,
+    upstream_parent: Option<PeerId>,
     expires: u64,
     generation: u64,
 }
@@ -317,6 +318,8 @@ impl Hub {
                                 track.generation = generation;
                                 let mut parent_ticket = ticket.clone();
                                 parent_ticket.hops.pop();
+                                let parent: Hop = serde_json::from_slice(&parent_ticket.hops.last().ok_or_else(invalid)?.body).map_err(|_| invalid())?;
+                                track.upstream_parent = Some(parent.parent);
                                 Some((parent_ticket, track.packets.clone(), receive, generation))
                             } else { None };
                             (track.packets.subscribe(), child, upstream)
@@ -479,9 +482,17 @@ impl Hub {
                         inner.next_upstream = inner.next_upstream.wrapping_add(1);
                         let track = inner.tracks.entry(stream.clone()).or_insert_with(new_track);
                         track.expires = hop.expires;
+                        // A child can reconnect with an older signed ticket while
+                        // this viewer is recovering. Replace that shared upstream
+                        // when the source assigns us a different parent, rather
+                        // than retrying the old route and blaming the new parent.
+                        if track.upstream_parent != Some(hop.parent)
+                            && let Some(stop) = track.upstream.take()
+                        { stop.send_replace(true); }
                         let upstream = if track.upstream.is_none() {
                             let (stop, cancel) = watch::channel(false);
                             track.upstream = Some(stop);
+                            track.upstream_parent = Some(hop.parent);
                             track.generation = generation;
                             Some((track.packets.clone(), cancel, generation))
                         } else { None };
@@ -539,6 +550,7 @@ fn spawn_upstream(
             && track.generation == generation
         {
             track.upstream = None;
+            track.upstream_parent = None;
             let _ = packets.send(Arc::new(Vec::new()));
         }
     });
@@ -550,6 +562,7 @@ fn new_track() -> Track {
         children: Arc::new(Semaphore::new(3)),
         publisher: None,
         upstream: None,
+        upstream_parent: None,
         expires: now() + LEASE,
         generation: 0,
     }
