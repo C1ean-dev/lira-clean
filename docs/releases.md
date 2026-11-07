@@ -2,19 +2,19 @@
 
 ## Aprovar, testar, integrar e publicar
 
-`Native releases` inicia quando um mantenedor aprova um PR. Também atende PRs já integrados manualmente e pode ser reexecutado em Actions, informando o número do PR.
+`Native releases` inicia quando um mantenedor aprova um PR ou o integra manualmente. O merge manual de um mantenedor humano conta como aprovação, inclusive em PR próprio, permitindo o uso por quem mantém o repositório sozinho. O workflow também pode ser reexecutado em Actions, informando o número do PR.
 
-1. Confere uma aprovação de usuário com permissão `write`, `maintain` ou `admin`, para o head atual. Aprovação do autor, aprovação antiga, revisão dispensada e pedido de mudanças não autorizam a publicação.
+1. Confere uma aprovação de usuário com permissão `write`, `maintain` ou `admin`, para o head atual. Aprovação do autor, aprovação antiga, revisão dispensada e pedido de mudanças não autorizam a integração automática. Em um PR já integrado manualmente, confere a permissão do mantenedor humano que fez o merge; esse ato é sua aprovação explícita para testar e publicar. Um merge de bot não substitui uma revisão válida.
 2. Confere os pais do candidato de merge e executa `Quality gates` no commit exato: Rust em Windows/Linux, navegador, dependências e testes nativos de interface em modo silencioso.
-3. Confere novamente head, base e aprovação. Integra o PR com squash somente após os testes passarem. O conteúdo do merge precisa ter a mesma árvore Git testada; uma mudança concorrente interrompe a publicação e exige nova execução.
+3. Confere novamente head, base e aprovação. Se o PR ainda está aberto, integra com squash somente após os testes passarem. Se você já fez o merge manual, testa o commit integrado antes de publicar. O conteúdo do merge precisa ter a mesma árvore Git testada; uma mudança concorrente interrompe a publicação e exige nova execução.
 4. Calcula a próxima versão estável, compila o Nativo com essa versão, gera o instalador NSIS e `SHA256SUMS.txt`.
 5. Confere a aprovação mais uma vez. Cria a release como rascunho, envia todos os arquivos e só então a publica. Reexecutar o mesmo merge não cria uma segunda release.
 
 As credenciais de escrita ficam nos jobs de integração/publicação. Os jobs que compilam e executam código do PR recebem apenas leitura. Não há aprovação automática de PR nem publicação em resposta a um push direto na main.
 
-No plano atual deste repositório privado, o GitHub não disponibiliza proteção de branches. O workflow impõe as condições para suas próprias integrações e releases; ele não impede um administrador de fazer um push ou merge manual fora desse fluxo. Se houver um pedido de mudanças ou uma nova versão do PR, será necessária uma aprovação válida antes de publicar.
+No plano atual deste repositório privado, o GitHub não disponibiliza proteção de branches. O workflow impõe as condições para suas próprias integrações e releases; ele não impede um administrador de fazer um push ou merge manual fora desse fluxo. Um pedido de mudanças ou uma nova versão do PR bloqueia a integração automática até uma aprovação válida. O merge manual de um mantenedor continua sendo uma decisão explícita de integrar e publicar, sempre sujeita aos testes.
 
-PRs de forks são integrados por um mantenedor; o evento de fechamento executa os mesmos testes e a publicação, desde que a aprovação continue válida. Sem aprovação, o workflow encerra sem publicar.
+PRs de forks são integrados por um mantenedor; o evento de fechamento executa os mesmos testes e a publicação. Sem revisão válida ou merge manual de mantenedor, o workflow encerra sem publicar.
 
 ## Versões e instalador
 

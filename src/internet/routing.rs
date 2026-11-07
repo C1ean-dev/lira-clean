@@ -333,6 +333,7 @@ pub(crate) struct Routing {
     listeners: HashMap<PeerId, (ListenerId, std::time::Instant)>,
     attempts: HashMap<PeerId, usize>,
     queries: HashMap<kad::QueryId, PeerId>,
+    lookups: HashMap<PeerId, std::time::Instant>,
     direct_attempts: HashMap<PeerId, std::time::Instant>,
     pub advertised: bool,
 }
@@ -345,6 +346,7 @@ impl Routing {
             listeners: HashMap::new(),
             attempts: HashMap::new(),
             queries: HashMap::new(),
+            lookups: HashMap::new(),
             direct_attempts: HashMap::new(),
             advertised: false,
         }
@@ -454,7 +456,23 @@ impl Routing {
 
     pub fn lookup(&mut self, kad: &mut kad::Behaviour<kad::store::MemoryStore>, peer: PeerId) {
         use kad::store::RecordStore as _;
+        // A failed circuit can return immediately while a departed peer's signed
+        // contact is still valid. Avoid a lookup -> dial -> failure feedback loop
+        // that consumes the relay's quota and prevents healthy peers recovering.
+        if self
+            .lookups
+            .get(&peer)
+            .is_some_and(|started| started.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
         if self.queries.len() < 64 && !self.queries.values().any(|pending| *pending == peer) {
+            self.lookups
+                .retain(|_, started| started.elapsed() < Duration::from_secs(60));
+            if self.lookups.len() >= 256 {
+                return;
+            }
+            self.lookups.insert(peer, std::time::Instant::now());
             // Fetch current routes after a relay changes instead of returning
             // an older locally cached record for the entire contact lifetime.
             kad.store_mut().remove(&contact_key(peer));

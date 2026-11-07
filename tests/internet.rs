@@ -750,7 +750,12 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "Live did not recover after forwarder departure: {error}; before {before:?}; after {:?}",
+            viewers.iter().map(|(_, _, _, count, _)| count.load(Relaxed)).collect::<Vec<_>>()
+        )
+    });
     publisher.abort();
     source_task.abort();
     relay.abort();

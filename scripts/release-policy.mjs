@@ -19,6 +19,12 @@ export function nextVersion(releases, baseline = '0.1.0') {
 export async function approvedPull(github, repo, number) {
   const { data: pull } = await github.rest.pulls.get({ ...repo, pull_number: number })
   if (pull.base.ref !== 'main' || pull.draft || (!pull.merged && pull.state !== 'open')) return null
+  // A human maintainer's explicit merge is the approval path for solo owners,
+  // who cannot review their own PR. Bot merges still require a valid review.
+  if (pull.merged && pull.merged_by?.type === 'User') {
+    const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...repo, username: pull.merged_by.login })
+    if (['write', 'maintain', 'admin'].includes(data.permission)) return pull
+  }
   const reviews = await github.paginate(github.rest.pulls.listReviews, { ...repo, pull_number: number, per_page: 100 })
   const latest = new Map()
   for (const review of reviews) {

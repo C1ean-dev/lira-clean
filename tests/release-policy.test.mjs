@@ -29,6 +29,25 @@ test('a different head or base after testing blocks automatic integration', asyn
   await assert.rejects(integrate({ ...f.args, number: 7, head: 'head', base: 'old' }))
   assert.equal(f.merged(), false)
 })
+
+test('a human maintainer can approve their own PR by explicitly merging it', async () => {
+  const f = fixture([])
+  Object.assign(f.pull, { merged: true, state: 'closed', merged_by: { login: 'author', type: 'User' } })
+  await gate(f.args)
+  assert.equal(f.outputs.run, 'true')
+  assert.equal(f.outputs.test_sha, f.pull.merge_commit_sha)
+  assert.equal(await integrate({ ...f.args, number: 7, head: 'head', base: 'base', test_sha: f.outputs.test_sha }), f.pull.merge_commit_sha)
+  assert.equal(f.merged(), false)
+})
+
+test('an unreviewed bot merge or a merger without write permission does not approve a release', async () => {
+  for (const [type, permission] of [['Bot', 'write'], ['User', 'read']]) {
+    const f = fixture([], permission)
+    Object.assign(f.pull, { merged: true, state: 'closed', merged_by: { login: 'merger', type } })
+    await gate(f.args)
+    assert.equal(f.outputs.run, 'false')
+  }
+})
 test('stable releases advance monotonically and ignore draft and preview tags', () => {
   assert.equal(nextVersion([{ tag_name: 'v0.1.0-native.2', prerelease: true }]), '0.1.1')
   assert.equal(nextVersion([{ tag_name: 'v0.1.8' }, { tag_name: 'v9.0.0', draft: true }]), '0.1.9')
