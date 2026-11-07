@@ -107,8 +107,8 @@ As seções de rede local acima continuam descrevendo o fluxo legado e a versão
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked -- --test-threads=1
-cargo test --locked --release --all-features -- --test-threads=1
+cargo test --locked
+cargo test --locked --release --all-features
 cargo doc --locked --no-deps
 cargo build --locked
 npm ci
