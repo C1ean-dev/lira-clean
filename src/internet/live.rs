@@ -32,6 +32,7 @@ struct Branch {
 pub struct Tree {
     source: PeerId,
     branches: BTreeMap<PeerId, Branch>,
+    unavailable: BTreeMap<PeerId, u64>,
 }
 
 impl Tree {
@@ -39,6 +40,7 @@ impl Tree {
         Self {
             source,
             branches: BTreeMap::new(),
+            unavailable: BTreeMap::new(),
         }
     }
 
@@ -54,6 +56,14 @@ impl Tree {
     ) -> Option<Vec<PeerId>> {
         let time = now();
         self.branches.retain(|_, branch| branch.seen + LEASE > time);
+        self.unavailable.retain(|_, until| *until > time);
+        if let Some(failed) = avoid
+            && (failed == self.source || self.branches.contains_key(&failed))
+        {
+            // A reported failure applies to subsequent assignments too. Otherwise
+            // recovering viewers take turns selecting the departed forwarder.
+            self.unavailable.insert(failed, time + 30);
+        }
         if peer == self.source {
             return None;
         }
@@ -72,14 +82,17 @@ impl Tree {
                 .filter(|(_, branch)| branch.forwarding)
                 .filter_map(|(id, _)| {
                     self.path(*id)
-                        .filter(|path| avoid.is_none_or(|failed| !path.contains(&failed)))
+                        .filter(|path| {
+                            path.iter()
+                                .all(|id| *id == self.source || !self.unavailable.contains_key(id))
+                        })
                         .map(|path| (path.len(), *id))
                 }),
         );
         parents.sort_unstable();
         for (_, parent) in parents
             .into_iter()
-            .filter(|(_, parent)| Some(*parent) != avoid)
+            .filter(|(_, parent)| !self.unavailable.contains_key(parent))
         {
             if self
                 .branches
@@ -699,4 +712,31 @@ async fn read_bytes(socket: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>
 }
 fn invalid() -> io::Error {
     io::Error::other("A rota da live está indisponível.")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_reported_failed_forwarder_is_not_reassigned_to_other_viewers() {
+        let source = PeerId::random();
+        let mut tree = Tree::new(source);
+        let forwarders: Vec<_> = (0..3).map(|_| PeerId::random()).collect();
+        for &peer in &forwarders {
+            assert_eq!(tree.assign(peer, true), Some(vec![source, peer]));
+        }
+        let viewer = PeerId::random();
+        let path = tree.assign(viewer, true).unwrap();
+        let failed = path[1];
+        tree.branches.remove(&viewer);
+        let recovered = tree.assign_avoiding(viewer, true, Some(failed)).unwrap();
+        assert!(!recovered.contains(&failed));
+        // A different receiver has not yet reported the failure itself.
+        for _ in 0..12 {
+            let path = tree.assign(PeerId::random(), true).unwrap();
+            assert!(!path.contains(&failed));
+        }
+    }
 }
