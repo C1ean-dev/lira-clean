@@ -16,6 +16,16 @@ No plano atual deste repositório privado, o GitHub não disponibiliza proteçã
 
 PRs de forks são integrados por um mantenedor; o evento de fechamento executa os mesmos testes e a publicação. Sem revisão válida ou merge manual de mantenedor, o workflow encerra sem publicar.
 
+## Tempo de compilação e cache
+
+Os caches Rust usam o prefixo `v1-rust-complete` e só são gravados quando o job termina com sucesso. Isso substitui os caches antigos incompletos: uma entrada exata do `rust-cache` é imutável e não recebe as dependências que faltavam, mesmo após uma compilação posterior bem-sucedida. A primeira execução com o novo prefixo precisa aquecer o cache; as seguintes podem reaproveitar as dependências compiladas.
+
+Clippy, testes e build do Nativo usam o perfil release. O Clippy continua verificando todos os targets; o build para os testes de interface gera apenas `lira-native`, sem compilar também o protótipo. A validação mantém os testes Rust debug/release em Windows e Linux, os testes de navegador, a auditoria e os testes de interface nativa.
+
+Os jobs nativos de validação e empacotamento compartilham a mesma configuração de cache. A versão da release ainda exige recompilar o aplicativo, mas não deveria exigir recompilar todas as dependências com um cache completo compatível. O escopo do evento do GitHub pode impedir a gravação do cache nos testes chamados pela release; uma execução bem-sucedida de `Quality gates` na `main` aquece o cache de referência.
+
+Cada job de compilação publica relatórios HTML `*-build-timings`, mantidos por sete dias, para comparar os tempos por crate e o paralelismo. Pushes e revisões de PR substituídos são cancelados automaticamente; a validação chamada pelo workflow de release não usa esse cancelamento.
+
 ## Versões e instalador
 
 A primeira versão estável automatizada é `0.1.1`, acima da base atual `0.1.0`. As seguintes incrementam o patch da última release estável. Aumentar a versão base em `src/native-prototype/Cargo.toml` permite planejar uma versão minor/major. Rascunhos e prévias não participam do cálculo.

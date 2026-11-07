@@ -123,13 +123,15 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
         with:
+          # Keep identical to Quality gates so packaging reuses compiled dependencies.
+          prefix-key: v1-rust-complete
           shared-key: native
-          cache-on-failure: true
+          cache-on-failure: false
           workspaces: src/native-prototype -> ../../target/native-prototype
       - name: Build e instalador Windows x64
         shell: pwsh
         run: |
-          cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --target-dir target/native-prototype --bin lira-native
+          cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --target-dir target/native-prototype --bin lira-native --timings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/windows-resources.cjs src/native-prototype/Cargo.toml target/native-prototype
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -148,6 +150,13 @@ jobs:
             dist/Lira-Clean-Nativo-Windows-x64-Setup.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: package-build-timings
+          path: target/native-prototype/cargo-timings/*.html
+          if-no-files-found: ignore
+          retention-days: 7
 
   publish:
     needs: [approval, integrate, version, package]
