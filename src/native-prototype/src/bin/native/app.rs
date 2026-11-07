@@ -1,8 +1,10 @@
 use std::{
     collections::BTreeMap,
+    future::Future,
+    path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
@@ -11,15 +13,17 @@ use std::{
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 use lira_clean::{
     call::{self, Action as CallAction},
-    room::{Command, Conversation, GroupInfo, Snapshot},
+    room::{Command, Conversation, Snapshot},
     social::{self, Relationship},
     wire,
 };
 use lira_native_prototype::{FIXTURE_TITLE, audio, link::Kind, video};
 use windows_capture::{monitor::Monitor, window::Window};
 
-use crate::{Core, id, media::Media, room_error};
+use crate::{Core, context, files, id, media::Media, reports, room_error, window};
 
+#[path = "avatar.rs"]
+mod avatar;
 #[path = "style.rs"]
 mod style;
 
@@ -34,6 +38,10 @@ enum Dialog {
         joining: bool,
     },
     Channel(String),
+    LeaveGroup {
+        code: String,
+        name: String,
+    },
     Profile {
         profile: social::Profile,
         audio_tab: bool,
@@ -124,22 +132,41 @@ pub struct App {
     shared_audio: Option<Recording>,
     level: Arc<AtomicU32>,
     screen: Option<video::Session>,
-    playback: Option<audio::Job>,
-    playback_errors: Receiver<String>,
-    playback_status: Sender<String>,
+    playback: Option<(audio::Job, Receiver<String>)>,
+    output_muted: Arc<AtomicBool>,
     sources: Vec<(ShareSource, String)>,
     selected_source: Option<usize>,
     show_share: bool,
     share_sound: bool,
     pictures: std::collections::BTreeMap<String, TextureHandle>,
+    own_avatar: avatar::Preview,
+    friend_avatar: avatar::Preview,
+    draft_avatar: avatar::Preview,
     p2p: bool,
     theme: usize,
+    window: window::Layout,
+    files: files::Files,
+    file_job: Option<(Receiver<Result<(), String>>, &'static str)>,
+    file_status: &'static str,
+    forward_upload: bool,
+    reports: Arc<reports::Reports>,
+    report_panel: reports::Panel,
+    last_notice: String,
+    last_diagnostic_state: String,
 }
 
 impl App {
-    pub fn new(core: Core, media: Media, snapshot: Snapshot, quiet: bool, fixture: bool) -> Self {
+    pub fn new(
+        core: Core,
+        media: Media,
+        snapshot: Snapshot,
+        quiet: bool,
+        fixture: bool,
+        window: window::Layout,
+        files: files::Files,
+    ) -> Self {
         let (action_results, actions) = mpsc::channel();
-        let (playback_status, playback_errors) = mpsc::channel();
+        let reports = core.reports.clone();
         Self {
             group: snapshot.room.clone(),
             channel: snapshot.channel.clone(),
@@ -167,15 +194,26 @@ impl App {
             level: Arc::new(AtomicU32::new(0)),
             screen: None,
             playback: None,
-            playback_errors,
-            playback_status,
+            output_muted: Arc::new(AtomicBool::new(false)),
             sources: Vec::new(),
             selected_source: None,
             show_share: false,
             share_sound: false,
             pictures: Default::default(),
+            own_avatar: Default::default(),
+            friend_avatar: Default::default(),
+            draft_avatar: Default::default(),
             p2p: false,
             theme: 0,
+            window,
+            files,
+            file_job: None,
+            file_status: "",
+            forward_upload: false,
+            reports,
+            report_panel: Default::default(),
+            last_notice: String::new(),
+            last_diagnostic_state: String::new(),
         }
     }
 
@@ -184,6 +222,46 @@ impl App {
             .as_ref()
             .map(|view| view.profile.audio.clone())
             .unwrap_or_default()
+    }
+
+    fn diagnostic_state(&self) -> String {
+        let audio = self.profile_audio();
+        format!(
+            "p2p={}; known_groups={}; participants={}; call_participants={}; private_conversation={}; call_active={}; microphone_active={}; screen_active={}; screen_audio_active={}; playback_active={}; download_or_upload_active={}; forward_upload={}; muted_test={}; rnnoise={}; echo={}; output_volume={}; microphone_gain={}",
+            self.snapshot.internet_status.unwrap_or("indisponível"),
+            self.snapshot.groups.len(),
+            self.snapshot.members.len(),
+            self.snapshot.call_members.len(),
+            self.friends,
+            self.call.is_some(),
+            self.microphone.as_ref().is_some_and(|mic| mic.active),
+            self.screen.is_some(),
+            self.shared_audio.as_ref().is_some_and(|audio| audio.active),
+            self.playback.is_some(),
+            self.file_job.is_some(),
+            self.forward_upload,
+            self.quiet,
+            audio.noise,
+            audio.echo,
+            audio.volume,
+            audio.microphone
+        )
+    }
+
+    fn record_diagnostics(&mut self) {
+        if self.notice != self.last_notice {
+            if !self.notice.is_empty() {
+                self.reports
+                    .record("ERROR", "application-error", &self.notice);
+            }
+            self.last_notice = self.notice.clone();
+        }
+        let state = self.diagnostic_state();
+        if state != self.last_diagnostic_state {
+            self.reports
+                .record("INFO", "connection-media-state", &state);
+            self.last_diagnostic_state = state;
+        }
     }
 
     fn report(&mut self, result: Result<(), String>) -> bool {
@@ -237,7 +315,9 @@ impl App {
                 after: 0,
             };
             match self.call_action(session.clone(), request) {
-                Ok(view) => self.media.sync(&session, view.peers),
+                Ok(view) => {
+                    let _ = self.sync_media(&session, view.peers);
+                }
                 Err(error) => {
                     self.leave();
                     self.notice = error;
@@ -261,22 +341,29 @@ impl App {
     fn join(&mut self) {
         let result = id().and_then(|session| {
             let view = self.call_action(session.clone(), CallAction::JoinNative)?;
-            self.media.sync(&session, view.peers);
+            self.sync_media(&session, view.peers)?;
             self.call = Some(session);
             self.sources();
-            let preferences = self.profile_audio();
-            if !self.quiet {
-                let mixer = self.media.mixer(preferences.sounds);
-                self.playback = Some(audio::play_mixed(
-                    preferences,
-                    Arc::clone(&self.level),
-                    self.playback_status.clone(),
-                    mixer,
-                ));
-            }
+            self.start_playback(true);
             Ok(())
         });
         self.report(result);
+    }
+
+    fn sync_media(&self, session: &str, peers: Vec<call::Participant>) -> Result<(), String> {
+        if let Ok(forwarders) = self.core.forwarders.lock() {
+            self.media.set_public_forwarders(forwarders.clone());
+        }
+        let invite = if self.friends {
+            None
+        } else {
+            self.core
+                .ask(|reply| Command::GroupInvite(self.group.clone(), reply))?
+        };
+        self.media
+            .sync(session, peers, invite)
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     fn leave(&mut self) {
@@ -300,11 +387,30 @@ impl App {
     fn start_mic(&mut self) {
         let _ = self.media.outgoing().control(Kind::OpenMic);
         self.microphone = Some(Recording::new(
-            audio::Source::Microphone,
+            if self.fixture {
+                audio::Source::FixtureMicrophone
+            } else {
+                audio::Source::Microphone
+            },
             &self.media,
             self.profile_audio(),
             Arc::clone(&self.level),
         ));
+    }
+
+    fn start_playback(&mut self, play_join_sound: bool) {
+        if self.quiet {
+            return;
+        }
+        self.playback = None;
+        let preferences = self.profile_audio();
+        let mixer = self.media.mixer(
+            play_join_sound && preferences.sounds,
+            Arc::clone(&self.output_muted),
+        );
+        let (status, errors) = mpsc::channel();
+        let job = audio::play_mixed(preferences, Arc::clone(&self.level), status, mixer);
+        self.playback = Some((job, errors));
     }
 
     fn sources(&mut self) {
@@ -385,6 +491,21 @@ impl App {
     }
 
     fn check_media(&mut self) {
+        if let Some((job, success)) = &self.file_job {
+            let result = match job.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("A transferência foi interrompida.".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.file_status = if result.is_ok() { success } else { "" };
+                self.file_job = None;
+                self.report(result);
+                self.next_refresh = Instant::now();
+            }
+        }
         if let Some(mic) = &mut self.microphone
             && let Err(error) = mic.check()
         {
@@ -404,7 +525,9 @@ impl App {
         {
             self.stop_share();
         }
-        if let Ok(error) = self.playback_errors.try_recv() {
+        if let Some((_, errors)) = &self.playback
+            && let Ok(error) = errors.try_recv()
+        {
             self.playback = None;
             self.notice = format!("Falha na saída de áudio: {error}");
         }
@@ -467,7 +590,11 @@ impl App {
             match id() {
                 Ok(id) => {
                     self.core.background(
-                        social::Action::Message { peer, id, text },
+                        social::Action::Message {
+                            peer,
+                            id,
+                            content: wire::Content::text(text),
+                        },
                         self.action_results.clone(),
                     );
                     self.message.clear();
@@ -475,13 +602,151 @@ impl App {
                 Err(error) => self.notice = error,
             }
         } else if !self.friends {
-            let result = self
-                .core
-                .action(|reply| Command::Send(self.conversation(), text, reply));
+            let result = self.core.action(|reply| {
+                Command::Send(self.conversation(), wire::Content::text(text), reply)
+            });
             if self.report(result) {
                 self.message.clear();
                 self.next_refresh = Instant::now();
             }
+        }
+    }
+
+    fn start_file_job(
+        &mut self,
+        pending: &'static str,
+        success: &'static str,
+        job: impl Future<Output = Result<(), String>> + Send + 'static,
+    ) {
+        let (done, result) = mpsc::channel();
+        self.file_job = Some((result, success));
+        self.file_status = pending;
+        self.notice.clear();
+        self.core.runtime.spawn(async move {
+            let _ = done.send(job.await);
+        });
+    }
+
+    fn attach(&mut self, paths: Vec<PathBuf>) {
+        let destination = self.friend.clone().map_or_else(
+            || files::Destination::Channel(self.conversation()),
+            files::Destination::Friend,
+        );
+        let files = self.files.clone();
+        let handle = self.core.handle.clone();
+        let (pending, success) = if paths.len() == 1 {
+            ("Enviando arquivo…", "Arquivo enviado")
+        } else {
+            ("Enviando arquivos…", "Arquivos enviados")
+        };
+        self.start_file_job(pending, success, async move {
+            let mut failures = Vec::new();
+            for path in paths {
+                if let Err(error) = files.send(&handle, &destination, &path).await {
+                    failures.push(format!(
+                        "{}: {error}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("\n"))
+            }
+        });
+    }
+
+    fn chat_drop(&mut self, ui: &egui::Ui, theme: &Theme) {
+        if self.report_panel.open
+            || (self.friends && self.friend.is_none())
+            || self.dialog.is_some()
+            || self.show_share
+        {
+            return;
+        }
+        let paths: Vec<_> = ui.ctx().input_mut(|input| {
+            std::mem::take(&mut input.raw.dropped_files)
+                .into_iter()
+                .filter_map(|file| file.path)
+                .collect()
+        });
+        let busy = self.file_job.is_some();
+        if !paths.is_empty() {
+            if busy {
+                self.notice = "Aguarde a transferência atual e solte os arquivos novamente.".into();
+            } else {
+                self.attach(paths);
+            }
+        }
+        if ui.input(|input| !input.raw.hovered_files.is_empty()) {
+            let rect = ui.max_rect().shrink(8.0);
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("chat_drop"),
+            ));
+            painter.rect_filled(rect, 8.0, style::CHAT.gamma_multiply(0.95));
+            painter.rect_stroke(
+                rect,
+                8.0,
+                egui::Stroke::new(2.0_f32, theme.accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if busy {
+                    "Aguarde a transferência atual"
+                } else {
+                    "Solte os arquivos para enviar"
+                },
+                egui::FontId::proportional(18.0),
+                theme.ink,
+            );
+        }
+    }
+
+    fn save_attachment(
+        &mut self,
+        frame: &eframe::Frame,
+        author: &str,
+        attachment: wire::Attachment,
+    ) {
+        let peer = if author == self.snapshot.local.id {
+            None
+        } else if let Ok(peer) = author.parse() {
+            Some(peer)
+        } else {
+            self.notice = "Remetente do arquivo inválido.".into();
+            return;
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_parent(frame)
+            .set_title("Salvar arquivo do chat")
+            .set_file_name(&attachment.name)
+            .save_file()
+        {
+            let files = self.files.clone();
+            let invite = if self.friends {
+                None
+            } else {
+                match self
+                    .core
+                    .ask(|reply| Command::GroupInvite(self.group.clone(), reply))
+                {
+                    Ok(invite) => invite,
+                    Err(error) => {
+                        self.notice = error;
+                        return;
+                    }
+                }
+            };
+            self.start_file_job("Salvando arquivo…", "Arquivo salvo", async move {
+                files
+                    .download(peer, attachment, path, invite)
+                    .await
+                    .map_err(|error| error.to_string())
+            });
         }
     }
 
@@ -525,6 +790,47 @@ impl App {
                         &group.name,
                     )
                 });
+                context::menu(ui, &response, |ui| {
+                    ui.label(&group.name);
+                    if ui.button("Abrir grupo").clicked() {
+                        self.select(group.code.clone(), wire::GENERAL_CHANNEL.into());
+                        context::close(ui);
+                    }
+                    if ui.button("Copiar convite").clicked() {
+                        match self
+                            .core
+                            .ask(|reply| Command::CopyInvite(group.code.clone(), reply))
+                        {
+                            Ok(Some(link)) => ui.ctx().copy_text(link),
+                            Ok(None) => self.notice = "Convite indisponível.".into(),
+                            Err(error) => self.notice = error,
+                        }
+                        context::close(ui);
+                    }
+                    if ui.button("Criar canal").clicked() {
+                        self.select(group.code.clone(), wire::GENERAL_CHANNEL.into());
+                        self.dialog = Some(Dialog::Channel(String::new()));
+                        context::close(ui);
+                    }
+                    if ui.button("Ver participantes").clicked() {
+                        self.select(group.code.clone(), wire::GENERAL_CHANNEL.into());
+                        self.show_people = true;
+                        context::close(ui);
+                    }
+                    if ui.button("Conexão P2P").clicked() {
+                        self.select(group.code.clone(), wire::GENERAL_CHANNEL.into());
+                        self.p2p = true;
+                        context::close(ui);
+                    }
+                    ui.separator();
+                    if ui.button("Sair do grupo").clicked() {
+                        self.dialog = Some(Dialog::LeaveGroup {
+                            code: group.code.clone(),
+                            name: group.name.clone(),
+                        });
+                        context::close(ui);
+                    }
+                });
                 if response.on_hover_text(&group.name).clicked() {
                     let channel = if self.group == group.code {
                         self.channel.clone()
@@ -537,7 +843,7 @@ impl App {
             theme.rule(ui);
             for (icon, label, joining) in [
                 (Icon::Plus, "Criar grupo", false),
-                (Icon::Join, "Entrar com código", true),
+                (Icon::Join, "Entrar com convite", true),
             ] {
                 if icon.button(ui, label, 40.0, true, theme).clicked() {
                     self.notice.clear();
@@ -573,7 +879,7 @@ impl App {
             });
         });
         for channel in self.snapshot.channels.clone() {
-            let clicked = ui
+            let response = ui
                 .push_id(&channel, |ui| {
                     ui.add_sized(
                         [ui.available_width(), 34.0],
@@ -582,10 +888,23 @@ impl App {
                             .frame_when_inactive(channel == self.channel)
                             .selected(channel == self.channel),
                     )
-                    .clicked()
                 })
                 .inner;
-            if clicked {
+            context::menu(ui, &response, |ui| {
+                if ui.button("Abrir canal").clicked() {
+                    self.select(self.group.clone(), channel.clone());
+                    context::close(ui);
+                }
+                if ui.button("Copiar nome do canal").clicked() {
+                    ui.ctx().copy_text(format!("#{channel}"));
+                    context::close(ui);
+                }
+                if ui.button("Criar canal").clicked() {
+                    self.dialog = Some(Dialog::Channel(String::new()));
+                    context::close(ui);
+                }
+            });
+            if response.clicked() {
                 self.select(self.group.clone(), channel.clone());
             }
             for member in &self.snapshot.call_members {
@@ -608,10 +927,16 @@ impl App {
         }
         ui.add_space(6.0);
         theme.rule(ui);
-        ui.label(RichText::new("Código público").color(theme.muted).small());
-        ui.add(egui::Label::new(RichText::new(&self.group).color(theme.accent)).truncate());
-        if ui.button("Copiar código").clicked() {
-            ui.ctx().copy_text(self.group.clone());
+        ui.label(RichText::new("Convite do grupo").color(theme.muted).small());
+        if ui.button("Copiar convite").clicked() {
+            match self
+                .core
+                .ask(|reply| Command::CopyInvite(self.group.clone(), reply))
+            {
+                Ok(Some(link)) => ui.ctx().copy_text(link),
+                Ok(None) => self.notice = "Convite indisponível.".into(),
+                Err(error) => self.notice = error,
+            }
         }
         if ui
             .add(egui::Button::new("Conexão P2P").frame(false))
@@ -620,6 +945,9 @@ impl App {
             self.p2p = !self.p2p;
         }
         if self.p2p {
+            if let Some(status) = self.snapshot.internet_status {
+                ui.label(status);
+            }
             for address in &self.snapshot.addresses {
                 if ui
                     .add_sized(
@@ -640,38 +968,186 @@ impl App {
     }
 
     fn profile_dock(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        theme.rule(ui);
         let mut edit = false;
+        let mut audio_tab = false;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
             let name = &self.snapshot.local.name;
-            style::avatar(ui, name, 30.0, theme);
+            let image = self.own_avatar.image(
+                ui.ctx(),
+                self.social
+                    .as_ref()
+                    .and_then(|view| view.profile.avatar.as_ref()),
+            );
+            avatar::Image::show(ui, image, name, 30.0, theme);
+            let controls_width = 3.0 * 30.0 + 2.0 * 16.0 + 5.0 * ui.spacing().item_spacing.x;
             ui.allocate_ui_with_layout(
-                egui::vec2((ui.available_width() - 36.0).max(36.0), 36.0),
+                egui::vec2(ui.available_width() - controls_width, 32.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    edit = ui
+                    ui.spacing_mut().interact_size.y = 17.0;
+                    ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+                    let response = ui
                         .add(
                             egui::Button::new(RichText::new(name).font(style::pixel(18.0)))
                                 .truncate()
                                 .frame(false),
                         )
-                        .on_hover_text("Editar perfil")
-                        .clicked();
-                    ui.label(RichText::new("• Nó local").color(style::ONLINE).small());
+                        .on_hover_text("Editar perfil");
+                    edit = response.clicked();
+                    context::menu(ui, &response, |ui| {
+                        if ui.button("Editar perfil").clicked() {
+                            edit = true;
+                            context::close(ui);
+                        }
+                        if ui.button("Configurar áudio").clicked() {
+                            edit = true;
+                            audio_tab = true;
+                            context::close(ui);
+                        }
+                        if ui.button("Copiar meu nome").clicked() {
+                            ui.ctx().copy_text(name.clone());
+                            context::close(ui);
+                        }
+                    });
+                    ui.add(
+                        egui::Label::new(RichText::new("• Nó local").color(style::ONLINE).small())
+                            .truncate(),
+                    );
                 },
             );
+
+            let mic_muted = self.microphone.is_none();
+            let mic_label = if mic_muted {
+                "Ativar microfone"
+            } else {
+                "Silenciar microfone"
+            };
+            if ui
+                .add_enabled_ui(self.call.is_some(), |ui| {
+                    Icon::Microphone(mic_muted).dock_button(ui, mic_label, theme)
+                })
+                .inner
+                .clicked()
+            {
+                if mic_muted {
+                    self.start_mic();
+                } else {
+                    self.stop_mic();
+                }
+            }
+            self.dock_devices(ui, theme, true);
+
+            let output_muted = self.output_muted.load(Relaxed);
+            let output_label = if output_muted {
+                "Ativar áudio"
+            } else {
+                "Desativar áudio"
+            };
+            if Icon::Headphones(output_muted)
+                .dock_button(ui, output_label, theme)
+                .clicked()
+            {
+                self.output_muted.store(!output_muted, Relaxed);
+            }
+            self.dock_devices(ui, theme, false);
+
             edit |= Icon::Settings
-                .button(ui, "Editar perfil", 29.0, false, theme)
+                .dock_button(ui, "Editar perfil", theme)
                 .clicked();
         });
         if edit && let Some(view) = &self.social {
             self.notice.clear();
             self.dialog = Some(Dialog::Profile {
                 profile: view.profile.clone(),
-                audio_tab: false,
+                audio_tab,
             });
-            (self.inputs, self.outputs) = audio::devices();
+            self.refresh_devices();
+        }
+    }
+
+    fn refresh_devices(&mut self) {
+        (self.inputs, self.outputs) = if self.fixture {
+            (
+                vec![("fixture-input".into(), "Microfone de teste".into())],
+                vec![("fixture-output".into(), "Headset de teste".into())],
+            )
+        } else {
+            audio::devices()
+        };
+    }
+
+    fn dock_devices(&mut self, ui: &mut egui::Ui, theme: &Theme, input: bool) {
+        let (button, title) = if input {
+            ("Selecionar microfone", "Entrada de áudio")
+        } else {
+            ("Selecionar saída de áudio", "Saída de áudio")
+        };
+        let response = ui
+            .add_enabled_ui(self.social.is_some(), |ui| {
+                Icon::Chevron.dock_button(ui, button, theme)
+            })
+            .inner;
+        if response.clicked() {
+            self.refresh_devices();
+        }
+        let choice = egui::Popup::menu(&response)
+            .anchor(ui.max_rect().left_top())
+            .align(egui::RectAlign::TOP_START)
+            .gap(12.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let audio = &self.social.as_ref()?.profile.audio;
+                let (devices, id) = if input {
+                    (&self.inputs, &audio.input)
+                } else {
+                    (&self.outputs, &audio.output)
+                };
+                ui.set_width(235.0);
+                ui.label(RichText::new(title).strong());
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| device_options(ui, devices, id))
+                    .inner
+            })
+            .and_then(|popup| popup.inner);
+        if let Some((id, label)) = choice {
+            self.save_dock_device(input, id, label);
+        }
+    }
+
+    fn save_dock_device(&mut self, input: bool, id: String, label: String) {
+        let Some(view) = &self.social else { return };
+        let mut profile = view.profile.clone();
+        let audio = &mut profile.audio;
+        let (selected, name) = if input {
+            (&mut audio.input, &mut audio.input_label)
+        } else {
+            (&mut audio.output, &mut audio.output_label)
+        };
+        if *selected == id && *name == label {
+            return;
+        }
+        let changed = *selected != id;
+        *selected = id;
+        *name = label;
+        let restart_mic = changed && self.microphone.is_some() && (input || audio.echo);
+        let result = self
+            .core
+            .action(|reply| Command::SaveProfile(profile.clone(), reply));
+        if self.report(result) {
+            if let Some(view) = &mut self.social {
+                view.profile = profile;
+            }
+            if restart_mic {
+                self.stop_mic();
+                self.start_mic();
+            }
+            if changed && !input && self.call.is_some() {
+                self.start_playback(false);
+            }
         }
     }
 
@@ -704,15 +1180,23 @@ impl App {
                     } else {
                         "Offline"
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(format!("{} · {presence}", contact.card.name))
-                                .selected(self.friend.as_ref() == Some(&contact.id)),
-                        )
-                        .clicked()
-                    {
+                    let response = ui.add(
+                        egui::Button::new(format!("{} · {presence}", contact.card.name))
+                            .selected(self.friend.as_ref() == Some(&contact.id)),
+                    );
+                    if response.clicked() {
                         select = Some(contact.id.clone());
                     }
+                    context::menu(ui, &response, |ui| {
+                        if ui.button("Abrir conversa").clicked() {
+                            select = Some(contact.id.clone());
+                            context::close(ui);
+                        }
+                        if ui.button("Copiar nome").clicked() {
+                            ui.ctx().copy_text(contact.card.name.clone());
+                            context::close(ui);
+                        }
+                    });
                 }
             }
         }
@@ -724,49 +1208,70 @@ impl App {
     fn people(&mut self, ui: &mut egui::Ui) {
         ui.heading("Usuários");
         ui.label(format!("{} (você)", self.snapshot.local.name));
+        let mut conversation = None;
         for member in &self.snapshot.members {
             if member.id == self.snapshot.local.id {
                 continue;
             }
-            let response = ui.add(egui::Label::new(&member.name).sense(egui::Sense::click()));
             let contact = self
                 .social
                 .as_ref()
                 .is_some_and(|view| view.contacts.iter().any(|contact| contact.id == member.id));
-            if !contact {
-                let mut invite = ui
+            let response = ui.add(
+                egui::Label::new(&member.name)
+                    .selectable(false)
+                    .sense(egui::Sense::click()),
+            );
+            let mut invite = !contact
+                && ui
                     .small_button(format!("Convidar {}", member.name))
                     .clicked();
-                response.context_menu(|ui| {
-                    if ui.button("Enviar solicitação de amizade").clicked() {
-                        invite = true;
-                        ui.close();
-                    }
-                });
-                if invite {
-                    self.core.background(
-                        social::Action::Invite {
-                            peer: member.id.clone(),
-                        },
-                        self.action_results.clone(),
-                    );
+            context::menu(ui, &response, |ui| {
+                if ui.button("Copiar nome").clicked() {
+                    ui.ctx().copy_text(member.name.clone());
+                    context::close(ui);
                 }
+                let friend = self.social.as_ref().is_some_and(|view| {
+                    view.contacts.iter().any(|entry| {
+                        entry.id == member.id && entry.relationship == Relationship::Friend
+                    })
+                });
+                if friend && ui.button("Abrir conversa").clicked() {
+                    conversation = Some(member.id.clone());
+                    context::close(ui);
+                }
+                if !contact && ui.button("Enviar solicitação de amizade").clicked() {
+                    invite = true;
+                    context::close(ui);
+                }
+            });
+            if invite {
+                self.core.background(
+                    social::Action::Invite {
+                        peer: member.id.clone(),
+                    },
+                    self.action_results.clone(),
+                );
             }
+        }
+        if let Some(peer) = conversation {
+            self.open_friends(Some(peer));
         }
     }
 
-    fn center(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        let card = self
-            .friend
-            .as_ref()
-            .and_then(|peer| {
-                self.social
-                    .as_ref()?
-                    .contacts
-                    .iter()
-                    .find(|contact| &contact.id == peer)
-            })
-            .map(|contact| contact.card.clone());
+    fn center(&mut self, ui: &mut egui::Ui, theme: &Theme, frame: &eframe::Frame) {
+        let contact = self.friend.as_ref().and_then(|peer| {
+            self.social
+                .as_ref()?
+                .contacts
+                .iter()
+                .find(|contact| &contact.id == peer)
+        });
+        let card = contact.map(|contact| contact.card.clone());
+        let friend_avatar = self.friend_avatar.image(
+            ui.ctx(),
+            contact.and_then(|contact| contact.avatar.as_ref()),
+        );
         let title = if self.friends {
             card.as_ref()
                 .map_or_else(|| "Amizades".to_owned(), |card| card.name.clone())
@@ -779,6 +1284,13 @@ impl App {
             .frame(style::panel(style::CHAT, 20, 0))
             .show_inside(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Enviar logs")
+                        .on_hover_text("Reportar um problema com os logs do Nativo")
+                        .clicked()
+                    {
+                        self.report_panel.open = true;
+                    }
                     let label = format!("Tema · {}", theme.name);
                     if Icon::Theme(self.theme)
                         .button(ui, &label, 38.0, true, theme)
@@ -795,6 +1307,9 @@ impl App {
                         self.show_people = !self.show_people;
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if card.is_some() {
+                            avatar::Image::show(ui, friend_avatar, &title, 32.0, theme);
+                        }
                         ui.add(
                             egui::Label::new(RichText::new(&title).font(style::pixel(29.0)))
                                 .truncate(),
@@ -824,7 +1339,7 @@ impl App {
         egui::Panel::bottom("composer")
             .show_separator_line(false)
             .frame(style::panel(style::CHAT, 20, 12))
-            .show_inside(ui, |ui| self.composer(ui, name, theme));
+            .show_inside(ui, |ui| self.composer(ui, name, theme, frame));
         let messages_empty = if self.friends {
             self.social
                 .as_ref()
@@ -842,38 +1357,87 @@ impl App {
             );
             return;
         }
+        let own_avatar = self.own_avatar.image(
+            ui.ctx(),
+            self.social
+                .as_ref()
+                .and_then(|view| view.profile.avatar.as_ref()),
+        );
+        let mut download = None;
+        let can_download = self.file_job.is_none();
         egui::ScrollArea::vertical()
             .id_salt("messages")
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 style::panel(style::CHAT, 20, 12).show(ui, |ui| {
                     if self.friends {
-                        if let Some(view) = &self.social {
+                        if let (Some(view), Some(peer)) = (&self.social, &self.friend) {
                             for message in &view.messages {
                                 let sender = if message.mine {
                                     &view.profile.card.name
                                 } else {
                                     name.unwrap_or("Amigo")
                                 };
-                                Self::message_row(ui, sender, &message.text, false, theme);
+                                let image = if message.mine {
+                                    own_avatar
+                                } else {
+                                    friend_avatar
+                                };
+                                if let Some(attachment) = ui
+                                    .push_id(("dm-message", message.sequence), |ui| {
+                                        Self::message_row(
+                                            ui,
+                                            sender,
+                                            &message.content,
+                                            false,
+                                            image,
+                                            theme,
+                                            can_download,
+                                        )
+                                    })
+                                    .inner
+                                {
+                                    let author = if message.mine { &view.local } else { peer };
+                                    download = Some((author.clone(), attachment));
+                                }
                             }
                         }
                     } else {
                         for message in &self.snapshot.messages {
-                            Self::message_row(
-                                ui,
-                                &message.author.name,
-                                &message.text,
-                                message.local_only,
-                                theme,
-                            );
+                            if let Some(attachment) = ui
+                                .push_id(("group-message", message.sequence), |ui| {
+                                    Self::message_row(
+                                        ui,
+                                        &message.author.name,
+                                        &message.content,
+                                        message.local_only,
+                                        own_avatar.filter(|_| {
+                                            message.author.id == self.snapshot.local.id
+                                        }),
+                                        theme,
+                                        can_download,
+                                    )
+                                })
+                                .inner
+                            {
+                                download = Some((message.author.id.clone(), attachment));
+                            }
                         }
                     }
                 });
             });
+        if let Some((author, attachment)) = download {
+            self.save_attachment(frame, &author, attachment);
+        }
     }
 
-    fn composer(&mut self, ui: &mut egui::Ui, friend: Option<&str>, theme: &Theme) {
+    fn composer(
+        &mut self,
+        ui: &mut egui::Ui,
+        friend: Option<&str>,
+        theme: &Theme,
+        frame: &eframe::Frame,
+    ) {
         theme.rule(ui);
         let prompt = friend.map_or_else(
             || format!("Mensagem em #{}", self.channel),
@@ -881,6 +1445,19 @@ impl App {
         );
         let mut send = false;
         ui.horizontal(|ui| {
+            if ui
+                .add_enabled_ui(self.file_job.is_none(), |ui| {
+                    Icon::Plus.button(ui, "Enviar arquivo", 38.0, false, theme)
+                })
+                .inner
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_parent(frame)
+                    .set_title("Escolher arquivo do chat")
+                    .pick_file()
+            {
+                self.attach(vec![path]);
+            }
             let width = (ui.available_width() - 48.0).max(40.0);
             let entry = edit(ui, "Mensagem", &mut self.message, false, |editor| {
                 editor
@@ -888,7 +1465,9 @@ impl App {
                     .desired_width(width)
                     .margin(egui::Margin::symmetric(10, 10))
             });
-            send = entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            send = entry.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                && !context::blocks_send(ui.ctx());
             let valid = wire::chat_text(&self.message).is_ok();
             send |= ui
                 .add_enabled_ui(valid, |ui| {
@@ -925,11 +1504,24 @@ impl App {
         if !self.notice.is_empty() {
             ui.colored_label(style::ERROR, &self.notice);
         }
+        if !self.file_status.is_empty() {
+            ui.small(self.file_status);
+        }
     }
 
-    fn message_row(ui: &mut egui::Ui, sender: &str, text: &str, local: bool, theme: &Theme) {
-        ui.horizontal_top(|ui| {
-            style::avatar(ui, sender, 32.0, theme);
+    fn message_row(
+        ui: &mut egui::Ui,
+        sender: &str,
+        content: &wire::Content,
+        local: bool,
+        image: Option<avatar::Image>,
+        theme: &Theme,
+        can_download: bool,
+    ) -> Option<wire::Attachment> {
+        let mut download = None;
+        let mut text_response = None;
+        let row = ui.horizontal_top(|ui| {
+            avatar::Image::show(ui, image, sender, 32.0, theme);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.label(
@@ -937,24 +1529,110 @@ impl App {
                         .font(style::pixel(18.0))
                         .color(theme.accent),
                 );
-                let content = ui.label(text);
-                content.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Label,
-                        true,
-                        format!("{sender}: {text}"),
-                    )
-                });
+                let text = &content.text;
+                if !text.is_empty() {
+                    let response = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Label,
+                            true,
+                            format!("{sender}: {text}"),
+                        )
+                    });
+                    text_response = Some(response);
+                    for token in text.split_whitespace() {
+                        let link = token
+                            .trim_matches(['(', ')', '[', ']', '<', '>', '"', '.', ',', ';', '!']);
+                        if (link.starts_with("https://") || link.starts_with("http://"))
+                            && let Ok(url) = url::Url::parse(link)
+                        {
+                            let response = ui.hyperlink_to(link, url.as_str());
+                            context::menu(ui, &response, |ui| {
+                                if ui.button("Abrir link").clicked() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url.as_str()));
+                                    context::close(ui);
+                                }
+                                if ui.button("Copiar endereço do link").clicked() {
+                                    ui.ctx().copy_text(url.to_string());
+                                    context::close(ui);
+                                }
+                            });
+                        }
+                    }
+                }
+                if let Some(attachment) = &content.attachment {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                can_download,
+                                egui::Button::new(format!("Salvar {}", attachment.name)).truncate(),
+                            )
+                            .clicked()
+                        {
+                            download = Some(attachment.clone());
+                        }
+                        ui.small(format!("{} KB", attachment.size.div_ceil(1024)));
+                    });
+                }
                 if local {
                     ui.label(RichText::new("Só neste nó").small().color(theme.muted));
                 }
             });
         });
+        let mut show_menu = |ui: &mut egui::Ui| {
+            if ui
+                .add_enabled(
+                    !content.text.is_empty(),
+                    egui::Button::new("Copiar mensagem"),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(content.text.clone());
+                context::close(ui);
+            }
+            if let Some(attachment) = &content.attachment {
+                if ui.button("Copiar nome do arquivo").clicked() {
+                    ui.ctx().copy_text(attachment.name.clone());
+                    context::close(ui);
+                }
+                if ui
+                    .add_enabled(can_download, egui::Button::new("Salvar anexo"))
+                    .clicked()
+                {
+                    download = Some(attachment.clone());
+                    context::close(ui);
+                }
+            }
+        };
+        if let Some(response) = text_response {
+            context::menu(ui, &response, &mut show_menu);
+        }
+        context::menu(ui, &row.response, show_menu);
         ui.add_space(6.0);
+        download
     }
 
     fn call_ui(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         style::panel(style::CHAT, 20, 8).show(ui, |ui| self.call_controls(ui, theme));
+        if self.call.is_some() && !self.friends && self.snapshot.internet_status.is_some() {
+            if ui
+                .checkbox(
+                    &mut self.forward_upload,
+                    "Ajudar a distribuir a live (usa upload)",
+                )
+                .changed()
+            {
+                self.media.set_forwarding(self.forward_upload);
+            }
+            if self
+                .media
+                .peers()
+                .iter()
+                .any(|peer| peer.waiting_for_live.load(Relaxed))
+            {
+                ui.label("Aguardando capacidade da live");
+            }
+        }
     }
 
     fn call_controls(&mut self, ui: &mut egui::Ui, theme: &Theme) {
@@ -988,18 +1666,9 @@ impl App {
         } else {
             "Aguardando participantes".to_owned()
         });
-        ui.horizontal(|ui| {
-            if ui.button("Sair da chamada").clicked() {
-                self.leave();
-            }
-            if self.microphone.is_none() {
-                if ui.button("Ativar microfone").clicked() {
-                    self.start_mic();
-                }
-            } else if ui.button("Silenciar microfone").clicked() {
-                self.stop_mic();
-            }
-        });
+        if ui.button("Sair da chamada").clicked() {
+            self.leave();
+        }
         if self.microphone.is_none() {
             ui.small("Microfone silenciado");
         } else if self.microphone.as_ref().is_some_and(|mic| mic.active) {
@@ -1034,6 +1703,9 @@ impl App {
             };
             if incoming.joined && !incoming.microphone {
                 ui.small(format!("Microfone de {} silenciado", peer.person.name));
+            }
+            if self.quiet && incoming.voice_level > 0.02 {
+                ui.small(format!("Voz de {} recebida", peer.person.name));
             }
             if !incoming.sharing {
                 self.pictures.remove(&peer.person.id);
@@ -1122,16 +1794,18 @@ impl App {
         self.show_share &= open;
     }
 
-    fn forms(&mut self, ctx: &egui::Context) {
+    fn forms(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(mut form) = self.dialog.take() else {
             return;
         };
         let mut open = true;
         let mut save = false;
+        let mut cancelled = false;
         let title = match &form {
-            Dialog::Group { joining: true, .. } => "Entrar com código",
+            Dialog::Group { joining: true, .. } => "Entrar com convite",
             Dialog::Group { .. } => "Criar grupo",
             Dialog::Channel(_) => "Criar canal",
+            Dialog::LeaveGroup { .. } => "Sair do grupo",
             Dialog::Profile { .. } => "Configurações",
         };
         egui::Window::new(title)
@@ -1151,37 +1825,52 @@ impl App {
                         if !*joining {
                             field(ui, "Nome do grupo", name, false);
                         }
-                        ui.label(
-                            RichText::new("Compartilhe o código com quem vai participar.").weak(),
-                        );
-                        field(ui, "Código do grupo", code, false);
+                        if *joining {
+                            ui.label(RichText::new("Cole o convite recebido do grupo.").weak());
+                            field(ui, "Link de convite", code, false);
+                        }
                         save = ui.button("Confirmar grupo").clicked();
                     }
                     Dialog::Channel(code) => {
                         field(ui, "Código do canal", code, false);
                         save = ui.button("Confirmar canal").clicked();
                     }
+                    Dialog::LeaveGroup { name, .. } => {
+                        ui.label(format!("Sair de “{name}”?"));
+                        ui.label("Só sua conta sai. Os outros participantes continuam no grupo.");
+                        ui.label("Para voltar, você precisará do convite.");
+                        if ui.button("Cancelar").clicked() {
+                            cancelled = true;
+                        }
+                        save = ui.button("Confirmar saída do grupo").clicked();
+                    }
                     Dialog::Profile { profile, audio_tab } => {
-                        save = self.profile_form(ui, profile, audio_tab);
+                        save = self.profile_form(ui, profile, audio_tab, frame);
                     }
                 }
                 if !self.notice.is_empty() {
                     ui.colored_label(Color32::LIGHT_RED, &self.notice);
                 }
             });
+        if cancelled {
+            open = false;
+        }
         if save && self.save_dialog(&form) {
             open = false;
         }
         if open {
             self.dialog = Some(form);
+        } else {
+            self.draft_avatar = Default::default();
         }
     }
 
     fn profile_form(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         profile: &mut social::Profile,
         audio_tab: &mut bool,
+        frame: &eframe::Frame,
     ) -> bool {
         ui.horizontal(|ui| {
             for (label, audio) in [("Seu perfil", false), ("Voz e áudio", true)] {
@@ -1214,13 +1903,18 @@ impl App {
                         &mut settings.output,
                         &mut settings.output_label,
                     );
-                    ui.add(
+                    let volume = ui.add(
                         egui::Slider::new(&mut settings.volume, 0..=200).text("Volume da saída %"),
                     );
-                    ui.add(
+                    let gain = ui.add(
                         egui::Slider::new(&mut settings.microphone, 0..=200)
                             .text("Ganho do microfone %"),
                     );
+                    if (volume.hovered() || gain.hovered())
+                        && ui.ctx().output(|output| output.cursor_icon) == egui::CursorIcon::Default
+                    {
+                        ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     ui.heading("Processamento");
                     ui.checkbox(&mut settings.noise, "Supressão de ruído RNNoise");
                     ui.checkbox(&mut settings.echo, "Cancelamento de eco do Windows");
@@ -1230,40 +1924,75 @@ impl App {
                         "As preferências são aplicadas ao abrir a próxima chamada ou microfone.",
                     );
                 } else {
-                    ui.label("Seu nome e sua descrição aparecem para seus amigos.");
+                    ui.label("Seu avatar, nome e descrição aparecem para seus amigos.");
+                    let image = self.draft_avatar.image(ui.ctx(), profile.avatar.as_ref());
+                    ui.horizontal(|ui| {
+                        avatar::Image::show(
+                            ui,
+                            image,
+                            &profile.card.name,
+                            56.0,
+                            &THEMES[self.theme],
+                        );
+                        ui.vertical(|ui| {
+                            if ui.button("Escolher avatar").clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .set_parent(frame)
+                                    .set_title("Escolher arquivo de avatar")
+                                    .add_filter(
+                                        "Imagens e GIFs",
+                                        &["png", "jpg", "jpeg", "webp", "gif"],
+                                    )
+                                    .pick_file()
+                            {
+                                match avatar::import(&path) {
+                                    Ok(avatar) => {
+                                        profile.avatar = Some(avatar);
+                                        self.notice.clear();
+                                    }
+                                    Err(error) => self.notice = error.into(),
+                                }
+                            }
+                            if profile.avatar.is_some()
+                                && ui.small_button("Remover avatar").clicked()
+                            {
+                                profile.avatar = None;
+                                self.notice.clear();
+                            }
+                        });
+                    });
+                    ui.small("PNG, JPG, WebP ou GIF animado de até 512 KB.");
                     field(ui, "Nickname", &mut profile.card.name, false);
                     field(ui, "Descrição", &mut profile.card.bio, true);
                 }
             });
         ui.separator();
+        if ui.button("Enviar logs").clicked() {
+            self.report_panel.open = true;
+        }
         ui.button("Salvar configurações").clicked()
     }
 
     fn save_dialog(&mut self, form: &Dialog) -> bool {
         let result = match form {
-            Dialog::Group { name, code, .. } => wire::room_code(code.trim())
-                .map_err(str::to_owned)
-                .and_then(|code| {
-                    let name = if name.trim().is_empty() {
-                        code.clone()
-                    } else {
-                        name.trim().to_owned()
-                    };
-                    if name.chars().count() > 48 || name.chars().any(char::is_control) {
-                        return Err("Use até 48 caracteres no nome do grupo.".to_owned());
-                    }
-                    self.core.action(|reply| {
-                        Command::AddGroup(
-                            GroupInfo {
-                                name,
-                                code: code.clone(),
-                            },
-                            reply,
-                        )
-                    })?;
+            Dialog::Group {
+                name,
+                code,
+                joining,
+            } => {
+                let invite = if *joining {
+                    lira_clean::internet::Invite::parse(code)
+                } else {
+                    lira_clean::internet::Invite::create(name)
+                };
+                invite.map_err(str::to_owned).and_then(|invite| {
+                    let code = invite.group_id();
+                    self.core
+                        .action(|reply| Command::JoinInternet(invite, reply))?;
                     self.select(code, wire::GENERAL_CHANNEL.into());
                     Ok(())
-                }),
+                })
+            }
             Dialog::Channel(code) => wire::channel_code(code.trim())
                 .map_err(str::to_owned)
                 .and_then(|code| {
@@ -1273,6 +2002,22 @@ impl App {
                     self.select(group, code);
                     Ok(())
                 }),
+            Dialog::LeaveGroup { code, .. } => {
+                if &self.group == code {
+                    self.leave();
+                }
+                self.core
+                    .action(|reply| Command::LeaveGroup(code.clone(), reply))
+                    .and_then(|()| {
+                        if &self.group == code {
+                            let snapshot = self
+                                .core
+                                .ask(|reply| Command::Snapshot(Conversation::default(), reply))?;
+                            self.select(snapshot.room, wire::GENERAL_CHANNEL.into());
+                        }
+                        Ok(())
+                    })
+            }
             Dialog::Profile { profile, .. } => self
                 .core
                 .action(|reply| Command::SaveProfile(profile.clone(), reply)),
@@ -1293,43 +2038,14 @@ fn field(ui: &mut egui::Ui, name: &str, value: &mut String, multiline: bool) -> 
     })
 }
 
-fn edit<'a>(
+fn edit(
     ui: &mut egui::Ui,
     name: &str,
-    value: &'a mut String,
+    value: &mut String,
     multiline: bool,
-    configure: impl FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
 ) -> egui::Response {
-    use egui::accesskit::{Action, ActionData};
-
-    let id = ui.make_persistent_id(name);
-    // egui 0.34 handles typing but needs this action for assistive text entry.
-    if let Some(text) = ui.input(|input| {
-        input
-            .accesskit_action_requests(id, Action::SetValue)
-            .filter_map(|request| match &request.data {
-                Some(ActionData::Value(text)) => Some(text.to_string()),
-                _ => None,
-            })
-            .last()
-    }) {
-        *value = if multiline {
-            text
-        } else {
-            text.replace(['\r', '\n'], " ")
-        };
-    }
-    let editor = if multiline {
-        egui::TextEdit::multiline(value)
-    } else {
-        egui::TextEdit::singleline(value)
-    };
-    let response = ui.add(configure(editor.id(id)));
-    ui.ctx().accesskit_node_builder(id, |node| {
-        node.set_label(name);
-        node.add_action(Action::SetValue);
-    });
-    response
+    context::edit(ui, name, value, multiline, configure)
 }
 
 fn device_picker(
@@ -1346,87 +2062,183 @@ fn device_picker(
             name.as_str()
         })
         .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(id.is_empty(), "Padrão do sistema")
-                .clicked()
-            {
-                id.clear();
-                name.clear();
-            }
-            for (device, device_name) in devices {
-                if ui.selectable_label(id == device, device_name).clicked() {
-                    id.clone_from(device);
-                    name.clone_from(device_name);
-                }
+            if let Some((device, label)) = device_options(ui, devices, id) {
+                *id = device;
+                *name = label;
             }
         });
 }
 
+fn device_options(
+    ui: &mut egui::Ui,
+    devices: &audio::Devices,
+    selected: &str,
+) -> Option<(String, String)> {
+    let devices = std::iter::once(("", "")).chain(
+        devices
+            .iter()
+            .map(|(id, name)| (id.as_str(), name.as_str())),
+    );
+    let mut choice = None;
+    for (id, name) in devices {
+        let label = if id.is_empty() {
+            "Padrão do sistema"
+        } else {
+            name
+        };
+        let active = selected == id;
+        let response = ui.add(egui::Button::selectable(active, label).truncate());
+        if active {
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    true,
+                    format!("Selecionado: {label}"),
+                )
+            });
+        }
+        if response.on_hover_text(label).clicked() {
+            choice = Some((id.to_owned(), name.to_owned()));
+            ui.close();
+        }
+    }
+    choice
+}
+
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.window.save(storage);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.window.update(ui.ctx());
         self.check_media();
         self.refresh();
+        self.record_diagnostics();
         let ctx = ui.ctx().clone();
         let theme = &THEMES[self.theme];
-        egui::Panel::left("group_rail")
-            .exact_size(66.0)
-            .frame(
-                style::panel(style::RAIL, 6, 8)
-                    .stroke(egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.43))),
-            )
+        const RAIL_WIDTH: f32 = 66.0;
+        const CHANNELS_WIDTH: f32 = 208.0;
+        egui::Panel::left("navigation")
+            .exact_size(RAIL_WIDTH + CHANNELS_WIDTH)
+            .show_separator_line(false)
+            .frame(style::panel(style::SIDEBAR, 0, 0))
             .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.group_rail(ui, theme));
-            });
-        egui::Panel::left("channels")
-            .exact_size(180.0)
-            .frame(
-                style::panel(style::SIDEBAR, 0, 0)
-                    .stroke(egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.43))),
-            )
-            .show_inside(ui, |ui| {
-                egui::Panel::top("group_header")
-                    .exact_size(59.0)
-                    .show_separator_line(false)
-                    .frame(style::panel(style::SIDEBAR, 14, 0))
-                    .show_inside(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            let group_name = self
-                                .snapshot
-                                .groups
-                                .iter()
-                                .find(|group| group.code == self.group)
-                                .map_or(self.group.as_str(), |group| &group.name);
-                            let title = if self.friends { "Amizades" } else { group_name };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(title)
-                                        .font(style::pixel(23.0))
-                                        .color(theme.accent),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
-                theme.rule(ui);
                 egui::Panel::bottom("profile_dock")
                     .show_separator_line(false)
-                    .frame(style::panel(style::SIDEBAR, 10, 8))
+                    .frame(
+                        style::panel(style::CONTROL, 8, 7)
+                            .outer_margin(egui::Margin::same(4))
+                            .corner_radius(9)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.65))),
+                    )
                     .show_inside(ui, |ui| self.profile_dock(ui, theme));
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    style::panel(style::SIDEBAR, 12, 8).show(ui, |ui| self.sidebar(ui, theme));
-                });
+                egui::Panel::left("group_rail")
+                    .exact_size(RAIL_WIDTH)
+                    .frame(
+                        style::panel(style::RAIL, 6, 8)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.43))),
+                    )
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.group_rail(ui, theme));
+                    });
+                egui::Panel::left("channels")
+                    .exact_size(CHANNELS_WIDTH)
+                    .frame(
+                        style::panel(style::SIDEBAR, 0, 0)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.43))),
+                    )
+                    .show_inside(ui, |ui| {
+                        egui::Panel::top("group_header")
+                            .exact_size(59.0)
+                            .show_separator_line(false)
+                            .frame(style::panel(style::SIDEBAR, 14, 0))
+                            .show_inside(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    let group_name = self
+                                        .snapshot
+                                        .groups
+                                        .iter()
+                                        .find(|group| group.code == self.group)
+                                        .map_or(self.group.as_str(), |group| &group.name);
+                                    let title = if self.friends { "Amizades" } else { group_name };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .font(style::pixel(23.0))
+                                                .color(theme.accent),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                        theme.rule(ui);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            style::panel(style::SIDEBAR, 12, 8)
+                                .show(ui, |ui| self.sidebar(ui, theme));
+                        });
+                    });
             });
         egui::CentralPanel::default()
             .frame(style::panel(style::CHAT, 0, 0))
-            .show_inside(ui, |ui| self.center(ui, theme));
+            .show_inside(ui, |ui| {
+                let background = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("chat-context"),
+                    egui::Sense::click(),
+                );
+                self.chat_drop(ui, theme);
+                self.center(ui, theme, frame);
+                context::menu(ui, &background, |ui| {
+                    let clipboard = context::clipboard_text();
+                    if ui
+                        .add_enabled(
+                            clipboard.is_some(),
+                            egui::Button::new("Colar no campo de mensagem"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(text) = clipboard {
+                            self.message.push_str(&text.replace(['\r', '\n'], " "));
+                        }
+                        context::close(ui);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.file_job.is_none(),
+                            egui::Button::new("Enviar arquivo…"),
+                        )
+                        .clicked()
+                    {
+                        context::close(ui);
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_parent(frame)
+                            .set_title("Escolher arquivo do chat")
+                            .pick_file()
+                        {
+                            self.attach(vec![path]);
+                        }
+                    }
+                });
+            });
         self.share_picker(&ctx);
-        self.forms(&ctx);
+        self.forms(&ctx, frame);
+        self.report_panel
+            .show(&ctx, frame, &self.reports, &self.diagnostic_state());
+        style::update_pointer(&ctx);
         ctx.request_repaint_after(Duration::from_millis(80));
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.reports
+            .record("INFO", "shutdown", "Aplicativo encerrado.");
         self.leave();
     }
 }

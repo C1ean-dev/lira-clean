@@ -1,6 +1,31 @@
 import { expect, test } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
+test("[--muted] cursor indica ações disponíveis na interface", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto("/");
+  const send = page.getByRole("button", { name: "Enviar mensagem" });
+  await expect(send).toBeDisabled();
+  await send.hover();
+  await expect(send).not.toHaveCSS("cursor", "pointer");
+
+  const channel = page.getByRole("link", { name: "geral", exact: true });
+  await channel.hover();
+  await expect(channel).toHaveCSS("cursor", "pointer");
+
+  await page.getByRole("button", { name: /configurações do meu perfil/i }).click();
+  const profile = page.getByRole("dialog", { name: "Meu perfil" });
+  for (const control of [
+    profile.getByRole("combobox", { name: "Entrada de áudio" }),
+    profile.getByRole("slider", { name: /Volume de saída/ }),
+    profile.getByRole("checkbox", { name: "Efeitos sonoros do Lira" }),
+    profile.getByText("Efeitos sonoros do Lira", { exact: true }),
+  ]) {
+    await control.hover();
+    await expect(control).toHaveCSS("cursor", "pointer");
+  }
+});
+
 test("chat local, validação e troca de temas", async ({ page }) => {
   await page.setViewportSize({ width: 1680, height: 900 });
   await page.goto("/");

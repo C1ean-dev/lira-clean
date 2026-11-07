@@ -5,6 +5,67 @@ pub const GENERAL_CHANNEL: &str = "geral";
 
 pub const MAX_PACKET: usize = 48 * 1024;
 pub const MAX_MESSAGE: usize = 500;
+pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+impl Attachment {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_attachment_id(&self.id)
+            || self.sha256.len() != 64
+            || !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || self.name.is_empty()
+            || self.name.encode_utf16().count() > 255
+            || self.name.ends_with(['.', ' '])
+            || self
+                .name
+                .chars()
+                .any(|ch| disallowed(ch) || "\\/:*?\"<>|".contains(ch))
+            || self.size > MAX_ATTACHMENT_BYTES
+        {
+            return Err("Anexo inválido. O limite por arquivo é de 100 MB.");
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_attachment_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Content {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<Attachment>,
+}
+
+impl Content {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachment: None,
+        }
+    }
+
+    pub fn validate(&mut self) -> Result<(), &'static str> {
+        if let Some(attachment) = &self.attachment {
+            attachment.validate()?;
+            if self.text.trim().is_empty() {
+                self.text.clear();
+                return Ok(());
+            }
+        }
+        self.text = chat_text(&self.text)?;
+        Ok(())
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -14,12 +75,14 @@ pub enum Packet {
     },
     Chat {
         name: String,
-        text: String,
+        #[serde(flatten)]
+        content: Content,
     },
     ChannelChat {
         channel: String,
         name: String,
-        text: String,
+        #[serde(flatten)]
+        content: Content,
     },
     Channels {
         channels: Vec<String>,
@@ -109,5 +172,17 @@ mod tests {
         assert!(chat_text(&"🪴".repeat(500)).is_ok());
         assert!(chat_text(&"á".repeat(501)).is_err());
         assert!(peer_address("/ip4/127.0.0.1/tcp/5000").is_err());
+        let mut attachment = Attachment {
+            id: "a".repeat(32),
+            name: "relatório.zip".into(),
+            size: MAX_ATTACHMENT_BYTES,
+            sha256: "b".repeat(64),
+        };
+        assert!(attachment.validate().is_ok());
+        attachment.size += 1;
+        assert!(attachment.validate().is_err());
+        attachment.size = 1;
+        attachment.name = "..\\relatório.zip".into();
+        assert!(attachment.validate().is_err());
     }
 }

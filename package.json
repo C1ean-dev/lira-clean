@@ -8,6 +8,10 @@
     "desktop": "electron .",
     "test:desktop": "node --test tests/desktop.smoke.cjs",
     "test:native-lira": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-lira.e2e.ps1",
+    "test:native-context": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-context.e2e.ps1",
+    "test:native-reports": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-reports.e2e.ps1",
+    "test:report-attachments": "node --test tests/report-attachments.test.mjs",
+    "test:native-internet": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-lira.e2e.ps1 -InternetOnly",
     "test:native-prototype": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-prototype.e2e.ps1",
     "dist:win": "install-electron && cargo build --release --locked && node scripts/windows-resources.cjs && electron-builder --win nsis --x64"
   },

@@ -3,8 +3,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use libp2p::{PeerId, identity::Keypair};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,43 @@ use crate::{call, wire};
 
 const CONTACT_LIMIT: usize = 64;
 const MESSAGE_LIMIT: usize = 100;
+pub const MAX_AVATAR_BYTES: usize = 512 * 1024;
+pub const MAX_AVATAR_DATA: usize = MAX_AVATAR_BYTES.div_ceil(3) * 4;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Avatar(Arc<str>);
+
+impl Avatar {
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::valid_bytes(bytes).then(|| Self(STANDARD.encode(bytes).into()))
+    }
+
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        if self.0.len() > MAX_AVATAR_DATA {
+            return None;
+        }
+        let bytes = STANDARD.decode(&*self.0).ok()?;
+        Self::valid_bytes(&bytes).then_some(bytes)
+    }
+
+    fn valid_bytes(bytes: &[u8]) -> bool {
+        bytes.len() <= MAX_AVATAR_BYTES
+            && (bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                || bytes.starts_with(b"GIF87a")
+                || bytes.starts_with(b"GIF89a"))
+    }
+}
+
+fn validate_avatar(avatar: &Option<Avatar>) -> Result<(), &'static str> {
+    if avatar
+        .as_ref()
+        .is_some_and(|avatar| avatar.bytes().is_none())
+    {
+        return Err("Imagem de perfil inválida.");
+    }
+    Ok(())
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -68,6 +107,8 @@ pub struct Profile {
     pub card: Card,
     #[serde(default)]
     pub audio: Audio,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<Avatar>,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
@@ -82,7 +123,8 @@ pub enum Relationship {
 pub struct DirectMessage {
     id: String,
     pub sequence: u64,
-    pub text: String,
+    #[serde(flatten)]
+    pub content: wire::Content,
     pub mine: bool,
 }
 
@@ -90,6 +132,8 @@ pub struct DirectMessage {
 pub struct Contact {
     pub card: Card,
     pub relationship: Relationship,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<Avatar>,
     #[serde(default)]
     pub messages: VecDeque<DirectMessage>,
 }
@@ -100,6 +144,10 @@ struct Data {
     profile: Profile,
     #[serde(default)]
     contacts: BTreeMap<String, Contact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    internet_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    internet_contacts: BTreeMap<String, crate::internet::routing::SignedContact>,
 }
 
 pub struct Store {
@@ -109,6 +157,57 @@ pub struct Store {
 }
 
 impl Store {
+    pub(crate) fn internet_groups(&self) -> impl Iterator<Item = crate::internet::Invite> + '_ {
+        self.data
+            .internet_groups
+            .iter()
+            .filter_map(|link| crate::internet::Invite::parse(link).ok())
+    }
+
+    pub(crate) fn remember_group(
+        &mut self,
+        invite: &crate::internet::Invite,
+    ) -> Result<(), &'static str> {
+        self.update(|data| data.internet_groups.push(invite.link()))
+    }
+
+    pub(crate) fn internet_contacts(&self) -> Vec<crate::internet::routing::SignedContact> {
+        self.data.internet_contacts.values().cloned().collect()
+    }
+
+    pub(crate) fn forget_group(
+        &mut self,
+        group: &str,
+        replacement: Option<&crate::internet::Invite>,
+    ) -> Result<(), &'static str> {
+        self.update(|data| {
+            data.internet_groups.retain(|link| {
+                crate::internet::Invite::parse(link)
+                    .map_or(true, |invite| invite.group_id() != group)
+            });
+            if let Some(invite) = replacement {
+                data.internet_groups.push(invite.link());
+            }
+        })
+    }
+
+    pub(crate) fn remember_contact(
+        &mut self,
+        peer: PeerId,
+        contact: crate::internet::routing::SignedContact,
+    ) {
+        let id = peer.to_string();
+        if self.data.internet_contacts.get(&id) == Some(&contact) {
+            return;
+        }
+        let _ = self.update(|data| {
+            if data.internet_contacts.len() >= 64 && !data.internet_contacts.contains_key(&id) {
+                data.internet_contacts.pop_first();
+            }
+            data.internet_contacts.insert(id, contact);
+        });
+    }
+
     pub fn open(
         path: Option<&Path>,
         name: String,
@@ -147,8 +246,11 @@ impl Store {
                             bio: String::new(),
                         },
                         audio: Audio::default(),
+                        avatar: None,
                     },
                     contacts: BTreeMap::new(),
+                    internet_groups: Vec::new(),
+                    internet_contacts: BTreeMap::new(),
                 },
                 key,
             )
@@ -209,6 +311,9 @@ impl Store {
 
     pub fn set_profile(&mut self, mut profile: Profile) -> Result<(), &'static str> {
         profile.card = profile.card.validate()?;
+        if profile.avatar != self.data.profile.avatar {
+            validate_avatar(&profile.avatar)?;
+        }
         if profile.audio.volume > 200
             || profile.audio.microphone > 200
             || [
@@ -248,6 +353,7 @@ impl Store {
                 Contact {
                     card,
                     relationship: next,
+                    avatar: None,
                     messages: VecDeque::new(),
                 },
             );
@@ -287,14 +393,36 @@ impl Store {
         })
     }
 
+    pub fn refresh_avatar(
+        &mut self,
+        peer: PeerId,
+        avatar: Option<Avatar>,
+    ) -> Result<(), &'static str> {
+        let id = peer.to_string();
+        let contact = self
+            .data
+            .contacts
+            .get(&id)
+            .ok_or("Contato não encontrado.")?;
+        if contact.avatar == avatar {
+            return Ok(());
+        }
+        validate_avatar(&avatar)?;
+        self.update(|data| {
+            if let Some(contact) = data.contacts.get_mut(&id) {
+                contact.avatar = avatar;
+            }
+        })
+    }
+
     pub fn message(
         &mut self,
         peer: PeerId,
         id: String,
-        text: String,
+        mut content: wire::Content,
         mine: bool,
     ) -> Result<(), &'static str> {
-        let text = wire::chat_text(&text)?;
+        content.validate()?;
         if !valid_message_id(&id) {
             return Err("Identificador de mensagem inválido.");
         }
@@ -322,7 +450,7 @@ impl Store {
                 contact.messages.push_back(DirectMessage {
                     id,
                     sequence,
-                    text,
+                    content,
                     mine,
                 });
             }
@@ -346,18 +474,34 @@ pub enum Action {
     Message {
         peer: String,
         id: String,
-        text: String,
+        #[serde(flatten)]
+        content: wire::Content,
     },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Packet {
-    Invite { card: Card },
-    Accept { card: Card },
-    Profile { card: Card },
-    Message { id: String, text: String },
-    Media { event: call::Event },
+    Invite {
+        card: Card,
+    },
+    Accept {
+        card: Card,
+    },
+    Profile {
+        card: Card,
+    },
+    Avatar {
+        avatar: Option<Avatar>,
+    },
+    Message {
+        id: String,
+        #[serde(flatten)]
+        content: wire::Content,
+    },
+    Media {
+        event: call::Event,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -371,6 +515,8 @@ pub struct ContactView {
     pub id: String,
     pub card: Card,
     pub relationship: Relationship,
+    #[serde(skip)]
+    pub avatar: Option<Avatar>,
     pub online: bool,
     pub in_call: bool,
 }

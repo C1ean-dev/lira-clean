@@ -2,15 +2,23 @@
 
 #[path = "native/app.rs"]
 mod app;
+#[path = "native/context.rs"]
+mod context;
+#[path = "native/files.rs"]
+mod files;
 #[path = "native/media.rs"]
 mod media;
+#[path = "native/reports.rs"]
+mod reports;
+#[path = "native/window.rs"]
+mod window;
 
 use std::{
     error::Error,
-    io,
+    io::{self, Read as _, Write as _},
     path::PathBuf,
-    process::{Child, Command as Process},
-    sync::mpsc::Sender,
+    process::{Child, Command as Process, Stdio},
+    sync::{Arc, Mutex, mpsc::Sender},
     thread,
     time::{Duration, Instant},
 };
@@ -28,12 +36,18 @@ pub type ErrorBox = Box<dyn Error + Send + Sync>;
 struct Options {
     name: String,
     peers: Vec<Multiaddr>,
+    bootstrap: Vec<Multiaddr>,
+    no_discovery: bool,
+    relay_only: bool,
+    p2p_config: Option<PathBuf>,
     directory: PathBuf,
     local_pair: bool,
     second: bool,
     quiet: bool,
     fixture: bool,
+    file_rate: Option<u64>,
     show_fixture: bool,
+    report_endpoint: Option<String>,
 }
 
 impl Options {
@@ -42,6 +56,10 @@ impl Options {
         let mut result = Self {
             name: "Visitante".into(),
             peers: Vec::new(),
+            bootstrap: Vec::new(),
+            no_discovery: false,
+            relay_only: false,
+            p2p_config: None,
             directory: std::env::var_os("APPDATA")
                 .map(PathBuf::from)
                 .ok_or_else(|| io::Error::other("Pasta de dados do Windows indisponível"))?
@@ -50,7 +68,9 @@ impl Options {
             second: false,
             quiet: false,
             fixture: false,
+            file_rate: None,
             show_fixture: false,
+            report_endpoint: None,
         };
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -69,6 +89,20 @@ impl Options {
                         wire::peer_address(&value.to_string_lossy()).map_err(io::Error::other)?,
                     );
                 }
+                Some("--p2p-bootstrap") => {
+                    let address = args
+                        .next()
+                        .ok_or_else(|| io::Error::other("Informe o endereço do nó público."))?;
+                    result.bootstrap.push(address.to_string_lossy().parse()?);
+                }
+                Some("--no-discovery") => result.no_discovery = true,
+                Some("--p2p-relay-only") => result.relay_only = true,
+                Some("--p2p-config") => {
+                    result.p2p_config =
+                        Some(args.next().map(PathBuf::from).ok_or_else(|| {
+                            io::Error::other("Informe o arquivo de nós públicos.")
+                        })?);
+                }
                 Some("--dados") => {
                     result.directory = args
                         .next()
@@ -79,45 +113,169 @@ impl Options {
                 Some("--segunda-conta") => result.second = true,
                 Some("--mute-audio") => result.quiet = true,
                 Some("--fixture-audio") => result.fixture = true,
+                Some("--fixture-file-rate") => {
+                    let rate = args.next().ok_or_else(|| {
+                        io::Error::other("Informe a taxa de transferência de teste.")
+                    })?;
+                    result.file_rate = Some(
+                        rate.to_string_lossy()
+                            .parse::<std::num::NonZeroU64>()?
+                            .get(),
+                    );
+                }
                 Some("--fonte-teste") => result.show_fixture = true,
+                Some("--fixture-report-url") => {
+                    result.report_endpoint = Some(
+                        args.next()
+                            .ok_or_else(|| {
+                                io::Error::other("Informe o endereço do servidor de teste.")
+                            })?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
                 _ => return Err(io::Error::other("Argumento do Lira Nativo inválido").into()),
             }
         }
         result.fixture &= result.quiet;
+        if let Some(endpoint) = &result.report_endpoint {
+            let url = url::Url::parse(endpoint)?;
+            if !result.fixture
+                || url.scheme() != "http"
+                || url.host_str() != Some("127.0.0.1")
+                || url.username() != ""
+                || url.password().is_some()
+            {
+                return Err(io::Error::other("O servidor de relatórios de teste exige --fixture-audio, --mute-audio e endereço HTTP 127.0.0.1.").into());
+            }
+        }
+        if result.file_rate.is_some() && !result.fixture {
+            return Err(
+                io::Error::other("A taxa de teste exige --fixture-audio e --mute-audio.").into(),
+            );
+        }
         Ok(result)
+    }
+
+    fn profile_path(&self) -> PathBuf {
+        if self.local_pair || self.second {
+            self.directory
+                .join("teste")
+                .join(if self.second { "Nara" } else { "Mika" })
+        } else {
+            self.directory.join("profile")
+        }
     }
 }
 
 pub struct Core {
     pub runtime: Runtime,
     handle: Handle,
+    identity: libp2p::identity::Keypair,
+    forwarders: Arc<Mutex<Vec<libp2p::PeerId>>>,
+    reports: Arc<reports::Reports>,
 }
 
 impl Core {
-    fn start(options: &Options) -> Result<(Self, libp2p_stream::Control), ErrorBox> {
+    fn start(
+        options: &Options,
+        initial: Option<lira_clean::internet::Invite>,
+        reports: Arc<reports::Reports>,
+    ) -> Result<(Self, libp2p_stream::Control), ErrorBox> {
         let runtime = Runtime::new()?;
-        let profile = if options.local_pair || options.second {
-            options
-                .directory
-                .join("teste")
-                .join(if options.second { "Nara" } else { "Mika" })
-        } else {
-            options.directory.join("profile")
-        };
+        let profile = options.profile_path();
+        let mut bootstrap = lira_clean::internet::bootstrap::Bootstrap::load(
+            &profile,
+            options.p2p_config.as_deref(),
+        )?;
+        let mut addresses = options.bootstrap.clone();
+        addresses.extend(bootstrap.addresses.clone());
+        let forwarders = Arc::new(Mutex::new(bootstrap.media_nodes.clone()));
         let (node, handle) = {
             let _guard = runtime.enter();
-            Node::new(
+            let (node, handle) = Node::with_internet(
                 "sala-lira".into(),
                 options.name.clone(),
-                !options.local_pair && !options.second,
+                !options.local_pair && !options.second && !options.no_discovery,
                 "/ip4/0.0.0.0/udp/0/quic-v1".parse()?,
                 options.peers.clone(),
                 Some(&profile),
-            )?
+                Some(
+                    lira_clean::internet::routing::Settings::new(addresses).map(|settings| {
+                        if options.relay_only {
+                            settings.with_relay_only()
+                        } else {
+                            settings
+                        }
+                    })?,
+                ),
+            )?;
+            (node.require_internet_groups(initial)?, handle)
         };
         let streams = node.native_streams();
-        runtime.spawn(node.run());
-        Ok((Self { runtime, handle }, streams))
+        let identity = node.native_identity();
+        let node_reports = reports.clone();
+        runtime.spawn(async move {
+            if let Err(error) = node.run().await {
+                node_reports.record("ERROR", "p2p-stopped", &error.to_string());
+            }
+        });
+        if !options.local_pair && !options.second && !bootstrap.public_key.is_empty() {
+            let runtime_handle = runtime.handle().clone();
+            let node = handle.clone();
+            let current_forwarders = forwarders.clone();
+            let reports = reports.clone();
+            runtime.spawn(async move {
+                loop {
+                    let fetched_reports = reports.clone();
+                    let fetched = runtime_handle
+                        .spawn_blocking(move || {
+                            match bootstrap
+                                .fetch()
+                                .and_then(|manifest| bootstrap.accept(manifest))
+                            {
+                                Ok(()) => fetched_reports.record(
+                                    "INFO",
+                                    "bootstrap-updated",
+                                    "Lista assinada de nós públicos atualizada.",
+                                ),
+                                Err(error) => fetched_reports.record(
+                                    "ERROR",
+                                    "bootstrap-update",
+                                    &error.to_string(),
+                                ),
+                            }
+                            bootstrap
+                        })
+                        .await;
+                    let Ok(current) = fetched else {
+                        break;
+                    };
+                    bootstrap = current;
+                    if let Ok(mut peers) = current_forwarders.lock() {
+                        *peers = bootstrap.media_nodes.clone();
+                    }
+                    let _ = bootstrap.save(&profile);
+                    if let Ok(settings) =
+                        lira_clean::internet::routing::Settings::new(bootstrap.addresses.clone())
+                        && node.send(Command::UpdateBootstrap(settings)).await.is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                }
+            });
+        }
+        Ok((
+            Self {
+                runtime,
+                handle,
+                identity,
+                forwarders,
+                reports,
+            },
+            streams,
+        ))
     }
 
     pub fn ask<T: Send>(
@@ -180,13 +338,23 @@ pub fn room_error(error: RoomError) -> String {
 pub fn id() -> Result<String, String> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hex(&bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 struct Second(Child);
 
 impl Drop for Second {
     fn drop(&mut self) {
+        // Nara saves its placement when the pipe closes.
+        drop(self.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         if matches!(self.0.try_wait(), Ok(None)) {
             let _ = self.0.kill();
             let _ = self.0.wait();
@@ -209,14 +377,26 @@ fn open_second(core: &Core, options: &Options) -> Result<Second, ErrorBox> {
             command
                 .args(["--segunda-conta", "--nome", "Nara", "--peer", address])
                 .arg("--dados")
-                .arg(&options.directory);
+                .arg(&options.directory)
+                .stdin(Stdio::piped());
             if options.quiet {
                 command.arg("--mute-audio");
             }
             if options.fixture {
                 command.arg("--fixture-audio");
             }
-            return Ok(Second(command.spawn()?));
+            let invite = core
+                .ask(|reply| Command::CopyInvite(snapshot.room.clone(), reply))?
+                .ok_or_else(|| io::Error::other("Convite do grupo de teste indisponível."))?;
+            let mut second = Second(command.spawn()?);
+            let input = second
+                .0
+                .stdin
+                .as_mut()
+                .ok_or_else(|| io::Error::other("Canal de teste indisponível."))?;
+            writeln!(input, "{invite}")?;
+            input.flush()?;
+            return Ok(second);
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other("A conta Mika não publicou o endereço P2P.").into());
@@ -230,7 +410,10 @@ fn main() -> Result<(), ErrorBox> {
         let message = error.to_string();
         let _ = eframe::run_ui_native(
             "Lira Nativo - Falha ao iniciar",
-            Default::default(),
+            eframe::NativeOptions {
+                persist_window: false,
+                ..Default::default()
+            },
             move |ui, _| {
                 ui.heading("Falha ao iniciar o Lira");
                 ui.label(&message);
@@ -264,7 +447,39 @@ fn run() -> Result<(), ErrorBox> {
     if options.local_pair {
         options.name = "Mika".into();
     }
-    let (core, control) = Core::start(&options)?;
+    let reports = reports::Reports::open(&options.profile_path(), options.report_endpoint.clone());
+    reports.record(
+        "INFO",
+        "startup",
+        &format!(
+            "Lira Clean Nativo {}; muted={}; fixture={}; relay_only={}",
+            env!("CARGO_PKG_VERSION"),
+            options.quiet,
+            options.fixture,
+            options.relay_only
+        ),
+    );
+    let panic_reports = reports.clone();
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Panic payloads can contain user data. Retain only the source location.
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_default();
+        panic_reports.record("ERROR", "panic", &location);
+        previous_hook(info);
+    }));
+    let initial = if options.second {
+        let mut link = String::new();
+        io::stdin().read_line(&mut link)?;
+        Some(lira_clean::internet::Invite::parse(&link).map_err(io::Error::other)?)
+    } else {
+        None
+    };
+    let (core, control) = Core::start(&options, initial, reports.clone()).inspect_err(|error| {
+        reports.record("ERROR", "startup-failed", &error.to_string());
+    })?;
     let _second = if options.local_pair {
         Some(open_second(&core, &options)?)
     } else {
@@ -276,14 +491,27 @@ fn run() -> Result<(), ErrorBox> {
     let media = media::Media::new(
         core.runtime.handle().clone(),
         snapshot.local.id.parse()?,
-        control,
+        control.clone(),
         options.quiet,
+        core.identity.clone(),
+        core.forwarders
+            .lock()
+            .map(|peers| peers.clone())
+            .unwrap_or_default(),
+    )?;
+    let files = files::Files::new(
+        core.runtime.handle(),
+        options.profile_path().join("attachments"),
+        control,
+        core.handle.clone(),
+        snapshot.local.id.parse()?,
+        options.file_rate,
     )?;
     let marker = if options.quiet { " [--muted]" } else { "" };
     let title = format!("Lira Clean Nativo — {}{marker}", snapshot.local.name);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 720.0])
-        .with_min_inner_size([640.0, 530.0]);
+        .with_min_inner_size(window::MIN_SIZE);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -294,6 +522,8 @@ fn run() -> Result<(), ErrorBox> {
     }
     let native = eframe::NativeOptions {
         viewport,
+        persist_window: false,
+        persistence_path: Some(options.profile_path().join("window.ron")),
         ..Default::default()
     };
     eframe::run_native(
@@ -301,12 +531,22 @@ fn run() -> Result<(), ErrorBox> {
         native,
         Box::new(move |context| {
             app::configure_ui(&context.egui_ctx);
+            crate::context::spelling::initialize(&context.egui_ctx);
+            if options.second {
+                let ctx = context.egui_ctx.clone();
+                thread::spawn(move || {
+                    let _ = io::stdin().read(&mut [0]);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
             Ok(Box::new(app::App::new(
                 core,
                 media,
                 snapshot,
                 options.quiet,
                 options.fixture,
+                window::Layout::load(context.storage),
+                files,
             )))
         }),
     )

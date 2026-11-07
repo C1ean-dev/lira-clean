@@ -1,0 +1,312 @@
+From 4a704af97dfb2e5600affbcc76c289d6d3f7228e Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 7 Nov 2026 16:04:10 -0300
+Subject: [PATCH] fix(reports): expose original attachment downloads and inline
+ images
+
+---
+ issueReporter.js                 |   7 ++
+ reportAttachments.mjs            | 120 +++++++++++++++++++++++++++++++
+ server.js                        |   7 +-
+ test/cleanIssueReporter.test.mjs |  29 +++++++-
+ test/reportAttachments.test.mjs  |  61 ++++++++++++++++
+ 5 files changed, 222 insertions(+), 2 deletions(-)
+ create mode 100644 reportAttachments.mjs
+ create mode 100644 test/reportAttachments.test.mjs
+
+diff --git a/issueReporter.js b/issueReporter.js
+index 563b7ea..eb7a49b 100644
+--- a/issueReporter.js
++++ b/issueReporter.js
+@@ -1,3 +1,5 @@
++import { buildAttachmentLinks, attachmentMarkdown } from './reportAttachments.mjs'
++
+ const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000 // 1 hora (limite de 5 chamadas por hora)
+ const MAX_REQUESTS_PER_WINDOW = 5
+ 
+@@ -8,6 +10,7 @@ export function createIssueReporterHandler({
+   rateLimitWindowMs = RATE_LIMIT_WINDOW_MS,
+   maxRequestsPerWindow = MAX_REQUESTS_PER_WINDOW,
+   targetRepository,
++  attachmentBaseUrl,
+ } = {}) {
+   const clients = new Map()
+ 
+@@ -163,6 +166,9 @@ export function createIssueReporterHandler({
+         body = parts.join('\n')
+       }
+ 
++      const attachments = buildAttachmentLinks(gistUrl, rawFiles, attachmentBaseUrl)
++      body += attachmentMarkdown(attachments)
++
+       // 3. Criação da Issue no GitHub
+       const issueRes = await fetcher(`https://api.github.com/repos/${targetRepo}/issues`, {
+         method: 'POST',
+@@ -195,6 +201,7 @@ export function createIssueReporterHandler({
+           issueUrl: issueData.html_url,
+           issueNumber: issueData.number,
+           gistUrl: gistUrl || undefined,
++          attachments,
+         })
+       )
+     } catch (err) {
+diff --git a/reportAttachments.mjs b/reportAttachments.mjs
+new file mode 100644
+index 0000000..7de9b65
+--- /dev/null
++++ b/reportAttachments.mjs
+@@ -0,0 +1,120 @@
++import { createHash } from 'node:crypto'
++
++const MAX_FILE = 2 * 1024 * 1024
++const MAX_JSON = 10 * 1024 * 1024
++const GIST_ID = /^[a-f0-9]{5,64}$/i
++const SHA256 = /^[a-f0-9]{64}$/
++
++export function attachmentManifest(rawFiles) {
++  const file = rawFiles?.find(file => file?.name === 'anexos-manifesto.json')
++  if (!file || typeof file.content !== 'string' || file.content.length > 32768) return []
++  try {
++    const items = JSON.parse(file.content)
++    if (!Array.isArray(items) || items.length > 8) return []
++    if (!items.every((item, index) => item && typeof item.name === 'string' && item.name.length > 0 && item.name.length <= 255 &&
++      !/[\\/\x00-\x1f\x7f]/.test(item.name) && !['.', '..'].includes(item.name) &&
++      Number.isSafeInteger(item.size) && item.size >= 0 && item.size <= MAX_FILE && SHA256.test(item.sha256) &&
++      Array.isArray(item.parts) && item.parts.length <= 8 && item.parts.every((part, partIndex) =>
++        part === `anexo-${String(index + 1).padStart(3, '0')}.parte-${String(partIndex + 1).padStart(3, '0')}.b64`))) return []
++    return items
++  } catch { return [] }
++}
++
++export function buildAttachmentLinks(gistUrl, rawFiles, baseUrl) {
++  if (!baseUrl) return []
++  try {
++    const gist = new URL(gistUrl)
++    const id = gist.pathname.split('/').filter(Boolean).at(-1)
++    if (gist.protocol !== 'https:' || gist.hostname !== 'gist.github.com' || !GIST_ID.test(id)) return []
++    return attachmentManifest(rawFiles).map((item, index) => ({
++      name: item.name, size: item.size, sha256: item.sha256,
++      url: `${baseUrl}/${id}/${index}`,
++      image: /\.(png|jpe?g|gif|webp)$/i.test(item.name),
++    }))
++  } catch { return [] }
++}
++
++export function attachmentMarkdown(files) {
++  if (!files.length) return ''
++  const escape = name => name.replace(/[\\[\]()!<>`*_]/g, '\\$&')
++  return '\n\n### Arquivos enviados\n\n' + files.map(file =>
++    `[Baixar ${escape(file.name)}](${file.url}) (${file.size} bytes)\n` +
++    (file.image ? `\n![${escape(file.name)}](${file.url})\n` : '')).join('\n')
++}
++
++async function readText(response, limit) {
++  if (!response.ok) throw new Error('upstream')
++  const chunks = []
++  let bytes = 0
++  for await (const chunk of response.body) {
++    bytes += chunk.length
++    if (bytes > limit) throw new Error('limit')
++    chunks.push(Buffer.from(chunk))
++  }
++  return Buffer.concat(chunks).toString('utf8')
++}
++
++async function gistFile(file, gistId, fetcher, limit = 500000) {
++  if (!file) throw new Error('missing')
++  if (!file.truncated && typeof file.content === 'string') {
++    if (Buffer.byteLength(file.content) > limit) throw new Error('limit')
++    return file.content
++  }
++  const url = new URL(file.raw_url)
++  if (url.protocol !== 'https:' || url.hostname !== 'gist.githubusercontent.com' || url.username || url.password ||
++      url.pathname.split('/')[2]?.toLowerCase() !== gistId.toLowerCase()) throw new Error('raw-url')
++  // Never forward the bot credential to a raw-file host or follow redirects.
++  return readText(await fetcher(url.href, { redirect: 'error', signal: AbortSignal.timeout(8000) }), limit)
++}
++
++function imageType(bytes) {
++  if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png'
++  if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'image/jpeg'
++  if (['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))) return 'image/gif'
++  if (bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
++  return null
++}
++
++export function createReportAttachmentHandler({ env = process.env, fetch: fetcher = globalThis.fetch } = {}) {
++  let active = 0
++  return async (req, res) => {
++    res.setHeader('X-Content-Type-Options', 'nosniff')
++    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
++    res.setHeader('Access-Control-Allow-Origin', '*')
++    res.setHeader('Cache-Control', 'no-store')
++    const fail = status => { res.statusCode = status; res.end('Arquivo indisponível.') }
++    if (!['GET', 'HEAD'].includes(req.method)) { res.setHeader('Allow', 'GET, HEAD'); fail(405); return }
++    const id = req.params?.gistId
++    const position = req.params?.index
++    if (!GIST_ID.test(id || '') || !/^[0-7]$/.test(position || '')) { fail(404); return }
++    if (active >= 8) { fail(503); return }
++    active++
++    try {
++      const token = env.GITHUB_REPORT_TOKEN || env.GITHUB_TOKEN
++      const headers = { 'User-Agent': 'Lira-Signaling-Server', Accept: 'application/vnd.github+json' }
++      if (token) headers.Authorization = `Bearer ${token}`
++      const gist = JSON.parse(await readText(await fetcher(`https://api.github.com/gists/${id}`, {
++        headers, redirect: 'error', signal: AbortSignal.timeout(8000),
++      }), MAX_JSON))
++      if (typeof gist.description !== 'string' || !gist.description.startsWith('Logs da Issue:')) throw new Error('not-a-report')
++      const manifestText = await gistFile(gist.files?.['anexos-manifesto.json'], id, fetcher, 32768)
++      const item = attachmentManifest([{ name: 'anexos-manifesto.json', content: manifestText }])[Number(position)]
++      if (!item) throw new Error('missing')
++      const parts = await Promise.all(item.parts.map(part => gistFile(gist.files?.[part], id, fetcher)))
++      const encoded = parts.join('')
++      if (encoded.length !== Math.ceil(item.size / 3) * 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw new Error('encoding')
++      const bytes = Buffer.from(encoded, 'base64')
++      if (bytes.length !== item.size || createHash('sha256').update(bytes).digest('hex') !== item.sha256) throw new Error('hash')
++      const type = imageType(bytes)
++      const name = item.name.replace(/[^a-zA-Z0-9._-]/g, '_')
++      res.setHeader('Content-Type', type || 'application/octet-stream')
++      res.setHeader('Content-Disposition', `${type ? 'inline' : 'attachment'}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(item.name).replace(/'/g, '%27')}`)
++      res.setHeader('Cache-Control', 'public, max-age=3600')
++      res.setHeader('ETag', `"${item.sha256}"`)
++      res.setHeader('Content-Length', String(bytes.length))
++      res.statusCode = 200
++      res.end(req.method === 'HEAD' ? undefined : bytes)
++    } catch { fail(404) }
++    finally { active-- }
++  }
++}
+diff --git a/server.js b/server.js
+index 87d7080..4a836e4 100644
+--- a/server.js
++++ b/server.js
+@@ -5,6 +5,7 @@ import { WebSocketServer } from 'ws'
+ import { createPublicRoomsHub } from './publicRooms.js'
+ import { createTurnCredentialsHandler } from './turnCredentials.js'
+ import { createIssueReporterHandler } from './issueReporter.js'
++import { createReportAttachmentHandler } from './reportAttachments.mjs'
+ 
+ const port = process.env.PORT || 9000
+ 
+@@ -13,7 +14,11 @@ const app = express()
+ app.set('trust proxy', 1)
+ app.all('/turn/credentials', createTurnCredentialsHandler())
+ app.all('/report-issue', express.json({ limit: '10mb' }), createIssueReporterHandler())
+-app.all('/report-issue/lira-clean', express.json({ limit: '10mb' }), createIssueReporterHandler({ targetRepository: 'C1ean-dev/lira-clean' }))
++app.all('/report-issue/lira-clean', express.json({ limit: '10mb' }), createIssueReporterHandler({
++  targetRepository: 'C1ean-dev/lira-clean',
++  attachmentBaseUrl: 'https://lira-signaling.onrender.com/report-issue/lira-clean/attachments',
++}))
++app.get('/report-issue/lira-clean/attachments/:gistId/:index', createReportAttachmentHandler())
+ const httpServer = createServer(app)
+ let signalingSocketServer
+ let signalingPath
+diff --git a/test/cleanIssueReporter.test.mjs b/test/cleanIssueReporter.test.mjs
+index 01e6066..40881a4 100644
+--- a/test/cleanIssueReporter.test.mjs
++++ b/test/cleanIssueReporter.test.mjs
+@@ -26,6 +26,33 @@ test('the native route pins lira-clean even when legacy env and payload request
+ test('the server exposes an isolated native reporting route', async () => {
+   const { readFile } = await import('node:fs/promises')
+   const server = await readFile(new URL('../server.js', import.meta.url), 'utf8')
+-  assert.match(server, /app\.all\('\/report-issue\/lira-clean',.*createIssueReporterHandler\(\{ targetRepository: 'C1ean-dev\/lira-clean' \}\)/)
++  assert.match(server, /app\.all\('\/report-issue\/lira-clean',[\s\S]*?createIssueReporterHandler\(\{\s*targetRepository: 'C1ean-dev\/lira-clean'/)
+   assert.match(server, /app\.all\('\/report-issue',.*createIssueReporterHandler\(\)\)/)
+ })
++
++test('native reports publish clickable original files and embed screenshots', async () => {
++  const { createHash } = await import('node:crypto')
++  const data = Buffer.from('png-content')
++  const calls = []
++  const handler = createIssueReporterHandler({
++    env: { GITHUB_REPORT_TOKEN: 'test-token' }, targetRepository: 'C1ean-dev/lira-clean',
++    attachmentBaseUrl: 'https://lira-signaling.onrender.com/report-issue/lira-clean/attachments',
++    fetch: async (url, options) => {
++      calls.push({ url, options })
++      return { ok: true, json: async () => ({ html_url: url.endsWith('/gists') ? 'https://gist.github.com/test/abcdef1234' : 'https://github.com/C1ean-dev/lira-clean/issues/1', number: 1 }) }
++    },
++  })
++  const response = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
++  await handler({ method: 'POST', ip: '127.0.0.1', body: {
++    title: 'Screenshot', description: 'The screenshot shows the problem',
++    rawFiles: [
++      { name: 'anexos-manifesto.json', content: JSON.stringify([{ name: 'image.png', size: data.length, sha256: createHash('sha256').update(data).digest('hex'), parts: ['anexo-001.parte-001.b64'] }]) },
++      { name: 'anexo-001.parte-001.b64', content: data.toString('base64') },
++    ],
++  } }, response)
++  const issue = JSON.parse(calls[1].options.body)
++  assert.match(issue.body, /!\[image\.png\]\(https:\/\/lira-signaling.onrender.com\/report-issue\/lira-clean\/attachments\/abcdef1234\/0\)/)
++  assert.match(issue.body, /Baixar image\.png/)
++  assert.equal(response.body.attachments[0].name, 'image.png')
++  assert.equal(response.body.attachments[0].size, data.length)
++})
+diff --git a/test/reportAttachments.test.mjs b/test/reportAttachments.test.mjs
+new file mode 100644
+index 0000000..ee77aed
+--- /dev/null
++++ b/test/reportAttachments.test.mjs
+@@ -0,0 +1,61 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { createHash } from 'node:crypto'
++import { buildAttachmentLinks, attachmentMarkdown, createReportAttachmentHandler } from '../reportAttachments.mjs'
++
++const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=', 'base64')
++function files(bytes = png) {
++  return [
++    { name: 'anexos-manifesto.json', content: JSON.stringify([{ name: 'image.png', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), parts: ['anexo-001.parte-001.b64'] }]) },
++    { name: 'anexo-001.parte-001.b64', content: bytes.toString('base64') },
++  ]
++}
++function response() {
++  return { headers: {}, statusCode: 200, setHeader(key, value) { this.headers[key] = value }, end(body) { this.body = body } }
++}
++test('report images have a downloadable original and an inline GitHub image', async () => {
++  const raw = files()
++  const links = buildAttachmentLinks('https://gist.github.com/lira/abcdef1234', raw, 'https://lira-signaling.onrender.com/report-issue/lira-clean/attachments')
++  assert.match(attachmentMarkdown(links), /!\[image\.png\]\(https:/)
++  assert.match(attachmentMarkdown(links), /Baixar image\.png/)
++  const handler = createReportAttachmentHandler({ fetch: async () => new Response(JSON.stringify({ description: 'Logs da Issue: native', files: Object.fromEntries(raw.map(file => [file.name, file])) })) })
++  const res = response()
++  await handler({ method: 'GET', params: { gistId: 'abcdef1234', index: '0' } }, res)
++  assert.equal(res.statusCode, 200)
++  assert.equal(res.headers['Content-Type'], 'image/png')
++  assert.match(res.headers['Content-Disposition'], /inline.*image\.png/)
++  assert.deepEqual(res.body, png)
++})
++test('incomplete or tampered files are rejected instead of returning corrupt downloads', async () => {
++  const raw = files()
++  raw[1].content = Buffer.from('tampered').toString('base64')
++  const handler = createReportAttachmentHandler({ fetch: async () => new Response(JSON.stringify({ description: 'Logs da Issue: native', files: Object.fromEntries(raw.map(file => [file.name, file])) })) })
++  const res = response()
++  await handler({ method: 'GET', params: { gistId: 'abcdef1234', index: '0' } }, res)
++  assert.equal(res.statusCode, 404)
++})
++test('raw redirects and arbitrary hosts never receive the GitHub credential', async () => {
++  const raw = files()
++  const data = Object.fromEntries(raw.map(file => [file.name, file]))
++  data[raw[1].name] = { truncated: true, raw_url: 'https://example.com/private' }
++  let calls = 0
++  const handler = createReportAttachmentHandler({ env: { GITHUB_REPORT_TOKEN: 'private' }, fetch: async () => {
++    calls++
++    return new Response(JSON.stringify({ description: 'Logs da Issue: native', files: data }))
++  } })
++  const res = response()
++  await handler({ method: 'GET', params: { gistId: 'abcdef1234', index: '0' } }, res)
++  assert.equal(res.statusCode, 404)
++  assert.equal(calls, 1)
++})
++test('active content is downloaded and invalid identifiers are rejected', async () => {
++  const raw = files(Buffer.from('<html><script>alert(1)</script></html>'))
++  const handler = createReportAttachmentHandler({ fetch: async () => new Response(JSON.stringify({ description: 'Logs da Issue: native', files: Object.fromEntries(raw.map(file => [file.name, file])) })) })
++  const res = response()
++  await handler({ method: 'GET', params: { gistId: 'abcdef1234', index: '0' } }, res)
++  assert.equal(res.headers['Content-Type'], 'application/octet-stream')
++  assert.match(res.headers['Content-Disposition'], /^attachment/)
++  const invalid = response()
++  await handler({ method: 'GET', params: { gistId: '../secrets', index: '0' } }, invalid)
++  assert.equal(invalid.statusCode, 404)
++})
+-- 
+2.55.0.windows.3
+

@@ -27,6 +27,8 @@ pub enum Kind {
     Mic = 6,
     WindowSound = 7,
     Picture = 8,
+    VoiceLevel = 9,
+    VoiceRequest = 10,
 }
 
 impl Kind {
@@ -41,6 +43,8 @@ impl Kind {
             (6, size) if size == FRAME_SAMPLES * 2 => Ok(Self::Mic),
             (7, size) if size == FRAME_SAMPLES * 2 => Ok(Self::WindowSound),
             (8, 1..=MAX_JPEG) => Ok(Self::Picture),
+            (9, 2) => Ok(Self::VoiceLevel),
+            (10, 1) => Ok(Self::VoiceRequest),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Pacote local inválido",
@@ -66,9 +70,18 @@ pub struct Incoming {
 
 impl Incoming {
     pub fn next_sample(&mut self) -> f32 {
+        self.next_sample_with_voice(true)
+    }
+
+    pub fn next_sample_with_voice(&mut self, voice_enabled: bool) -> f32 {
         let voice = self.voice_audio.pop_front().unwrap_or_default();
         let window = self.window_audio.pop_front().unwrap_or_default();
-        (voice + window).clamp(-1.0, 1.0)
+        (if voice_enabled {
+            voice + window
+        } else {
+            window
+        })
+        .clamp(-1.0, 1.0)
     }
 
     pub fn receive(&mut self, kind: Kind, payload: Vec<u8>, joined: bool, quiet: bool) {
@@ -109,6 +122,11 @@ impl Incoming {
         self.window_level = 0.0;
         self.voice_level = 0.0;
         self.window_audio.clear();
+        self.voice_audio.clear();
+    }
+
+    pub fn clear_voice(&mut self) {
+        self.voice_level = 0.0;
         self.voice_audio.clear();
     }
 }

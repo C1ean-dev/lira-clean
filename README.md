@@ -4,21 +4,32 @@ Aplicativo de desktop para conversar entre pares com uma interface ASCII. Cada i
 
 ## Lira Clean Nativo para Windows
 
-Execute **Lira-Clean-Nativo-Windows-x64-Setup.exe** da pasta **dist** e abra **Lira Clean Nativo** no menu Iniciar. Para testar Mika e Nara no mesmo PC, abra **Lira Clean Nativo - Duas contas** no menu Iniciar ou dê dois cliques em **abrir-lira-nativo.bat** na raiz do projeto. As duas contas têm perfis independentes e começam no mesmo grupo.
+Execute **Lira-Clean-Nativo-Windows-x64-Setup.exe** da pasta **dist** e abra **Lira Clean Nativo** no menu Iniciar. **abrir-lira-nativo.bat** compila com o Cargo, instala o executável resultante e abre uma conta normal. Para testar Mika e Nara no mesmo computador, use **abrir-lira-nativo.bat --duas-contas**. As duas contas de teste têm perfis independentes e compartilham um grupo de internet por convite.
 
-Na janela nativa, a lira abre **Amizades**. As bolhas da esquerda alternam entre grupos, e os dois botões abaixo delas criam um grupo ou entram com um código. Abra **Usuários do grupo** pelo ícone no cabeçalho para mostrar os participantes na coluna de canais. O perfil fica no rodapé dessa coluna.
+Na janela nativa, a lira abre **Amizades**. As bolhas da esquerda alternam entre grupos, e os dois botões abaixo delas criam um grupo ou entram com um convite. Abra **Usuários do grupo** pelo ícone no cabeçalho para mostrar os participantes na coluna de canais. O perfil fica no rodapé dessa coluna.
+
+O Nativo usa somente grupos pela internet. Na primeira abertura, cria **Meu grupo**
+com um convite próprio e mostra **Convite do grupo → Copiar convite** na coluna de
+canais. **Criar grupo** pede somente o nome; **Entrar com convite** aceita o link
+compartilhado por outro participante. Códigos de grupos locais não são aceitos.
 
 A versão nativa usa Rust para a interface, a rede P2P e a mídia. As chamadas nativas funcionam entre instalações do Lira Clean Nativo. Em **Compartilhar tela**, escolha uma janela ou monitor. No Windows 11, **Compartilhar áudio da fonte** inclui o som do aplicativo da janela ou o som do sistema quando a fonte é um monitor. O microfone pode ficar silenciado durante a transmissão.
 
-Os dados da versão nativa ficam em **%APPDATA%/Lira Nativo**. Em dois computadores na mesma rede local, abra o mesmo grupo nas duas instalações. Para conectar por endereço, copie o endereço QUIC em **Conexão P2P** e passe-o ao outro executável com `--peer "<endereço>"`. Para compilar, empacotar ou validar a interface com duas contas em modo silencioso, consulte [Compilação e testes nativos](src/native-prototype/README.md).
+O Nativo também implementa grupos pela internet com convites `lira://join/v1/`,
+descoberta Kademlia e conexão direta ou via relay. A configuração dos nós públicos,
+a lista assinada do instalador e as condições de liberação estão em
+[Grupos de internet no Nativo](docs/native-internet.md). O script
+**testar-lira-nativo.bat -InternetOnly** valida esse fluxo com nós locais, sem mover o mouse.
+
+Os dados da versão nativa ficam em **%APPDATA%/Lira Nativo**. Compartilhe o convite para que outra instalação entre no mesmo grupo. Os grupos e suas credenciais são restaurados ao reabrir o perfil. Para compilar, empacotar ou validar a interface com duas contas em modo silencioso, consulte [Compilação e testes nativos](src/native-prototype/README.md).
 
 ## Instalar a versão Electron no Windows
 
 Execute **Lira-Clean-0.1.2-Windows-x64-Setup.exe** e abra **Lira Clean** pelo menu Iniciar. A instalação é por usuário e inclui o aplicativo e o nó P2P. Para testar em dois computadores, instale o Lira em ambos, conecte-os à mesma rede local e use o mesmo código de grupo.
 
-O perfil instalado é independente das contas de teste do arquivo **abrir-duas-contas.bat**. Nome, preferências de áudio, amizades e histórico privado ficam em **%APPDATA%/Lira Clean/profile**. Para conectar manualmente a um nó alcançável, abra **Lira Clean.exe** com **--peer=<endereço QUIC completo>**.
+O perfil instalado é independente das contas de teste do modo **--duas-contas**. Nome, preferências de áudio, amizades e histórico privado ficam em **%APPDATA%/Lira Clean/profile**. Para conectar manualmente a um nó alcançável, abra **Lira Clean.exe** com **--peer=<endereço QUIC completo>**.
 
-Para testar duas contas no mesmo PC, abra **Lira Clean - Duas contas** pelo menu Iniciar. No projeto, **abrir-duas-contas.bat** usa a instalação a partir da versão 0.1.1 ou o pacote atualizado em **dist/win-unpacked**. As janelas **Mika** e **Nara** abrem no mesmo grupo. O mesmo modo pode ser iniciado passando **--duas-contas** para **Lira Clean.exe**. Cada janela guarda seus dados de teste em **%APPDATA%/Lira Clean/duas-contas**.
+Para testar duas contas no mesmo PC, abra **Lira Clean - Duas contas** pelo menu Iniciar. No projeto, execute **scripts/Abrir-Duas-Contas.ps1**, que usa a instalação ou o pacote atualizado em **dist/win-unpacked**. As janelas **Mika** e **Nara** abrem no mesmo grupo. O mesmo modo pode ser iniciado passando **--duas-contas** para **Lira Clean.exe**. Cada janela guarda seus dados de teste em **%APPDATA%/Lira Clean/duas-contas**.
 
 Para gerar o instalador a partir do código, use Windows x64, Rust estável, as ferramentas de compilação C++ do Visual Studio com o redistribuível x64 e Node.js 22.12 ou posterior. Rode os comandos no **x64 Native Tools Command Prompt** do Visual Studio.
 
@@ -52,7 +63,7 @@ cargo run --locked -- --name Nara --room sala-lira --port 4318
 
 A descoberta local usa mDNS. Para conectar por endereço, abra **Conexão P2P** e copie o endereço QUIC do primeiro nó que seja alcançável a partir do segundo computador. O endereço com `127.0.0.1` serve para dois nós na mesma máquina. Passe o endereço completo em `--peer "<endereço>"` ao iniciar o segundo nó. Use `--udp-port` para fixar a porta P2P e `--no-discovery` para desativar o mDNS.
 
-## Grupos
+## Grupos na versão Electron
 
 As bolhas à esquerda alternam entre os grupos abertos no nó. Use **Criar grupo** para escolher um nome e código. Outra pessoa pode abrir **Entrar com código** e usar o mesmo código no próprio nó. Os códigos são públicos e o nome escolhido na criação é local. Cada grupo tem sua conversa, presença e rascunho.
 
@@ -86,6 +97,10 @@ Clique no avatar no canto inferior esquerdo para editar o nickname, a descriçã
 As mensagens e a sinalização privadas passam pela conexão QUIC direta entre os dois nós. O status online acompanha a disponibilidade dessa conexão. Para guardar a mesma identidade ao iniciar pela linha de comando, adicione, por exemplo, **--profile .lira-data/Mika**. Use uma pasta diferente para cada conta.
 
 ## Quality gates
+
+A implementação de internet do **Lira Clean Nativo**, incluindo configuração dos
+nós públicos, convites e testes, está em [Grupos de internet no Nativo](docs/native-internet.md).
+As seções de rede local acima continuam descrevendo o fluxo legado e a versão Electron.
 
 ```sh
 cargo fmt --all -- --check

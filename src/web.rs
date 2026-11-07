@@ -218,7 +218,11 @@ async fn send(
         wire::chat_text(&draft.text).map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
     let (reply, result) = oneshot::channel();
     handle
-        .try_send(Command::Send(draft.conversation, text, reply))
+        .try_send(Command::Send(
+            draft.conversation,
+            wire::Content::text(text),
+            reply,
+        ))
         .map_err(|_| unavailable())?;
     result
         .await

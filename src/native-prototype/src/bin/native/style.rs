@@ -134,6 +134,21 @@ pub fn configure(ctx: &egui::Context) {
     });
 }
 
+pub fn update_pointer(ctx: &egui::Context) {
+    // Keep cursors already chosen for text, links, and resizing.
+    if ctx.output(|output| output.cursor_icon) != egui::CursorIcon::Default {
+        return;
+    }
+    let hovered = ctx.interaction_snapshot(|snapshot| snapshot.hovered.clone());
+    if hovered.iter().any(|&id| {
+        ctx.read_response(id).is_some_and(|response| {
+            response.enabled() && response.sense.senses_click() && !response.sense.senses_drag()
+        })
+    }) {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
 pub fn pixel(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(PIXELIFY.into()))
 }
@@ -192,6 +207,9 @@ pub enum Icon {
     Send,
     Chat,
     Settings,
+    Microphone(bool),
+    Headphones(bool),
+    Chevron,
 }
 
 impl Icon {
@@ -235,6 +253,33 @@ impl Icon {
             ui,
             Rect::from_center_size(rect.center(), vec2(icon_size, icon_size)),
             theme.accent,
+        );
+        response.on_hover_text(label)
+    }
+
+    pub fn dock_button(self, ui: &mut Ui, label: &str, theme: &Theme) -> Response {
+        let arrow = matches!(self, Self::Chevron);
+        let muted = matches!(self, Self::Microphone(true) | Self::Headphones(true));
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(if arrow { 16.0 } else { 30.0 }, 32.0), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        let hovered = response.hovered() || response.has_focus();
+        if hovered || muted {
+            ui.painter()
+                .rect_filled(rect, 6.0, if hovered { SIDEBAR } else { RAIL });
+        }
+        let ink = if muted {
+            ERROR
+        } else if arrow {
+            theme.muted
+        } else {
+            theme.accent
+        };
+        let size = if arrow { 14.0 } else { 20.0 };
+        self.paint(
+            ui,
+            Rect::from_center_size(rect.center(), vec2(size, size)),
+            ink,
         );
         response.on_hover_text(label)
     }
@@ -369,6 +414,66 @@ impl Icon {
                 ]);
                 circle(12., 12., 3.);
             }
+            Self::Microphone(muted) => {
+                path(&[
+                    (9., 5.),
+                    (10., 3.),
+                    (14., 3.),
+                    (15., 5.),
+                    (15., 11.),
+                    (14., 13.),
+                    (10., 13.),
+                    (9., 11.),
+                    (9., 5.),
+                ]);
+                path(&[
+                    (6., 10.),
+                    (6., 13.),
+                    (8., 16.),
+                    (12., 17.),
+                    (16., 16.),
+                    (18., 13.),
+                    (18., 10.),
+                ]);
+                path(&[(12., 17.), (12., 21.)]);
+                path(&[(9., 21.), (15., 21.)]);
+                if *muted {
+                    path(&[(3., 3.), (21., 21.)]);
+                }
+            }
+            Self::Headphones(muted) => {
+                path(&[
+                    (4., 13.),
+                    (4., 10.),
+                    (5., 7.),
+                    (8., 4.),
+                    (12., 3.),
+                    (16., 4.),
+                    (19., 7.),
+                    (20., 10.),
+                    (20., 13.),
+                ]);
+                path(&[
+                    (4., 13.),
+                    (8., 13.),
+                    (8., 21.),
+                    (5., 20.),
+                    (4., 18.),
+                    (4., 13.),
+                ]);
+                path(&[
+                    (20., 13.),
+                    (16., 13.),
+                    (16., 21.),
+                    (19., 20.),
+                    (20., 18.),
+                    (20., 13.),
+                ]);
+                if *muted {
+                    path(&[(3., 3.), (21., 21.)]);
+                }
+            }
+            Self::Chevron => path(&[(6., 10.), (12., 16.), (18., 10.)]),
         }
     }
 }

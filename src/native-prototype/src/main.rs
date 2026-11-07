@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let marker = if quiet { " [--muted]" } else { "" };
     let title = format!("{TITLE} - {name}{marker}");
     let options = eframe::NativeOptions {
+        persist_window: false,
         viewport: ViewportBuilder::default()
             .with_inner_size([490.0, 650.0])
             .with_min_inner_size([370.0, 500.0])
@@ -489,6 +490,10 @@ impl Prototype {
 }
 
 impl eframe::App for Prototype {
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show_inside(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.interface(ui));

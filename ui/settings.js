@@ -100,7 +100,10 @@ export function createSettings(save, changed) {
     const audio = selectedDevices();
     for (const key of sliders) audio[key] = Number(form.elements[key].value);
     for (const key of ["noise", "echo", "attenuation", "sounds"]) audio[key] = form.elements[key].checked;
-    const next = { name: form.elements.nickname.value.trim(), bio: form.elements.bio.value.trim(), audio };
+    const next = {
+      name: form.elements.nickname.value.trim(), bio: form.elements.bio.value.trim(),
+      audio, avatar: profile.avatar,
+    };
     saving = true;
     byId("settings-save").disabled = true;
     byId("settings-close").disabled = true;

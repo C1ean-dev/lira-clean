@@ -1,10 +1,7 @@
 @echo off
 setlocal
-set "LIRA_NATIVE=%~dp0target\native-prototype\release\lira-native.exe"
-if not exist "%LIRA_NATIVE%" set "LIRA_NATIVE=%LOCALAPPDATA%\Programs\lira-clean-native\lira-native.exe"
-if not exist "%LIRA_NATIVE%" (
-    echo Instale o Lira Clean Nativo ou compile a versao de desenvolvimento.
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\Abrir-Lira-Nativo.ps1" %*
+if errorlevel 1 (
     pause
     exit /b 1
 )
-start "" "%LIRA_NATIVE%" --duas-contas

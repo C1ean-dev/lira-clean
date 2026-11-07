@@ -71,8 +71,14 @@ test("[--muted] janela do Lira, perfil persistente e captura nativa no Windows",
     await picker.getByRole("button", { name: "Cancelar" }).click();
     await page.getByText(/Compartilhamento de tela não iniciado/).waitFor();
     picker = await showPicker();
-    await picker.getByRole("radio", { name: "Tela 1", exact: true }).check();
-    await picker.getByRole("checkbox", { name: "Compartilhar som do sistema" }).check();
+    for (const control of [
+      picker.getByRole("radio", { name: "Tela 1", exact: true }),
+      picker.getByRole("checkbox", { name: "Compartilhar som do sistema" }),
+    ]) {
+      await control.hover();
+      assert.equal(await control.evaluate((node) => getComputedStyle(node).cursor), "pointer");
+      await control.check();
+    }
     await picker.getByRole("button", { name: "Compartilhar", exact: true }).click();
     await page.getByText(/Tela com áudio/).waitFor({ timeout: 12_000 });
     await peerPage.getByText("Tela de " + nickname, { exact: true }).waitFor({ timeout: 12_000 });

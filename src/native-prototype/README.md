@@ -1,5 +1,9 @@
 # Lira Clean Nativo
 
+Para grupos entre redes diferentes, consulte [Conexão pela internet](../../docs/native-internet.md).
+Ela usa libp2p, relays próprios e convites `lira://join/v1/`. Todos os grupos do
+Nativo são de internet, incluindo o grupo usado pelo modo de teste **Duas contas**.
+
 O pacote compila o aplicativo instalável e o protótipo de mídia. Na raiz do projeto, use o terminal **x64 Native Tools Command Prompt** do Visual Studio e execute:
 
 ~~~powershell
@@ -8,9 +12,35 @@ node scripts/windows-resources.cjs src/native-prototype/Cargo.toml target/native
 makensis "/DROOT=$($PWD.Path)" /DNATIVE_APP src/native-prototype/installer.nsi
 ~~~
 
-Abra **dist/Lira-Clean-Nativo-Windows-x64-Setup.exe** para instalar por usuário. **abrir-lira-nativo.bat** abre Mika e Nara a partir da compilação local, com o executável instalado como alternativa. **abrir-prototipo-nativo.bat** abre a bancada de mídia descrita abaixo.
+**abrir-lira-nativo.bat** compila o código local com **Cargo** a cada execução, reaproveitando o cache de compilação. Quando o build termina com sucesso, o script fecha normalmente as janelas do Lira instalado ou compilado neste projeto, atualiza o executável em **%LOCALAPPDATA%/Programs/lira-clean-native** e abre uma conta normal. Para abrir Mika e Nara no teste de duas contas, execute **abrir-lira-nativo.bat --duas-contas**; ambas entram no mesmo grupo de internet por convite. Uma falha de compilação interrompe a abertura e preserva as janelas em uso. Para criar os atalhos do menu Iniciar, use o instalador NSIS.
 
 Execute **npm run test:native-lira** em uma sessão gráfica do Windows para validar as duas contas da compilação local. O teste usa os controles da janela e verifica chat, perfil, grupos, canais, amizade, mensagem privada e chamada pela rede P2P. O sinal de teste é medido antes da saída física e as janelas mostram **[--muted]**.
+
+A suíte padrão usa a automação de acessibilidade e os diálogos de arquivo. Para incluir os testes de cursores e de arrastar e soltar, execute **npm run test:native-lira -- -UseMouse**. Esse modo move o ponteiro do Windows durante o teste.
+
+O botão direito abre ações do componente: edição nos campos de texto; cópia de mensagens e links; download de anexos; ações de grupos, canais, participantes e perfil. No grupo, **Sair do grupo** pede confirmação e remove a participação apenas deste perfil. A saída persiste ao reiniciar. Ao sair do último grupo, o aplicativo cria um novo **Meu grupo**, com outro convite.
+
+O campo de mensagem e a descrição do perfil têm verificação ortográfica local em português do Brasil. O menu mostra sugestões para a palavra clicada, permite ignorá-la nesta sessão e ativar ou desativar a verificação. Os dados originais e a licença do dicionário VERO ficam em **ortografia/pt-BR** na instalação; o dicionário é embutido no executável.
+
+Execute **npm run test:native-context** ou **testar-lira-nativo.bat -ContextOnly** para validar os menus pela interface sem mover o ponteiro do Windows. As instâncias de teste usam **--mute-audio**, um perfil temporário e **[--muted]** no título.
+
+### Enviar logs
+
+O botão **Enviar logs** fica no cabeçalho do chat e nas configurações do perfil. Informe o título e a descrição do problema, escolha os anexos e clique em **Enviar logs** no formulário. Esse clique prepara os diagnósticos e inicia o envio, sem etapa de revisão. A rota exclusiva **https://lira-signaling.onrender.com/report-issue/lira-clean** publica a issue em **C1ean-dev/lira-clean** e pode anexar os logs por Gist. O aplicativo mostra os links quando o serviço confirma o envio. Esse envio é independente do transporte P2P dos grupos.
+
+Os logs registram início e encerramento, falhas capturadas e mudanças no estado de conexão e mídia. Ficam em **logs/** dentro da pasta do perfil, com dois arquivos de aproximadamente 512 KiB cada. O relatório reúne até 256 eventos recentes e limita o log anexado a 128 KiB. O coletor não lê conversas, arquivos transferidos, convites nem o arquivo de identidade; também oculta credenciais, endereços e caminhos locais reconhecidos em mensagens de erro. Revise o relato, pois o texto informado por você será publicado.
+
+Se o serviço falhar, o texto fica preservado para tentar novamente. **Salvar relatório** grava o JSON do envio; **Concluir pelo GitHub** prepara um formulário em **C1ean-dev/lira-clean** com um resumo, sujeito ao limite do link. O formulário web requer que você conclua a publicação e anexe os dados adicionais manualmente. Abrir a janela não envia dados; o botão **Enviar logs** dentro do formulário inicia o envio.
+
+Execute **npm run test:native-reports** ou **testar-lira-nativo.bat -ReportsOnly**. A suíte usa controles acessíveis e um servidor HTTP em 127.0.0.1 para validar envio direto, ausência de conversas no relatório, erro, exportação, nova tentativa e confirmação no repositório correto, sem publicar issues reais ou mover o mouse. A opção interna **--fixture-report-url** só aceita esse endereço local e exige **--fixture-audio --mute-audio**.
+
+Para anexar evidências, arraste arquivos para qualquer área da janela **Enviar logs** ou use **Anexar arquivos**. A lista permite remover arquivos antes do envio. São aceitos até oito arquivos, com 2 MiB por arquivo e 5 MiB no total. Os arquivos escolhidos vão completos, sem anonimização. Soltar arquivos enquanto essa janela estiver aberta nunca os envia ao chat.
+
+Cada arquivo aparece na issue com um link **Baixar nome-do-arquivo**. Imagens PNG, JPEG, GIF e WebP também aparecem incorporadas ao corpo da issue. A confirmação no Nativo mostra os links dos arquivos originais; nome e tamanho sozinhos não confirmam a entrega dos anexos.
+
+O armazenamento permanece no Gist, em partes Base64 abaixo do limite de truncamento do serviço, com manifesto, tamanho e SHA-256. A rota **GET /report-issue/lira-clean/attachments/:gistId/:index** reconstrói o arquivo, verifica sua integridade e devolve os bytes originais, com o tipo correto para imagens e download para outros arquivos. A cópia JSON salva também preserva todas as partes; o script **restaurar-anexos.ps1** continua disponível para recuperação offline. Se o serviço não confirmar os links dos arquivos, o Nativo informa entrega parcial e permite salvar a cópia.
+
+A suíte de relatórios verifica anexar, remover, limite, exportação e recuperação dos bytes recebidos. Os testes Rust injetam o evento de drop real da interface. Para incluir o arraste OLE pelo Windows, use **testar-lira-nativo.bat -ReportsOnly -UseMouse**; somente essa opção movimenta o ponteiro.
 
 ## Protótipo de mídia
 
@@ -24,7 +54,7 @@ Na raiz do projeto, em um terminal com as ferramentas C++ do Visual Studio para 
 cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --target-dir target/native-prototype --bin lira-native-prototype
 ~~~
 
-Abra **abrir-prototipo-nativo.bat**. Clique em **Entrar na chamada** nas duas janelas. Em Mika, deixe o microfone silenciado, selecione uma janela que reproduz áudio e clique em **Compartilhar janela com som**. Nara deve mostrar a imagem e o indicador **Som da janela recebido** quando o processo escolhido produzir som.
+Abra **target/native-prototype/release/lira-native-prototype.exe**. Clique em **Entrar na chamada** nas duas janelas. Em Mika, deixe o microfone silenciado, selecione uma janela que reproduz áudio e clique em **Compartilhar janela com som**. Nara deve mostrar a imagem e o indicador **Som da janela recebido** quando o processo escolhido produzir som.
 
 Para gerar o instalador separado do protótipo, rode os comandos abaixo na raiz após compilar, com o NSIS no PATH. O arquivo sai em **dist/Lira-Nativo-Prototipo-Windows-x64-Setup.exe**.
 
@@ -39,5 +69,5 @@ O áudio vem do processo da janela e dos processos filhos. A captura por process
 
 Execute **npm run test:native-prototype** a partir de uma sessão gráfica do Windows. O script usa os controles da interface, valida a imagem capturada e mede o recebimento de um sinal sintético em modo silencioso. Em uma segunda passagem ele confirma que a captura WASAPI real abre para a janela selecionada.
 
-A comunicação do protótipo usa TCP local com um segredo temporário. O Lira Clean Nativo transmite JPEG e PCM pela conexão QUIC entre os participantes da chamada.
+A comunicação do protótipo usa TCP local com um segredo temporário. O Lira Clean Nativo usa JPEG e Opus em trilhas separadas, com o transporte e a distribuição descritos na documentação de internet.
 

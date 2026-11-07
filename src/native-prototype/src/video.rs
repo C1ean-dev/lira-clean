@@ -1,6 +1,7 @@
 use std::{
     error::Error,
     io::Cursor,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -29,12 +30,14 @@ pub struct Capture {
 
 pub type Session = CaptureControl<Capture, ErrorBox>;
 
-pub fn start(
-    source: impl TryInto<GraphicsCaptureItemType> + Send + 'static,
-    output: Outgoing,
-) -> Result<Session, String> {
+pub fn start<T>(source: T, output: Outgoing) -> Result<Session, String>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+    T::Error: std::fmt::Display,
+{
+    let detail = Arc::new(Mutex::new(None));
     let settings = Settings::new(
-        source,
+        CaptureSource(source, detail.clone()),
         CursorCaptureSettings::Default,
         DrawBorderSettings::Default,
         SecondaryWindowSettings::Default,
@@ -43,7 +46,29 @@ pub fn start(
         ColorFormat::Rgba8,
         output,
     );
-    Capture::start_free_threaded(settings).map_err(|error| error.to_string())
+    Capture::start_free_threaded(settings).map_err(|error| {
+        detail
+            .lock()
+            .ok()
+            .and_then(|message| message.clone())
+            .unwrap_or_else(|| error.to_string())
+    })
+}
+
+struct CaptureSource<T>(T, Arc<Mutex<Option<String>>>);
+
+impl<T: TryInto<GraphicsCaptureItemType>> TryInto<GraphicsCaptureItemType> for CaptureSource<T>
+where
+    T::Error: std::fmt::Display,
+{
+    type Error = T::Error;
+    fn try_into(self) -> Result<GraphicsCaptureItemType, Self::Error> {
+        self.0.try_into().inspect_err(|error| {
+            if let Ok(mut message) = self.1.lock() {
+                *message = Some(format!("Não foi possível capturar a fonte: {error}"));
+            }
+        })
+    }
 }
 
 impl GraphicsCaptureApiHandler for Capture {
@@ -121,4 +146,29 @@ pub fn decode(jpeg: Vec<u8>) -> Option<ColorImage> {
         [usize::from(info.width), usize::from(info.height)],
         &pixels,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct UnavailableSource;
+    impl TryInto<GraphicsCaptureItemType> for UnavailableSource {
+        type Error = &'static str;
+        fn try_into(self) -> Result<GraphicsCaptureItemType, Self::Error> {
+            Err("Windows recusou a fonte (0x80070057)")
+        }
+    }
+
+    #[test]
+    fn capture_source_preserves_the_windows_error_for_the_interface() {
+        let detail = Arc::new(Mutex::new(None));
+        let result: Result<GraphicsCaptureItemType, _> =
+            CaptureSource(UnavailableSource, detail.clone()).try_into();
+        assert!(result.is_err());
+        assert_eq!(
+            detail.lock().unwrap().as_deref(),
+            Some("Não foi possível capturar a fonte: Windows recusou a fonte (0x80070057)")
+        );
+    }
 }

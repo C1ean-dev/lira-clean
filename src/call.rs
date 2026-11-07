@@ -138,6 +138,7 @@ pub struct View {
 pub struct Call {
     local: Option<Local>,
     remote: BTreeMap<PeerId, Remote>,
+    internet: bool,
 }
 
 #[derive(Debug)]
@@ -157,6 +158,12 @@ fn valid_session(session: &str) -> bool {
 }
 
 impl Call {
+    pub(crate) fn internet() -> Self {
+        Self {
+            internet: true,
+            ..Self::default()
+        }
+    }
     pub fn update(&mut self, name: &str, request: Request) -> Result<(View, Option<Event>), Error> {
         self.expire();
         if !valid_session(&request.session) {
@@ -279,7 +286,7 @@ impl Call {
                     return false;
                 };
                 let is_new = known.is_none_or(|remote| remote.participant.session != session);
-                if known.is_none() && self.remote.len() >= MAX_PEERS {
+                if !self.internet && known.is_none() && self.remote.len() >= MAX_PEERS {
                     return false;
                 }
                 self.remote.insert(

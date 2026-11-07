@@ -27,12 +27,13 @@ pub enum Source {
     Window(u32),
     System,
     Fixture,
+    FixtureMicrophone,
 }
 
 impl Source {
     fn kind(self) -> Kind {
         match self {
-            Self::Microphone => Kind::Mic,
+            Self::Microphone | Self::FixtureMicrophone => Kind::Mic,
             Self::Window(_) | Self::System | Self::Fixture => Kind::WindowSound,
         }
     }
@@ -77,7 +78,7 @@ pub fn capture_with(
     level: Arc<AtomicU32>,
 ) -> Job {
     Job::start(move |stop| {
-        if matches!(source, Source::Fixture) {
+        if matches!(source, Source::Fixture | Source::FixtureMicrophone) {
             let _ = result.send(Ok(()));
             let mut time = 0_u32;
             while !stop.load(Relaxed) {
@@ -123,7 +124,7 @@ fn capture_device(
         Source::Microphone => {
             device(&preferences.input, &Direction::Capture)?.get_iaudioclient()?
         }
-        Source::Fixture => return Ok(()),
+        Source::Fixture | Source::FixtureMicrophone => return Ok(()),
     };
     if matches!(source, Source::Microphone) && preferences.echo {
         let _ = client.set_properties(

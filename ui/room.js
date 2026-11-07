@@ -416,7 +416,9 @@ function renderMessages(messages) {
     const body = element("div");
     const name = element("strong", "", message.author.name);
     name.title = message.author.id;
-    body.append(name, element("p", "", message.text));
+    body.append(name);
+    if (message.text) body.append(element("p", "", message.text));
+    if (message.attachment) body.append(element("p", "", "Arquivo: " + message.attachment.name));
     if (message.local_only) body.append(element("small", "", "Só neste nó"));
     item.append(avatar(message.author.name), body);
     log.append(item);

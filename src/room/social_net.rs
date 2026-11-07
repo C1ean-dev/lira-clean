@@ -17,7 +17,7 @@ pub(super) struct Pending {
 pub(super) fn behaviour() -> Behaviour {
     Behaviour::with_codec(
         request_response::json::codec::Codec::default()
-            .set_request_size_maximum(wire::MAX_PACKET as u64)
+            .set_request_size_maximum((wire::MAX_PACKET + social::MAX_AVATAR_DATA) as u64)
             .set_response_size_maximum(2048),
         [(
             libp2p::StreamProtocol::new("/lira-clean/private/1"),
@@ -42,6 +42,7 @@ impl Node {
                     id: id.clone(),
                     card: contact.card.clone(),
                     relationship: contact.relationship,
+                    avatar: contact.avatar.clone(),
                     online,
                     in_call: online
                         && self
@@ -66,6 +67,7 @@ impl Node {
     }
 
     pub(super) fn save_profile(&mut self, profile: social::Profile) -> Result<(), RoomError> {
+        let avatar_changed = profile.avatar != self.social.profile().avatar;
         self.social
             .set_profile(profile)
             .map_err(RoomError::Social)?;
@@ -81,12 +83,12 @@ impl Node {
             .filter_map(|(id, _)| id.parse::<PeerId>().ok())
             .collect();
         for peer in friends {
-            self.share_profile(peer);
+            self.share_profile(peer, avatar_changed);
         }
         Ok(())
     }
 
-    pub(super) fn share_profile(&mut self, peer: PeerId) {
+    pub(super) fn share_profile(&mut self, peer: PeerId, include_avatar: bool) {
         if self.social.is_friend(&peer) && self.swarm.is_connected(&peer) {
             self.send_private(
                 peer,
@@ -94,7 +96,19 @@ impl Node {
                     card: self.social.profile().card.clone(),
                 },
             );
+            if include_avatar {
+                self.share_avatar(peer);
+            }
         }
+    }
+
+    fn share_avatar(&mut self, peer: PeerId) {
+        self.send_private(
+            peer,
+            Packet::Avatar {
+                avatar: self.social.profile().avatar.clone(),
+            },
+        );
     }
 
     pub(super) fn social_action(&mut self, action: social::Action, reply: ActionReply) {
@@ -158,13 +172,15 @@ impl Node {
             {
                 Packet::Accept { card }
             }
-            Action::Message { id, text, .. } if self.social.is_friend(&peer) => {
+            Action::Message { id, content, .. } if self.social.is_friend(&peer) => {
                 if !social::valid_message_id(id) {
                     return Err(RoomError::Social("Identificador de mensagem inválido."));
                 }
+                let mut content = content.clone();
+                content.validate().map_err(RoomError::Social)?;
                 Packet::Message {
                     id: id.clone(),
-                    text: wire::chat_text(text).map_err(RoomError::Social)?,
+                    content,
                 }
             }
             _ => {
@@ -184,6 +200,7 @@ impl Node {
                 } => {
                     let include_card =
                         matches!(&request, Packet::Invite { .. } | Packet::Accept { .. });
+                    let accepted = matches!(&request, Packet::Accept { .. });
                     let ok = self.receive_private(peer, request).is_ok();
                     let card = (ok && include_card).then(|| self.social.profile().card.clone());
                     let _ = self
@@ -191,6 +208,9 @@ impl Node {
                         .behaviour_mut()
                         .social
                         .send_response(channel, Reply { ok, card });
+                    if ok && accepted {
+                        self.share_avatar(peer);
+                    }
                 }
                 Message::Response {
                     request_id,
@@ -238,10 +258,11 @@ impl Node {
                     .card
                     .ok_or(RoomError::Social("Perfil da outra conta indisponível."))?;
                 self.social.accept(peer, card).map_err(RoomError::Social)?;
+                self.share_avatar(peer);
             }
-            social::Action::Message { id, text, .. } => {
+            social::Action::Message { id, content, .. } => {
                 self.social
-                    .message(peer, id, text, true)
+                    .message(peer, id, content, true)
                     .map_err(RoomError::Social)?;
             }
         }
@@ -262,7 +283,8 @@ impl Node {
             Packet::Profile { card } if self.social.is_friend(&peer) => {
                 self.social.refresh_contact(peer, card)
             }
-            Packet::Message { id, text } => self.social.message(peer, id, text, false),
+            Packet::Avatar { avatar } => self.social.refresh_avatar(peer, avatar),
+            Packet::Message { id, content } => self.social.message(peer, id, content, false),
             Packet::Media { event } if self.social.is_friend(&peer) => {
                 let call = self.direct_calls.entry(peer).or_default();
                 if call.receive(self.swarm.local_peer_id(), peer, event)

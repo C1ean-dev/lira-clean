@@ -11,6 +11,7 @@ pub fn run_fixture() -> eframe::Result<()> {
     eframe::run_ui_native(
         FIXTURE_TITLE,
         eframe::NativeOptions {
+            persist_window: false,
             viewport: ViewportBuilder::default()
                 .with_inner_size([260.0, 140.0])
                 .with_position([1050.0, 90.0]),

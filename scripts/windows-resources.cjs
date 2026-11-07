@@ -32,6 +32,11 @@ const sections = packages.map((pkg) => {
   return [pkg.name + " " + pkg.version, pkg.license, pkg.repository, ...notices].filter(Boolean).join("\n\n");
 });
 const output = path.join(target, "windows-notices");
+if (metadata.packages.find((pkg) => pkg.id === metadata.resolve.root)?.name === "lira-native-prototype") {
+  const spelling = path.join(path.dirname(metadata.packages.find((pkg) => pkg.id === metadata.resolve.root).manifest_path), "assets", "spelling", "pt-BR");
+  sections.push(["Dicionário VERO · Português (Brasil)", ...["SOURCE.md", "license", "MPL-2.0.txt"]
+    .map((file) => readFileSync(path.join(spelling, file), "utf8"))].join("\n\n"));
+}
 mkdirSync(output, { recursive: true });
 writeFileSync(path.join(output, "Dependencias-Rust.txt"), [
   "Lira Clean · Licenças e avisos das dependências Rust para Windows x64", ...sections,

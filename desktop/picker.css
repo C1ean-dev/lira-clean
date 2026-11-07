@@ -33,8 +33,9 @@ legend { padding-inline: 6px; }
   border: 1px solid #6b557e;
   border-radius: 6px;
   background: #1d1428;
-  cursor: pointer;
 }
+#sources label:has(input:enabled), #audio-option:has(input:enabled),
+:is(button, input[type="radio"], input[type="checkbox"]):enabled { cursor: pointer; }
 #sources label:has(:checked) { border-color: #d1b5ff; background: #30203e; }
 #sources label:focus-within, button:focus-visible, input:focus-visible { outline: 2px solid #d1b5ff; outline-offset: 2px; }
 #sources span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -44,7 +45,6 @@ footer { margin-top: 14px; }
 #audio-hint { padding-left: 24px; font-size: 0.85rem; }
 .actions { display: flex; justify-content: end; gap: 8px; margin-top: 14px; }
 button { min-height: 42px; padding: 6px 14px; border: 1px solid #6b557e; border-radius: 5px; color: inherit; background: #1d1428; font: inherit; }
-button:not(:disabled) { cursor: pointer; }
 #share:not(:disabled) { color: #100c18; background: #d1b5ff; }
 #share:disabled { opacity: 0.6; }
 

@@ -1,0 +1,59 @@
+diff --git a/issueReporter.js b/issueReporter.js
+index 6e37393..563b7ea 100644
+--- a/issueReporter.js
++++ b/issueReporter.js
+@@ -9,2 +9,3 @@ export function createIssueReporterHandler({
+   maxRequestsPerWindow = MAX_REQUESTS_PER_WINDOW,
++  targetRepository,
+ } = {}) {
+@@ -37,3 +38,4 @@ export function createIssueReporterHandler({
+     const token = env.GITHUB_REPORT_TOKEN || env.GITHUB_TOKEN
+-    const targetRepo = env.GITHUB_REPO || 'C1ean-dev/Lira'
++    // Only the server chooses a repository. Never trust a body/query override.
++    const targetRepo = targetRepository || env.GITHUB_REPO || 'C1ean-dev/Lira'
+ 
+diff --git a/server.js b/server.js
+index c93572f..cd0b251 100644
+--- a/server.js
++++ b/server.js
+@@ -17,2 +17,3 @@ app.all('/turn/credentials', createTurnCredentialsHandler())
+ app.all('/report-issue', express.json({ limit: '10mb' }), createIssueReporterHandler())
++app.all('/report-issue/lira-clean', express.json({ limit: '10mb' }), createIssueReporterHandler({ targetRepository: 'C1ean-dev/lira-clean' }))
+ const httpServer = createServer(app)
+diff --git a/test/cleanIssueReporter.test.mjs b/test/cleanIssueReporter.test.mjs
+new file mode 100644
+index 0000000..01e6066
+--- /dev/null
++++ b/test/cleanIssueReporter.test.mjs
+@@ -0,0 +1,31 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { createIssueReporterHandler } from '../issueReporter.js'
++
++test('the native route pins lira-clean even when legacy env and payload request Lira', async () => {
++  const calls = []
++  const handler = createIssueReporterHandler({
++    env: { GITHUB_REPORT_TOKEN: 'test-token', GITHUB_REPO: 'C1ean-dev/Lira' },
++    targetRepository: 'C1ean-dev/lira-clean',
++    fetch: async (url, options) => {
++      calls.push({ url, options })
++      return { ok: true, json: async () => ({ html_url: url.endsWith('/gists') ? 'https://gist.github.com/test/123' : 'https://github.com/C1ean-dev/lira-clean/issues/1', number: 1 }) }
++    },
++  })
++  const response = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
++  await handler({ method: 'POST', ip: '127.0.0.1', body: {
++    title: 'Native logs', description: 'Problem in native application', repository: 'C1ean-dev/Lira',
++    rawFiles: [{ name: 'native.log', content: 'native event' }], logSummaries: { Native: 'native diagnostics' },
++  } }, response)
++  assert.equal(response.statusCode, 201)
++  assert.equal(calls[1].url, 'https://api.github.com/repos/C1ean-dev/lira-clean/issues')
++  assert.ok(JSON.parse(calls[1].options.body).body.includes('https://gist.github.com/test/123'))
++  assert.equal(response.body.issueUrl, 'https://github.com/C1ean-dev/lira-clean/issues/1')
++})
++
++test('the server exposes an isolated native reporting route', async () => {
++  const { readFile } = await import('node:fs/promises')
++  const server = await readFile(new URL('../server.js', import.meta.url), 'utf8')
++  assert.match(server, /app\.all\('\/report-issue\/lira-clean',.*createIssueReporterHandler\(\{ targetRepository: 'C1ean-dev\/lira-clean' \}\)/)
++  assert.match(server, /app\.all\('\/report-issue',.*createIssueReporterHandler\(\)\)/)
++})

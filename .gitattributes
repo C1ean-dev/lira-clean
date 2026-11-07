@@ -1,0 +1,6 @@
+# Preserve the upstream dictionary bytes and the hashes recorded in SOURCE.md.
+src/native-prototype/assets/spelling/pt-BR/index.aff -text -diff
+src/native-prototype/assets/spelling/pt-BR/index.dic -text -diff
+
+# Unified patches include space-only context lines by design.
+patches/*.patch -text whitespace=-blank-at-eol,-blank-at-eof
