@@ -20,6 +20,7 @@ const CONTROL: StreamProtocol = StreamProtocol::new("/lira-clean/live-control/1"
 const DATA: StreamProtocol = StreamProtocol::new("/lira-clean/live-data/1");
 const MAX_FRAME: usize = 1024 * 1024;
 const LEASE: u64 = 15 * 60;
+const STREAM_IDLE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Branch {
@@ -31,6 +32,7 @@ struct Branch {
 pub struct Tree {
     source: PeerId,
     branches: BTreeMap<PeerId, Branch>,
+    unavailable: BTreeMap<PeerId, u64>,
 }
 
 impl Tree {
@@ -38,6 +40,7 @@ impl Tree {
         Self {
             source,
             branches: BTreeMap::new(),
+            unavailable: BTreeMap::new(),
         }
     }
 
@@ -53,6 +56,14 @@ impl Tree {
     ) -> Option<Vec<PeerId>> {
         let time = now();
         self.branches.retain(|_, branch| branch.seen + LEASE > time);
+        self.unavailable.retain(|_, until| *until > time);
+        if let Some(failed) = avoid
+            && (failed == self.source || self.branches.contains_key(&failed))
+        {
+            // A reported failure applies to subsequent assignments too. Otherwise
+            // recovering viewers take turns selecting the departed forwarder.
+            self.unavailable.insert(failed, time + 10);
+        }
         if peer == self.source {
             return None;
         }
@@ -71,14 +82,17 @@ impl Tree {
                 .filter(|(_, branch)| branch.forwarding)
                 .filter_map(|(id, _)| {
                     self.path(*id)
-                        .filter(|path| avoid.is_none_or(|failed| !path.contains(&failed)))
+                        .filter(|path| {
+                            path.iter()
+                                .all(|id| *id == self.source || !self.unavailable.contains_key(id))
+                        })
                         .map(|path| (path.len(), *id))
                 }),
         );
         parents.sort_unstable();
         for (_, parent) in parents
             .into_iter()
-            .filter(|(_, parent)| Some(*parent) != avoid)
+            .filter(|(_, parent)| !self.unavailable.contains_key(parent))
         {
             if self
                 .branches
@@ -196,6 +210,7 @@ struct Track {
     children: Arc<Semaphore>,
     publisher: Option<(Invite, Tree)>,
     upstream: Option<watch::Sender<bool>>,
+    upstream_parent: Option<PeerId>,
     expires: u64,
     generation: u64,
 }
@@ -303,6 +318,8 @@ impl Hub {
                                 track.generation = generation;
                                 let mut parent_ticket = ticket.clone();
                                 parent_ticket.hops.pop();
+                                let parent: Hop = serde_json::from_slice(&parent_ticket.hops.last().ok_or_else(invalid)?.body).map_err(|_| invalid())?;
+                                track.upstream_parent = Some(parent.parent);
                                 Some((parent_ticket, track.packets.clone(), receive, generation))
                             } else { None };
                             (track.packets.subscribe(), child, upstream)
@@ -322,7 +339,7 @@ impl Hub {
                             loop {
                                 match packets.recv().await {
                                     Ok(packet) if packet.is_empty() => return Ok::<_, io::Error>(()),
-                                    Ok(packet) => write_bytes(&mut writer, &packet).await?,
+                                    Ok(packet) => tokio::time::timeout(STREAM_IDLE, write_bytes(&mut writer, &packet)).await.map_err(|_| invalid())??,
                                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                                     Err(_) => return Ok::<_, io::Error>(()),
                                 }
@@ -443,7 +460,7 @@ impl Hub {
             loop {
                 if *cancel.borrow_and_update() { break; }
                 let run = async {
-                    let mut socket = control.open_stream(source, CONTROL).await.map_err(io::Error::other)?;
+                    let mut socket = tokio::time::timeout(STREAM_IDLE, control.open_stream(source, CONTROL)).await.map_err(|_| invalid())?.map_err(io::Error::other)?;
                     let mut context = stream.as_bytes().to_vec();
                     context.extend(local.to_bytes());
                     write_json(&mut socket, &Request { stream: stream.clone(), proof: invite.file_proof(b"lira/live/v1", &context).to_vec(), forwarding: forwarding.load(Relaxed), failed }).await?;
@@ -465,9 +482,17 @@ impl Hub {
                         inner.next_upstream = inner.next_upstream.wrapping_add(1);
                         let track = inner.tracks.entry(stream.clone()).or_insert_with(new_track);
                         track.expires = hop.expires;
+                        // A child can reconnect with an older signed ticket while
+                        // this viewer is recovering. Replace that shared upstream
+                        // when the source assigns us a different parent, rather
+                        // than retrying the old route and blaming the new parent.
+                        if track.upstream_parent != Some(hop.parent)
+                            && let Some(stop) = track.upstream.take()
+                        { stop.send_replace(true); }
                         let upstream = if track.upstream.is_none() {
                             let (stop, cancel) = watch::channel(false);
                             track.upstream = Some(stop);
+                            track.upstream_parent = Some(hop.parent);
                             track.generation = generation;
                             Some((track.packets.clone(), cancel, generation))
                         } else { None };
@@ -525,6 +550,7 @@ fn spawn_upstream(
             && track.generation == generation
         {
             track.upstream = None;
+            track.upstream_parent = None;
             let _ = packets.send(Arc::new(Vec::new()));
         }
     });
@@ -536,6 +562,7 @@ fn new_track() -> Track {
         children: Arc::new(Semaphore::new(3)),
         publisher: None,
         upstream: None,
+        upstream_parent: None,
         expires: now() + LEASE,
         generation: 0,
     }
@@ -590,13 +617,17 @@ async fn receive_chain(
         .map_err(|_| invalid())?;
     let key = libp2p::identity::PublicKey::try_decode_protobuf(&ticket.public_key)
         .map_err(io::Error::other)?;
-    let mut socket = control
-        .open_stream(hop.parent, DATA)
+    let mut socket = tokio::time::timeout(STREAM_IDLE, control.open_stream(hop.parent, DATA))
         .await
+        .map_err(|_| invalid())?
         .map_err(io::Error::other)?;
-    write_json(&mut socket, &ticket).await?;
+    tokio::time::timeout(STREAM_IDLE, write_json(&mut socket, &ticket))
+        .await
+        .map_err(|_| invalid())??;
     let mut ack = [0];
-    socket.read_exact(&mut ack).await?;
+    tokio::time::timeout(STREAM_IDLE, socket.read_exact(&mut ack))
+        .await
+        .map_err(|_| invalid())??;
     if ack != [1] {
         return Err(invalid());
     }
@@ -604,7 +635,7 @@ async fn receive_chain(
     tokio::pin!(deadline);
     loop {
         let packet = tokio::select! {
-            packet = read_bytes(&mut socket) => packet?,
+            packet = tokio::time::timeout(STREAM_IDLE, read_bytes(&mut socket)) => packet.map_err(|_| invalid())??,
             _ = cancel.changed() => return Ok(()),
             _ = &mut deadline => return Ok(()),
         };
@@ -694,4 +725,31 @@ async fn read_bytes(socket: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>
 }
 fn invalid() -> io::Error {
     io::Error::other("A rota da live está indisponível.")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_reported_failed_forwarder_is_not_reassigned_to_other_viewers() {
+        let source = PeerId::random();
+        let mut tree = Tree::new(source);
+        let forwarders: Vec<_> = (0..3).map(|_| PeerId::random()).collect();
+        for &peer in &forwarders {
+            assert_eq!(tree.assign(peer, true), Some(vec![source, peer]));
+        }
+        let viewer = PeerId::random();
+        let path = tree.assign(viewer, true).unwrap();
+        let failed = path[1];
+        tree.branches.remove(&viewer);
+        let recovered = tree.assign_avoiding(viewer, true, Some(failed)).unwrap();
+        assert!(!recovered.contains(&failed));
+        // A different receiver has not yet reported the failure itself.
+        for _ in 0..12 {
+            let path = tree.assign(PeerId::random(), true).unwrap();
+            assert!(!path.contains(&failed));
+        }
+    }
 }

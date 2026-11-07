@@ -120,10 +120,11 @@ pub struct Snapshot {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
+    // Reject disallowed routes before other behaviours record an established connection.
+    internet: Toggle<routing::Client>,
     gossip: gossipsub::Behaviour,
     social: social_net::Behaviour,
     discovery: libp2p::swarm::behaviour::toggle::Toggle<mdns::tokio::Behaviour>,
-    internet: Toggle<routing::Client>,
     #[cfg(feature = "native-media")]
     native: libp2p_stream::Behaviour,
 }

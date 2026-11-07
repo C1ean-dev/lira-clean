@@ -4,6 +4,8 @@ Para grupos entre redes diferentes, consulte [Conexão pela internet](../../docs
 Ela usa libp2p, relays próprios e convites `lira://join/v1/`. Todos os grupos do
 Nativo são de internet, incluindo o grupo usado pelo modo de teste **Duas contas**.
 
+O botão **Atualizar para X.Y.Z** aparece no cabeçalho somente quando há uma release estável mais nova. O download é verificado antes da instalação. Consulte [CI/CD e atualizações](../../docs/releases.md) para o fluxo de aprovação e publicação.
+
 O pacote compila o aplicativo instalável e o protótipo de mídia. Na raiz do projeto, use o terminal **x64 Native Tools Command Prompt** do Visual Studio e execute:
 
 ~~~powershell

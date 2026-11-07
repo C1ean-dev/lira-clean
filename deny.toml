@@ -20,3 +20,8 @@ allow = [
 [licenses.private]
 ignore = true
 
+[[licenses.exceptions]]
+name = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
+# The bundled CA data license is included in Dependencias-Rust.txt by windows-resources.cjs.
+
