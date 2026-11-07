@@ -10,6 +10,8 @@ mod files;
 mod media;
 #[path = "native/reports.rs"]
 mod reports;
+#[path = "native/updates.rs"]
+mod updates;
 #[path = "native/window.rs"]
 mod window;
 
@@ -48,6 +50,7 @@ struct Options {
     file_rate: Option<u64>,
     show_fixture: bool,
     report_endpoint: Option<String>,
+    update_endpoint: Option<String>,
 }
 
 impl Options {
@@ -71,6 +74,7 @@ impl Options {
             file_rate: None,
             show_fixture: false,
             report_endpoint: None,
+            update_endpoint: None,
         };
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -134,11 +138,24 @@ impl Options {
                             .into_owned(),
                     );
                 }
+                Some("--fixture-update-url") => {
+                    result.update_endpoint = Some(
+                        args.next()
+                            .ok_or_else(|| {
+                                io::Error::other("Informe o serviço de atualização de teste.")
+                            })?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
                 _ => return Err(io::Error::other("Argumento do Lira Nativo inválido").into()),
             }
         }
         result.fixture &= result.quiet;
-        if let Some(endpoint) = &result.report_endpoint {
+        for endpoint in [&result.report_endpoint, &result.update_endpoint]
+            .into_iter()
+            .flatten()
+        {
             let url = url::Url::parse(endpoint)?;
             if !result.fixture
                 || url.scheme() != "http"
@@ -174,6 +191,7 @@ pub struct Core {
     identity: libp2p::identity::Keypair,
     forwarders: Arc<Mutex<Vec<libp2p::PeerId>>>,
     reports: Arc<reports::Reports>,
+    update_config: updates::Config,
 }
 
 impl Core {
@@ -273,6 +291,11 @@ impl Core {
                 identity,
                 forwarders,
                 reports,
+                update_config: updates::Config {
+                    profile: options.profile_path(),
+                    endpoint: options.update_endpoint.clone(),
+                    test_mode: options.fixture,
+                },
             },
             streams,
         ))
@@ -453,7 +476,7 @@ fn run() -> Result<(), ErrorBox> {
         "startup",
         &format!(
             "Lira Clean Nativo {}; muted={}; fixture={}; relay_only={}",
-            env!("CARGO_PKG_VERSION"),
+            updates::VERSION,
             options.quiet,
             options.fixture,
             options.relay_only

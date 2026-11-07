@@ -1,5 +1,10 @@
 Unicode true
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
+!ifndef APP_VERSION
+  !define APP_VERSION "0.1.0"
+!endif
 
 !ifdef NATIVE_APP
   !define APP_NAME "Lira Clean Nativo"
@@ -16,6 +21,11 @@ Unicode true
 !endif
 
 Name "${APP_NAME}"
+VIProductVersion "${APP_VERSION}.0"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "FileDescription" "Instalador do ${APP_NAME}"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "LegalCopyright" "Lira Clean"
 OutFile "${ROOT}\dist\${APP_SETUP}"
 InstallDir "$LOCALAPPDATA\Programs\${APP_FOLDER}"
 RequestExecutionLevel user
@@ -24,9 +34,28 @@ SetCompressor /SOLID lzma
 !define MUI_ICON "${ROOT}\desktop\lira.ico"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_REGISTRY}"
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "PortugueseBR"
+
+Function .onInit
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/WAITPID=" $R1
+  ${IfNot} ${Errors}
+    System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i $R1) p.r2'
+    ${If} $2 P<> 0
+      System::Call 'kernel32::WaitForSingleObject(p r2, i 15000) i.r3'
+      System::Call 'kernel32::CloseHandle(p r2)'
+      ${If} $3 == 258
+        MessageBox MB_OK "Feche o Lira Clean Nativo e execute a atualização novamente."
+        Abort
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Section
   SetShellVarContext current
@@ -48,7 +77,7 @@ Section
   !endif
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "0.1.0"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
 SectionEnd
 

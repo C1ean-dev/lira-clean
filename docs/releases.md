@@ -1,0 +1,51 @@
+# CI/CD e atualizações do Nativo
+
+## Aprovar, testar, integrar e publicar
+
+`Native releases` inicia quando um mantenedor aprova um PR. Também atende PRs já integrados manualmente e pode ser reexecutado em Actions, informando o número do PR.
+
+1. Confere uma aprovação de usuário com permissão `write`, `maintain` ou `admin`, para o head atual. Aprovação do autor, aprovação antiga, revisão dispensada e pedido de mudanças não autorizam a publicação.
+2. Confere os pais do candidato de merge e executa `Quality gates` no commit exato: Rust em Windows/Linux, navegador, dependências e testes nativos de interface em modo silencioso.
+3. Confere novamente head, base e aprovação. Integra o PR com squash somente após os testes passarem. O conteúdo do merge precisa ter a mesma árvore Git testada; uma mudança concorrente interrompe a publicação e exige nova execução.
+4. Calcula a próxima versão estável, compila o Nativo com essa versão, gera o instalador NSIS e `SHA256SUMS.txt`.
+5. Confere a aprovação mais uma vez. Cria a release como rascunho, envia todos os arquivos e só então a publica. Reexecutar o mesmo merge não cria uma segunda release.
+
+As credenciais de escrita ficam nos jobs de integração/publicação. Os jobs que compilam e executam código do PR recebem apenas leitura. Não há aprovação automática de PR nem publicação em resposta a um push direto na main.
+
+No plano atual deste repositório privado, o GitHub não disponibiliza proteção de branches. O workflow impõe as condições para suas próprias integrações e releases; ele não impede um administrador de fazer um push ou merge manual fora desse fluxo. Se houver um pedido de mudanças ou uma nova versão do PR, será necessária uma aprovação válida antes de publicar.
+
+PRs de forks são integrados por um mantenedor; o evento de fechamento executa os mesmos testes e a publicação, desde que a aprovação continue válida. Sem aprovação, o workflow encerra sem publicar.
+
+## Versões e instalador
+
+A primeira versão estável automatizada é `0.1.1`, acima da base atual `0.1.0`. As seguintes incrementam o patch da última release estável. Aumentar a versão base em `src/native-prototype/Cargo.toml` permite planejar uma versão minor/major. Rascunhos e prévias não participam do cálculo.
+
+O CI define `LIRA_RELEASE_VERSION` durante a compilação. O mesmo valor vai no aplicativo, nos diagnósticos, no registro do Windows e no instalador. Assim não é necessário criar um commit automático de versão para cada publicação.
+
+O asset esperado é `Lira-Clean-Nativo-Windows-x64-Setup.exe`. O instalador aguarda o PID do aplicativo encerrar antes de substituir os arquivos e oferece reabrir o Lira ao concluir. Grupos e configurações em APPDATA não são removidos.
+
+## Botão de atualização
+
+O Nativo consulta as releases em segundo plano na abertura e a cada seis horas. O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável, publicada e com versão maior que a instalada, contendo o instalador Windows completo e SHA-256. Sem release nova, offline, em rascunhos ou prévias, o botão fica oculto.
+
+Ao clicar, baixa o instalador e confere tamanho e SHA-256. **Instalar atualização** só fica disponível depois da verificação. O botão abre o instalador e fecha a janela atual; o processo a aguardar é passado pelo parâmetro `/WAITPID`.
+
+Como o repositório é privado, os clientes não acessam sua API com um token. O serviço `lira-signaling` disponibiliza:
+
+- `GET /updates/lira-clean/latest`: versão e URL pública de download, ou 204 quando não há release estável válida.
+- `GET /updates/lira-clean/assets/:assetId`: transmite apenas o instalador selecionado da release válida.
+
+O token fica no servidor: `GITHUB_RELEASES_TOKEN`, com fallback para `GITHUB_REPORT_TOKEN` ou `GITHUB_TOKEN`. Ele precisa de `Contents: read` em `C1ean-dev/lira-clean`. A credencial não é enviada ao cliente nem ao host de download para o qual o GitHub redireciona. O serviço guarda o resultado da consulta por um minuto.
+
+`services/native-updates.mjs` é a implementação do proxy; ela também deve ser publicada no serviço Render junto das duas rotas.
+
+## Validar
+
+```powershell
+npm run test:release-policy
+npm run test:native-updates
+```
+
+O E2E abre perfis temporários com `--mute-audio --fixture-audio` e `[--muted]` no título. Verifica versão igual/antiga/prévia/offline, botão condicional, download, hash inválido e acionamento da instalação. O instalador do teste é uma fixture inofensiva e não é executado; a automação não move o mouse.
+
+Os testes e releases automatizadas do instalador não substituem as condições de liberação pública da rede P2P descritas em `native-internet.md`, incluindo operadores independentes e validação entre redes distintas.

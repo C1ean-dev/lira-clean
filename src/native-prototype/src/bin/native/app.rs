@@ -20,7 +20,7 @@ use lira_clean::{
 use lira_native_prototype::{FIXTURE_TITLE, audio, link::Kind, video};
 use windows_capture::{monitor::Monitor, window::Window};
 
-use crate::{Core, context, files, id, media::Media, reports, room_error, window};
+use crate::{Core, context, files, id, media::Media, reports, room_error, updates, window};
 
 #[path = "avatar.rs"]
 mod avatar;
@@ -153,6 +153,7 @@ pub struct App {
     report_panel: reports::Panel,
     last_notice: String,
     last_diagnostic_state: String,
+    updater: updates::Updater,
 }
 
 impl App {
@@ -167,6 +168,7 @@ impl App {
     ) -> Self {
         let (action_results, actions) = mpsc::channel();
         let reports = core.reports.clone();
+        let updater = updates::Updater::new(core.update_config.clone());
         Self {
             group: snapshot.room.clone(),
             channel: snapshot.channel.clone(),
@@ -214,6 +216,7 @@ impl App {
             report_panel: Default::default(),
             last_notice: String::new(),
             last_diagnostic_state: String::new(),
+            updater,
         }
     }
 
@@ -1284,6 +1287,7 @@ impl App {
             .frame(style::panel(style::CHAT, 20, 0))
             .show_inside(ui, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.updater.button(ui);
                     if ui
                         .button("Enviar logs")
                         .on_hover_text("Reportar um problema com os logs do Nativo")
@@ -1970,6 +1974,7 @@ impl App {
         if ui.button("Enviar logs").clicked() {
             self.report_panel.open = true;
         }
+        ui.small(format!("Versão {}", updates::VERSION));
         ui.button("Salvar configurações").clicked()
     }
 
@@ -2116,6 +2121,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.updater.poll(ui.ctx());
         self.window.update(ui.ctx());
         self.check_media();
         self.refresh();
@@ -2230,6 +2236,7 @@ impl eframe::App for App {
         self.forms(&ctx, frame);
         self.report_panel
             .show(&ctx, frame, &self.reports, &self.diagnostic_state());
+        self.updater.show(&ctx);
         style::update_pointer(&ctx);
         ctx.request_repaint_after(Duration::from_millis(80));
     }

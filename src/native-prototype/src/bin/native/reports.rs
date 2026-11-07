@@ -289,7 +289,7 @@ impl Reports {
             entries.disk
         );
         let mut system_info = BTreeMap::from([
-            ("appVersion".into(), env!("CARGO_PKG_VERSION").into()),
+            ("appVersion".into(), crate::updates::VERSION.into()),
             ("application".into(), "Lira Clean Nativo".into()),
             ("os".into(), std::env::consts::OS.into()),
             ("architecture".into(), std::env::consts::ARCH.into()),
@@ -311,7 +311,7 @@ impl Reports {
             .collect();
         let body = format!(
             "### Lira Clean Nativo\n\n{description}\n\n### Sistema\n\nVersão: {}\nSO: {} / {}\nData UTC: {}\n\n### Diagnóstico\n\n{summary}\n\n```text\n{state}\n```\n\n### Eventos recentes\n\n```text\n{}\n```\n\nRelatório enviado pelo Lira Clean Nativo. Logs completos limitados aos eventos técnicos recentes; conversas, convites e arquivos não são coletados automaticamente. Anexos escolhidos pelo usuário são enviados na íntegra.",
-            env!("CARGO_PKG_VERSION"),
+            crate::updates::VERSION,
             std::env::consts::OS,
             std::env::consts::ARCH,
             timestamp(),

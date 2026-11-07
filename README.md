@@ -98,6 +98,8 @@ As mensagens e a sinalização privadas passam pela conexão QUIC direta entre o
 
 ## Quality gates
 
+O fluxo de aprovação de PR, testes, publicação de releases e atualização do Nativo está em [CI/CD e atualizações](docs/releases.md).
+
 A implementação de internet do **Lira Clean Nativo**, incluindo configuração dos
 nós públicos, convites e testes, está em [Grupos de internet no Nativo](docs/native-internet.md).
 As seções de rede local acima continuam descrevendo o fluxo legado e a versão Electron.

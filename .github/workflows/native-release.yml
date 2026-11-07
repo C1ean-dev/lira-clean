@@ -1,0 +1,191 @@
+name: Native releases
+
+on:
+  pull_request_review:
+    types: [submitted]
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: PR aprovado a validar e publicar
+        type: number
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: native-release
+  cancel-in-progress: false
+
+jobs:
+  approval:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request_review' && github.event.review.state == 'approved') || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      pr: ${{ steps.gate.outputs.pr }}
+      head: ${{ steps.gate.outputs.head }}
+      base: ${{ steps.gate.outputs.base }}
+      test_sha: ${{ steps.gate.outputs.test_sha }}
+    steps:
+      # Policy is read from the trusted base, never from a PR with write credentials.
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - id: gate
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const policy = await import(`${process.env.GITHUB_WORKSPACE}/scripts/release-policy.mjs`);
+            await policy.gate({github, context, core});
+
+  tests:
+    needs: approval
+    if: needs.approval.outputs.run == 'true'
+    uses: ./.github/workflows/quality.yml
+    with:
+      ref: ${{ needs.approval.outputs.test_sha }}
+
+  integrate:
+    needs: [approval, tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - id: merge
+        uses: actions/github-script@v9
+        env:
+          APPROVED_PR: ${{ needs.approval.outputs.pr }}
+          TESTED_HEAD: ${{ needs.approval.outputs.head }}
+          TESTED_BASE: ${{ needs.approval.outputs.base }}
+          TESTED_SHA: ${{ needs.approval.outputs.test_sha }}
+        with:
+          script: |
+            const policy = await import(`${process.env.GITHUB_WORKSPACE}/scripts/release-policy.mjs`);
+            const sha = await policy.integrate({github, context, number: process.env.APPROVED_PR,
+              head: process.env.TESTED_HEAD, base: process.env.TESTED_BASE, test_sha: process.env.TESTED_SHA});
+            core.setOutput('sha', sha);
+
+  version:
+    needs: integrate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.integrate.outputs.sha }}
+      - id: plan
+        uses: actions/github-script@v9
+        env:
+          RELEASE_SHA: ${{ needs.integrate.outputs.sha }}
+        with:
+          script: |
+            const {readFile} = require('node:fs/promises');
+            const {nextVersion} = await import(`${process.env.GITHUB_WORKSPACE}/scripts/release-policy.mjs`);
+            const releases = await github.paginate(github.rest.repos.listReleases, {...context.repo, per_page:100});
+            if (releases.some(r => !r.draft && !r.prerelease && r.target_commitish === process.env.RELEASE_SHA)) {
+              core.setOutput('skip', 'true'); return;
+            }
+            const manifest = await readFile('src/native-prototype/Cargo.toml', 'utf8');
+            const baseline = /^version\s*=\s*"([^"]+)"/m.exec(manifest)[1];
+            const draft = releases.find(r => r.draft && r.target_commitish === process.env.RELEASE_SHA && /^v\d+\.\d+\.\d+$/.test(r.tag_name));
+            core.setOutput('version', draft ? draft.tag_name.slice(1) : nextVersion(releases, baseline));
+            core.setOutput('skip', 'false');
+
+  package:
+    needs: [integrate, version]
+    if: needs.version.outputs.skip != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      LIRA_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.integrate.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/native-prototype -> ../../target/native-prototype
+      - name: Build e instalador Windows x64
+        shell: pwsh
+        run: |
+          cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --target-dir target/native-prototype --bin lira-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/windows-resources.cjs src/native-prototype/Cargo.toml target/native-prototype
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $null = New-Item -ItemType Directory -Path dist -Force
+          & "${env:ProgramFiles(x86)}/NSIS/makensis.exe" "/DROOT=$PWD" /DNATIVE_APP "/DAPP_VERSION=$env:LIRA_RELEASE_VERSION" src/native-prototype/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = 'dist/Lira-Clean-Nativo-Windows-x64-Setup.exe'
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist/SHA256SUMS.txt'), "$hash  Lira-Clean-Nativo-Windows-x64-Setup.exe`n", [Text.UTF8Encoding]::new($false))
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-release
+          path: |
+            dist/Lira-Clean-Nativo-Windows-x64-Setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: [approval, integrate, version, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - name: Conferir novamente a aprovação antes de publicar
+        uses: actions/github-script@v9
+        env:
+          APPROVED_PR: ${{ needs.approval.outputs.pr }}
+          TESTED_HEAD: ${{ needs.approval.outputs.head }}
+          RELEASE_SHA: ${{ needs.integrate.outputs.sha }}
+        with:
+          script: |
+            const {approvedPull} = await import(`${process.env.GITHUB_WORKSPACE}/scripts/release-policy.mjs`);
+            const pull = await approvedPull(github, context.repo, Number(process.env.APPROVED_PR));
+            if (!pull?.merged || pull.head.sha !== process.env.TESTED_HEAD || pull.merge_commit_sha !== process.env.RELEASE_SHA) {
+              throw new Error('A aprovação ou o merge mudou; nenhuma release será publicada.');
+            }
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-release
+          path: dist
+      - name: Publicar somente com os artefatos completos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_SHA: ${{ needs.integrate.outputs.sha }}
+        run: |
+          cd dist
+          sha256sum --check SHA256SUMS.txt
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            test "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = true
+            gh release upload "v$VERSION" ./* --clobber
+          else
+            gh release create "v$VERSION" ./* --draft --target "$RELEASE_SHA" --title "Lira Clean Nativo $VERSION" --generate-notes
+          fi
+          gh release edit "v$VERSION" --draft=false --latest
