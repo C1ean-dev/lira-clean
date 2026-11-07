@@ -20,6 +20,7 @@ const CONTROL: StreamProtocol = StreamProtocol::new("/lira-clean/live-control/1"
 const DATA: StreamProtocol = StreamProtocol::new("/lira-clean/live-data/1");
 const MAX_FRAME: usize = 1024 * 1024;
 const LEASE: u64 = 15 * 60;
+const STREAM_IDLE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Branch {
@@ -322,7 +323,7 @@ impl Hub {
                             loop {
                                 match packets.recv().await {
                                     Ok(packet) if packet.is_empty() => return Ok::<_, io::Error>(()),
-                                    Ok(packet) => write_bytes(&mut writer, &packet).await?,
+                                    Ok(packet) => tokio::time::timeout(STREAM_IDLE, write_bytes(&mut writer, &packet)).await.map_err(|_| invalid())??,
                                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                                     Err(_) => return Ok::<_, io::Error>(()),
                                 }
@@ -443,7 +444,7 @@ impl Hub {
             loop {
                 if *cancel.borrow_and_update() { break; }
                 let run = async {
-                    let mut socket = control.open_stream(source, CONTROL).await.map_err(io::Error::other)?;
+                    let mut socket = tokio::time::timeout(STREAM_IDLE, control.open_stream(source, CONTROL)).await.map_err(|_| invalid())?.map_err(io::Error::other)?;
                     let mut context = stream.as_bytes().to_vec();
                     context.extend(local.to_bytes());
                     write_json(&mut socket, &Request { stream: stream.clone(), proof: invite.file_proof(b"lira/live/v1", &context).to_vec(), forwarding: forwarding.load(Relaxed), failed }).await?;
@@ -590,13 +591,17 @@ async fn receive_chain(
         .map_err(|_| invalid())?;
     let key = libp2p::identity::PublicKey::try_decode_protobuf(&ticket.public_key)
         .map_err(io::Error::other)?;
-    let mut socket = control
-        .open_stream(hop.parent, DATA)
+    let mut socket = tokio::time::timeout(STREAM_IDLE, control.open_stream(hop.parent, DATA))
         .await
+        .map_err(|_| invalid())?
         .map_err(io::Error::other)?;
-    write_json(&mut socket, &ticket).await?;
+    tokio::time::timeout(STREAM_IDLE, write_json(&mut socket, &ticket))
+        .await
+        .map_err(|_| invalid())??;
     let mut ack = [0];
-    socket.read_exact(&mut ack).await?;
+    tokio::time::timeout(STREAM_IDLE, socket.read_exact(&mut ack))
+        .await
+        .map_err(|_| invalid())??;
     if ack != [1] {
         return Err(invalid());
     }
@@ -604,7 +609,7 @@ async fn receive_chain(
     tokio::pin!(deadline);
     loop {
         let packet = tokio::select! {
-            packet = read_bytes(&mut socket) => packet?,
+            packet = tokio::time::timeout(STREAM_IDLE, read_bytes(&mut socket)) => packet.map_err(|_| invalid())??,
             _ = cancel.changed() => return Ok(()),
             _ = &mut deadline => return Ok(()),
         };
