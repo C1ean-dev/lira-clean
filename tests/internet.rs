@@ -585,6 +585,10 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
         let mut capacity = lira_clean::internet::routing::relay_config();
         capacity.max_circuits = 2048;
         capacity.max_circuits_per_peer = 128;
+        // All 33 computers share 127.0.0.1 in this fixture. Production's per-IP
+        // abuse limits must not turn media recovery into a loopback quota test.
+        capacity.circuit_src_rate_limiters.clear();
+        capacity.reservation_rate_limiters.clear();
         lira_clean::internet::routing::run_public_node_configured(
             &relay_data,
             vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()],
