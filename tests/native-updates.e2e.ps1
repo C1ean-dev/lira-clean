@@ -18,9 +18,9 @@ try {
         Start-Sleep -Milliseconds 100
     }
     $endpoint = Get-Content -LiteralPath (Join-Path $data 'endpoint.txt') -Raw
-    foreach ($scenario in 'current', 'older', 'preview', 'offline', 'bad-hash', 'new') {
+    foreach ($scenario in 'current', 'older', 'preview', 'offline', 'bad-hash', 'retry', 'new') {
         $profile = Join-Path $data $scenario
-        $app = Start-Process -FilePath $Executable -ArgumentList @('--nome', 'Atualizacao', '--mute-audio', '--fixture-audio', '--fixture-update-url', ($endpoint + '?case=' + $scenario), '--dados', ('"{0}"' -f $profile)) -PassThru
+        $app = Start-Process -FilePath $Executable -ArgumentList @('--nome', 'Atualizacao', '--mute-audio', '--fixture-audio', '--fixture-update-url', ($endpoint + '?case=' + $scenario), '--dados', ('"{0}"' -f $profile)) -PassThru -RedirectStandardError (Join-Path $root ('target\native-updates-app-' + $scenario + '.err.log'))
         $null = Wait-Control $title 'Ainda sem mensagens'
         $deadline = [DateTime]::UtcNow.AddSeconds(10)
         while (!(Test-Path -LiteralPath (Join-Path $data ('checked-' + $scenario)))) {

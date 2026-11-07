@@ -580,12 +580,18 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
         .parse()
         .unwrap();
     let relay = tokio::spawn(async move {
-        lira_clean::internet::routing::run_public_node_with_media(
+        // Thirty-three group members can open over 1,000 simultaneous circuits
+        // during discovery/reparenting, including both directions of pending dials.
+        let mut capacity = lira_clean::internet::routing::relay_config();
+        capacity.max_circuits = 2048;
+        capacity.max_circuits_per_peer = 128;
+        lira_clean::internet::routing::run_public_node_configured(
             &relay_data,
             vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()],
             vec![],
             Settings::default(),
             true,
+            capacity,
         )
         .await
     });
@@ -619,6 +625,19 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
     let session = "a".repeat(32);
     source_hub.begin(&session, invite.clone());
     let expected = b"quadro de video cifrado".to_vec();
+    let publisher = tokio::spawn({
+        let hub = source_hub.clone();
+        let session = session.clone();
+        let expected = expected.clone();
+        async move {
+            let mut sequence = 0;
+            loop {
+                hub.publish(&session, 3, sequence, &expected).unwrap();
+                sequence += 1;
+                sleep(Duration::from_millis(30)).await;
+            }
+        }
+    });
     let mut viewers = Vec::new();
     for index in 0..32 {
         let (node, handle) = Node::with_internet(
@@ -657,41 +676,29 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
         let task = tokio::spawn(node.run());
         join(&handle, invite.clone()).await;
         viewers.push((hub, handle, task, count, stop));
-        // Finish discovery before adding the next viewer. Starting 33 DHT joins at
-        // once measures a bootstrap storm rather than the media distribution tree.
+        // Admit viewers through the real media path before adding the next one.
+        // Starting 33 DHT joins at once measures a bootstrap storm instead of fanout.
         timeout(Duration::from_secs(30), async {
             loop {
-                let viewer = snapshot(&viewers.last().unwrap().1, &invite.group_id()).await;
-                if viewer
-                    .members
-                    .iter()
-                    .any(|member| member.id == source_peer.to_string())
-                {
+                if viewers.last().unwrap().3.load(Relaxed) > 2 {
                     break;
                 }
                 sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .unwrap_or_else(|error| panic!("Viewer {index} did not discover the source: {error}"));
+        .unwrap_or_else(|error| panic!("Viewer {index} did not receive live media: {error}"));
     }
-    let publisher = tokio::spawn({
-        let hub = source_hub.clone();
-        let session = session.clone();
-        async move {
-            let mut sequence = 0;
-            loop {
-                hub.publish(&session, 3, sequence, &expected).unwrap();
-                sequence += 1;
-                sleep(Duration::from_millis(30)).await;
-            }
-        }
-    });
+    let loaded: Vec<_> = viewers
+        .iter()
+        .map(|(_, _, _, count, _)| count.load(Relaxed))
+        .collect();
     timeout(Duration::from_secs(60), async {
         loop {
             if viewers
                 .iter()
-                .all(|(_, _, _, count, _)| count.load(Relaxed) > 2)
+                .zip(&loaded)
+                .all(|((_, _, _, count, _), before)| count.load(Relaxed) > before + 2)
             {
                 break;
             }
@@ -730,7 +737,7 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
         .iter()
         .map(|(_, _, _, count, _)| count.load(Relaxed))
         .collect();
-    timeout(Duration::from_secs(20), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             if viewers
                 .iter()

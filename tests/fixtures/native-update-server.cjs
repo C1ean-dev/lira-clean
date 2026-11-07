@@ -4,13 +4,14 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const directory = process.argv[2];
 const binary = Buffer.from('MZ-Lira-update-fixture-do-not-execute');
+let retryRequests = 0;
 fs.writeFileSync(path.join(directory, 'installer.bin'), binary);
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (url.pathname === '/updates/lira-clean/latest') {
     const scenario = url.searchParams.get('case');
     fs.writeFileSync(path.join(directory, 'checked-' + scenario), 'checked');
-    if (scenario === 'offline') { res.writeHead(503).end(); return; }
+    if (scenario === 'offline' || (scenario === 'retry' && retryRequests++ === 0)) { res.writeHead(503).end(); return; }
     const version = scenario === 'current' ? '0.1.0' : scenario === 'older' ? '0.0.1' : scenario === 'preview' ? '999.0.0-beta.1' : '999.0.0';
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ version, release_url: `https://github.com/C1ean-dev/lira-clean/releases/tag/v${version}`,

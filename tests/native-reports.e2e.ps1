@@ -110,7 +110,7 @@ try {
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     $endpoint = Get-Content -LiteralPath (Join-Path $data 'endpoint.txt') -Raw
-    $app = Start-Process -FilePath $Executable -ArgumentList @('--nome', 'Relatorios', '--mute-audio', '--fixture-audio', '--fixture-report-url', $endpoint, '--dados', ('"{0}"' -f $data)) -PassThru -RedirectStandardError (Join-Path $data 'app.err')
+    $app = Start-Process -FilePath $Executable -ArgumentList @('--nome', 'Relatorios', '--mute-audio', '--fixture-audio', '--fixture-report-url', $endpoint, '--dados', ('"{0}"' -f $data)) -PassThru -RedirectStandardError (Join-Path $root 'target\native-reports-app.err.log')
     $null = Wait-Control $title 'Ainda sem mensagens'
     Set-Field 'Mensagem' 'CONVERSA_PRIVADA_NAO_DEVE_SER_COLETADA'
     Click-Control $title 'Enviar mensagem'

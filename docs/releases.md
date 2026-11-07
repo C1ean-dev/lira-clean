@@ -26,7 +26,7 @@ O asset esperado é `Lira-Clean-Nativo-Windows-x64-Setup.exe`. O instalador agua
 
 ## Botão de atualização
 
-O Nativo consulta as releases em segundo plano na abertura e a cada seis horas. O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável, publicada e com versão maior que a instalada, contendo o instalador Windows completo e SHA-256. Sem release nova, offline, em rascunhos ou prévias, o botão fica oculto.
+O Nativo consulta as releases em segundo plano na abertura e a cada seis horas. Após falha de rede, tenta novamente em um minuto, inclusive quando a Render está iniciando. O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável, publicada e com versão maior que a instalada, contendo o instalador Windows completo e SHA-256. Sem release nova, offline, em rascunhos ou prévias, o botão fica oculto.
 
 Ao clicar, baixa o instalador e confere tamanho e SHA-256. **Instalar atualização** só fica disponível depois da verificação. O botão abre o instalador e fecha a janela atual; o processo a aguardar é passado pelo parâmetro `/WAITPID`.
 
@@ -49,3 +49,5 @@ npm run test:native-updates
 O E2E abre perfis temporários com `--mute-audio --fixture-audio` e `[--muted]` no título. Verifica versão igual/antiga/prévia/offline, botão condicional, download, hash inválido e acionamento da instalação. O instalador do teste é uma fixture inofensiva e não é executado; a automação não move o mouse.
 
 Os testes e releases automatizadas do instalador não substituem as condições de liberação pública da rede P2P descritas em `native-internet.md`, incluindo operadores independentes e validação entre redes distintas.
+
+O runner Windows usa Mesa/llvmpipe fixado por versão e SHA-256 para renderizar os testes sem GPU. Essas DLLs ficam ao lado do executável de teste e não entram no instalador. O E2E legado de menus por eventos de ponteiro permanece disponível separadamente; o CI usa os testes de relatórios e atualização por UIA, sem depender do cursor.

@@ -28,13 +28,13 @@ pub struct Config {
     pub test_mode: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
     pub release_url: String,
     installer: Installer,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 struct Installer {
     url: String,
     size: u64,
@@ -164,6 +164,7 @@ fn download(
 pub struct Updater {
     config: Config,
     checked: Option<Instant>,
+    interval: Duration,
     checking: Option<Receiver<Result<Option<Release>, String>>>,
     downloading: Option<Receiver<Result<PathBuf, String>>>,
     pub release: Option<Release>,
@@ -179,6 +180,7 @@ impl Updater {
         Self {
             config,
             checked: None,
+            interval: Duration::from_secs(6 * 3600),
             checking: None,
             downloading: None,
             release: None,
@@ -194,7 +196,7 @@ impl Updater {
             && self.checking.is_none()
             && self
                 .checked
-                .is_none_or(|time| time.elapsed() > Duration::from_secs(6 * 3600))
+                .is_none_or(|time| time.elapsed() > self.interval)
         {
             self.checked = Some(Instant::now());
             let (done, result) = mpsc::channel();
@@ -216,8 +218,21 @@ impl Updater {
             .and_then(|pending| pending.try_recv().ok())
         {
             if let Ok(release) = result {
+                if self.release != release {
+                    self.open = false;
+                    self.ready = None;
+                    self.downloading = None;
+                    self.progress = Arc::new(AtomicU64::new(0));
+                    self.error.clear();
+                    self.test_started = false;
+                }
                 self.release = release;
+                self.interval = Duration::from_secs(6 * 3600);
+            } else {
+                // Render may be waking up, or the network may briefly be offline.
+                self.interval = Duration::from_secs(if self.config.test_mode { 1 } else { 60 });
             }
+            self.checked = Some(Instant::now());
             self.checking = None;
         }
         if let Some(result) = self

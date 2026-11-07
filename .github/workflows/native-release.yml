@@ -111,6 +111,7 @@ jobs:
     timeout-minutes: 45
     env:
       LIRA_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native-prototype
     steps:
       - uses: actions/checkout@v7
         with:
@@ -122,6 +123,8 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: native
+          cache-on-failure: true
           workspaces: src/native-prototype -> ../../target/native-prototype
       - name: Build e instalador Windows x64
         shell: pwsh

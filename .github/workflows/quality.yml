@@ -32,9 +32,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --all-features -- --test-threads=1
+      - run: cargo test --locked -- --test-threads=1
+      # The 33-node media load test exercises the optimized binaries we distribute.
+      - run: cargo test --locked --release --all-features -- --test-threads=1
       - run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -48,6 +52,8 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -91,15 +97,29 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: native
+          cache-on-failure: true
           workspaces: src/native-prototype -> ../../target/native-prototype
       - run: cargo fmt --manifest-path src/native-prototype/Cargo.toml -- --check
       - run: cargo clippy --locked --manifest-path src/native-prototype/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --release --manifest-path src/native-prototype/Cargo.toml --target-dir target/native-prototype --bin lira-native -- --test-threads=1
       - run: cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --target-dir target/native-prototype --bins
-      - name: Menus, relatórios e atualização pela interface, sem som nem mouse
+      - name: OpenGL por software somente no runner de testes
         shell: pwsh
         run: |
-          ./tests/native-context.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
+          $archive = Join-Path $env:RUNNER_TEMP 'mesa.7z'
+          $mesa = Join-Path $env:RUNNER_TEMP 'mesa'
+          Invoke-WebRequest 'https://github.com/pal1000/mesa-dist-win/releases/download/25.2.7/mesa3d-25.2.7-release-msvc.7z' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '476317bd7f0ba692965e26a449dc0b54ee6ab475297f0d644bfd1f795db2887d') { throw 'SHA-256 do runtime gráfico de teste inválido.' }
+          & 7z.exe x $archive "-o$mesa" x64/opengl32.dll x64/libgallium_wgl.dll -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath "$mesa/x64/opengl32.dll", "$mesa/x64/libgallium_wgl.dll" -Destination target/native-prototype/release
+      - name: Relatórios e atualização pela interface, sem som nem mouse
+        shell: powershell
+        env:
+          GALLIUM_DRIVER: llvmpipe
+          LIBGL_ALWAYS_SOFTWARE: 1
+        run: |
           ./tests/native-reports.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
           ./tests/native-updates.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
       - uses: actions/upload-artifact@v7

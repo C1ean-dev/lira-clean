@@ -1,4 +1,5 @@
 /target/
+/src/native-prototype/target/
 /.toolchain/
 /node_modules/
 /test-results/

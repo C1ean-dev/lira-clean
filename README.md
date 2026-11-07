@@ -107,12 +107,14 @@ As seções de rede local acima continuam descrevendo o fluxo legado e a versão
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
+cargo test --locked -- --test-threads=1
+cargo test --locked --release --all-features -- --test-threads=1
 cargo doc --locked --no-deps
 cargo build --locked
 npm ci
 npm audit --audit-level=high
 npm run check
+node --test tests/*.test.mjs
 npx playwright install chromium
 npm test
 cargo deny --locked check advisories licenses
@@ -120,5 +122,5 @@ cargo deny --locked check advisories licenses
 
 Os testes Rust cobrem validação de mensagens, isolamento entre salas, troca assinada por QUIC e proteção da interface local. Os testes no Chromium usam o executável Rust e verificam o chat, a navegação por teclado, os três temas, a recuperação de conexão, a largura móvel, o fluxo de chamada com dois nós e regras automatizadas de acessibilidade. O comando `cargo deny --locked check advisories licenses` verifica as licenças e usa a base de alertas do [RustSec](https://rustsec.org/).
 
-O workflow **Quality gates** executa Rust em Windows e Linux, testa a interface no Chromium e verifica dependências em cada PR. No GitHub, os jobs `rust (ubuntu-latest)`, `rust (windows-latest)`, `browser` e `dependency-audit` podem ser exigidos para integrar mudanças.
+O workflow **Quality gates** executa Rust em Windows e Linux, testa a interface no Chromium e verifica dependências em cada PR. O teste de carga de mídia usa a compilação otimizada distribuída no instalador. O job `native` também executa os testes unitários e verifica relatórios e atualizações pela interface do Windows, em modo silencioso e sem mover o mouse. Todos esses jobs precisam passar antes de o workflow de releases integrar e publicar um PR aprovado.
 
