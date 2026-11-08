@@ -110,13 +110,42 @@ pub fn secure_websocket(address: &Multiaddr) -> bool {
             .any(|part| matches!(part, Protocol::Ws(_) | Protocol::Wss(_)))
 }
 
-pub(crate) fn websocket_transport(
+pub(crate) fn network_transport(
     key: &identity::Keypair,
 ) -> Result<
     libp2p::core::transport::Boxed<(PeerId, libp2p::core::muxing::StreamMuxerBox)>,
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    websocket_transport_config(key, libp2p::websocket::tls::Config::client())
+    network_transport_config(key, libp2p::websocket::tls::Config::client())
+}
+fn network_transport_config(
+    key: &identity::Keypair,
+    tls: libp2p::websocket::tls::Config,
+) -> Result<
+    libp2p::core::transport::Boxed<(PeerId, libp2p::core::muxing::StreamMuxerBox)>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    use libp2p::{
+        Transport as _,
+        core::{muxing::StreamMuxerBox, upgrade},
+        dns, noise, quic, tcp, yamux,
+    };
+    let tcp = tcp::tokio::Transport::new(tcp::Config::default())
+        .upgrade(upgrade::Version::V1Lazy)
+        .authenticate(noise::Config::new(key).map_err(io::Error::other)?)
+        .multiplex(yamux::Config::default())
+        .timeout(Duration::from_secs(20))
+        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+    let quic = quic::tokio::Transport::new(quic::Config::new(key))
+        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+    let direct =
+        dns::tokio::Transport::system(tcp.or_transport(quic).map(|either, _| either.into_inner()))?;
+    // WebSocket must see the original DNS name for TLS SNI and certificate
+    // validation. An outer DNS transport would replace it with an IP first.
+    Ok(websocket_transport_config(key, tls)?
+        .or_transport(direct)
+        .map(|either, _| either.into_inner())
+        .boxed())
 }
 fn websocket_transport_config(
     key: &identity::Keypair,
@@ -1124,7 +1153,7 @@ pub async fn run_public_node_catalogued(
     }
     use futures::StreamExt as _;
     use kad::store::RecordStore as _;
-    use libp2p::{noise, swarm::SwarmEvent, tcp, yamux};
+    use libp2p::swarm::SwarmEvent;
 
     let (_profile, key) = crate::social::Store::open(Some(directory), "Nó público do Lira".into())?;
     let local = !listen.is_empty() && listen.iter().all(loopback);
@@ -1134,14 +1163,7 @@ pub async fn run_public_node_catalogued(
     let media_key = key.clone();
     let mut swarm = libp2p::SwarmBuilder::with_existing_identity(key)
         .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
-        .with_quic()
-        .with_other_transport(websocket_transport)?
-        .with_dns()?
+        .with_other_transport(network_transport)?
         .with_behaviour(|key| PublicNode {
             kad: dht(peer, true),
             identify: identify(key),
@@ -1456,7 +1478,7 @@ mod tests {
             if trusted {
                 builder.add_trust(&certificate).unwrap();
             }
-            let transport = websocket_transport_config(&client_key, builder.finish()).unwrap();
+            let transport = network_transport_config(&client_key, builder.finish()).unwrap();
             let mut client = Swarm::new(
                 transport,
                 dummy::Behaviour,

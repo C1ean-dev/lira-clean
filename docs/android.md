@@ -98,6 +98,20 @@ são locais e só seus próprios processos são encerrados. Nenhum áudio é ini
 ferramentas e executáveis já compilados. O catálogo de teste é aceito por intent
 somente em APKs com `FLAG_DEBUGGABLE`; o APK release não usa esse parâmetro.
 
+Para verificar o serviço Render real sem abrir interfaces nem usar perfis
+pessoais, compile o exemplo `test_peer` acima e execute:
+
+```powershell
+$env:LIRA_TEST_LIVE_RENDER = '1'
+node tests/render-relay.e2e.mjs
+```
+
+Esse teste é opcional e usa a rede pública. Dois clientes Rust temporários,
+com conexão direta desativada, descobrem o relay pelo catálogo, reservam uma
+rota WSS e confirmam chat nos dois sentidos. Os relatórios ficam em
+`target/render-relay-e2e-*`. O transporte conserva o domínio original durante
+TLS para enviar SNI e validar o certificado, mesmo quando TCP/QUIC usam DNS.
+
 O workflow **Android** compila o APK ARM64 e a variante x86_64 de teste, executa
 o teste no emulador e guarda APKs e relatórios como artefatos. Após a aprovação
 do job `apk`, pushes e execuções manuais na `main` também publicam uma prévia em

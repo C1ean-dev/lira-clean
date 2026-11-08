@@ -14,7 +14,7 @@ use libp2p::{
     swarm::{
         ConnectionId, NetworkBehaviour, SwarmEvent, behaviour::toggle::Toggle, dial_opts::DialOpts,
     },
-    tcp, yamux,
+    yamux,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -879,14 +879,7 @@ impl Node {
             .map(|settings| routing::Routing::new(settings.clone(), identity.clone()));
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity)
             .with_tokio()
-            .with_tcp(
-                tcp::Config::default(),
-                noise::Config::new,
-                yamux::Config::default,
-            )?
-            .with_quic()
-            .with_other_transport(routing::websocket_transport)?
-            .with_dns()?
+            .with_other_transport(routing::network_transport)?
             .with_relay_client(noise::Config::new, yamux::Config::default)?
             .with_behaviour(|key, relay| {
                 let config = gossipsub::ConfigBuilder::default()
