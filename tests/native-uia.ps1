@@ -35,6 +35,9 @@ function Click-Control([string]$Window, [string]$Name) {
         $pattern.Select()
     } elseif ($element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
         $pattern.Toggle()
+    } elseif ($element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+        if ($pattern.Current.ExpandCollapseState -eq [Windows.Automation.ExpandCollapseState]::Expanded) { $pattern.Collapse() }
+        else { $pattern.Expand() }
     } else {
         throw "[--muted] Controle '$Name' nao oferece uma acao acessivel."
     }

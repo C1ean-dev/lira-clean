@@ -8,6 +8,8 @@ mod context;
 mod files;
 #[path = "native/media.rs"]
 mod media;
+#[path = "native/network.rs"]
+mod network;
 #[path = "native/reports.rs"]
 mod reports;
 #[path = "native/updates.rs"]
@@ -42,6 +44,7 @@ struct Options {
     no_discovery: bool,
     relay_only: bool,
     p2p_config: Option<PathBuf>,
+    listen: Multiaddr,
     directory: PathBuf,
     local_pair: bool,
     second: bool,
@@ -51,6 +54,7 @@ struct Options {
     show_fixture: bool,
     report_endpoint: Option<String>,
     update_endpoint: Option<String>,
+    catalog_endpoint: Option<String>,
 }
 
 impl Options {
@@ -63,6 +67,7 @@ impl Options {
             no_discovery: false,
             relay_only: false,
             p2p_config: None,
+            listen: "/ip4/0.0.0.0/udp/0/quic-v1".parse()?,
             directory: std::env::var_os("APPDATA")
                 .map(PathBuf::from)
                 .ok_or_else(|| io::Error::other("Pasta de dados do Windows indisponível"))?
@@ -75,6 +80,7 @@ impl Options {
             show_fixture: false,
             report_endpoint: None,
             update_endpoint: None,
+            catalog_endpoint: None,
         };
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -100,6 +106,13 @@ impl Options {
                     result.bootstrap.push(address.to_string_lossy().parse()?);
                 }
                 Some("--no-discovery") => result.no_discovery = true,
+                Some("--p2p-listen") => {
+                    result.listen = args
+                        .next()
+                        .ok_or_else(|| io::Error::other("Informe o endereço de escuta."))?
+                        .to_string_lossy()
+                        .parse()?;
+                }
                 Some("--p2p-relay-only") => result.relay_only = true,
                 Some("--p2p-config") => {
                     result.p2p_config =
@@ -148,13 +161,25 @@ impl Options {
                             .into_owned(),
                     );
                 }
+                Some("--fixture-catalog-url") => {
+                    result.catalog_endpoint = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe o catálogo de teste."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
                 _ => return Err(io::Error::other("Argumento do Lira Nativo inválido").into()),
             }
         }
         result.fixture &= result.quiet;
-        for endpoint in [&result.report_endpoint, &result.update_endpoint]
-            .into_iter()
-            .flatten()
+        for endpoint in [
+            &result.report_endpoint,
+            &result.update_endpoint,
+            &result.catalog_endpoint,
+        ]
+        .into_iter()
+        .flatten()
         {
             let url = url::Url::parse(endpoint)?;
             if !result.fixture
@@ -192,6 +217,7 @@ pub struct Core {
     forwarders: Arc<Mutex<Vec<libp2p::PeerId>>>,
     reports: Arc<reports::Reports>,
     update_config: updates::Config,
+    catalog_sync: Arc<tokio::sync::Notify>,
 }
 
 impl Core {
@@ -211,15 +237,20 @@ impl Core {
         let forwarders = Arc::new(Mutex::new(bootstrap.media_nodes.clone()));
         let (node, handle) = {
             let _guard = runtime.enter();
-            let (node, handle) = Node::with_internet(
+            let (mut node, handle) = Node::with_internet(
                 "sala-lira".into(),
                 options.name.clone(),
                 !options.local_pair && !options.second && !options.no_discovery,
-                "/ip4/0.0.0.0/udp/0/quic-v1".parse()?,
+                options.listen.clone(),
                 options.peers.clone(),
                 Some(&profile),
                 Some(
                     lira_clean::internet::routing::Settings::new(addresses).map(|settings| {
+                        let settings = if options.fixture {
+                            settings.without_port_mapping()
+                        } else {
+                            settings
+                        };
                         if options.relay_only {
                             settings.with_relay_only()
                         } else {
@@ -228,9 +259,34 @@ impl Core {
                     })?,
                 ),
             )?;
-            (node.require_internet_groups(initial)?, handle)
+            if let Some(endpoint) = &options.catalog_endpoint {
+                let mut config = node.catalog_config();
+                for source in &mut config.sources {
+                    if source.url == lira_clean::internet::directory::DEFAULT_URL {
+                        source.enabled = false;
+                    }
+                }
+                if !config.sources.iter().any(|source| source.url == *endpoint) {
+                    config
+                        .sources
+                        .push(lira_clean::internet::directory::Source {
+                            url: endpoint.clone(),
+                            enabled: true,
+                        });
+                }
+                node = node.with_catalog_config(config)?;
+            }
+            let diagnostics = reports.clone();
+            (
+                node.require_internet_groups(initial)?
+                    .with_diagnostics(move |event, detail| {
+                        diagnostics.record("INFO", event, detail);
+                    }),
+                handle,
+            )
         };
         let streams = node.native_streams();
+        let catalog_sync = node.catalog_waker();
         let identity = node.native_identity();
         let node_reports = reports.clone();
         runtime.spawn(async move {
@@ -238,6 +294,38 @@ impl Core {
                 node_reports.record("ERROR", "p2p-stopped", &error.to_string());
             }
         });
+        if !options.local_pair
+            && !options.second
+            && (!options.fixture || options.catalog_endpoint.is_some())
+        {
+            let node = handle.clone();
+            let wake = catalog_sync.clone();
+            runtime.spawn(async move {
+                use futures::{FutureExt as _, StreamExt as _};
+                loop {
+                    let (reply,result)=oneshot::channel();
+                    if node.send(Command::DirectorySync(reply)).await.is_err() {break;}
+                    let Ok((config,document))=result.await else {break;};
+                    let mut jobs=futures::stream::iter(config.sources.into_iter().filter(|source|source.enabled).map(|source| {
+                        let document=document.clone();
+                        async move {
+                            let url=source.url;
+                            let target=url.clone();
+                            let result=tokio::task::spawn_blocking(move ||lira_clean::internet::directory::exchange(&target,&document)).await;
+                            (url,result)
+                        }
+                    })).buffer_unordered(3);
+                    while let Some((source,result))=jobs.next().await {
+                        if let Ok((document,status))=result && node.send(Command::MergeDirectory {source,document,status}).await.is_err() {return;}
+                    }
+                    tokio::select! { _=tokio::time::sleep(Duration::from_secs(60))=>{}, _=wake.notified()=>{} }
+                    // Coalesce notifications received during HTTP work and this
+                    // short window. The next snapshot includes all of them.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _=wake.notified().now_or_never();
+                }
+            });
+        }
         if !options.local_pair && !options.second && !bootstrap.public_key.is_empty() {
             let runtime_handle = runtime.handle().clone();
             let node = handle.clone();
@@ -291,6 +379,7 @@ impl Core {
                 identity,
                 forwarders,
                 reports,
+                catalog_sync,
                 update_config: updates::Config {
                     profile: options.profile_path(),
                     endpoint: options.update_endpoint.clone(),
