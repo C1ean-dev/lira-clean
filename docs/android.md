@@ -99,8 +99,12 @@ ferramentas e executáveis já compilados. O catálogo de teste é aceito por in
 somente em APKs com `FLAG_DEBUGGABLE`; o APK release não usa esse parâmetro.
 
 O workflow **Android** compila o APK ARM64 e a variante x86_64 de teste, executa
-o teste no emulador e guarda APKs e relatórios como artefatos. Não publica em uma
-loja e não contém uma chave privada de distribuição.
+o teste no emulador e guarda APKs e relatórios como artefatos. Após a aprovação
+do job `apk`, pushes e execuções manuais na `main` também publicam uma prévia em
+**Releases**, com o APK e `SHA256SUMS.txt`. Pull requests só geram artefatos.
+A tag `android-preview-<run-id>-<attempt>` aponta para o commit testado. A prévia
+não altera a release estável mais recente do Windows. Não há publicação em loja
+nem chave privada de distribuição no repositório.
 
 O emulador do CI usa a imagem API 35 `google_apis`, quatro núcleos e renderização
 por software em 720×1600, preservando o tamanho lógico da interface do Pixel 6.
@@ -110,9 +114,13 @@ de abrir o app. O log `app.log` preserva as causas de falhas do núcleo Rust sem
 depender do buffer geral de logcat. Em falhas, guarda logcat, o último ANR, atividades,
 janelas e a árvore da interface junto dos relatórios do percurso.
 
-Após uma execução aprovada, baixe **lira-android-arm64-preview** em **Actions →
+Após uma execução aprovada na `main`, baixe o APK na prévia Android em **Releases**.
+Também é possível baixar **lira-android-arm64-preview** em **Actions →
 Android → Artifacts**. O arquivo contém o APK instalável e `SHA256SUMS.txt`;
 os relatórios ficam no artefato separado **android-test-diagnostics**.
+O job `publish` confere o checksum antes de publicar e executa
+`tests/android-release.e2e.mjs` para baixar os arquivos publicados, verificar a
+tag, o estado de prévia e o checksum novamente.
 O APK de CI é uma versão de testes assinada com a chave de depuração do runner.
 Para atualizar instalações sem reinstalar entre ambientes ou execuções, configure
 uma chave de assinatura persistente antes de distribuir uma versão definitiva.

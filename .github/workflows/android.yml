@@ -3,10 +3,10 @@ name: Android
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['android/**', 'src/**', 'Cargo.toml', 'Cargo.lock', 'scripts/android-notices.mjs', 'services/p2p-*', 'tests/android*', 'tests/fixtures/native-catalog-server.cjs', '.github/workflows/android.yml']
+    paths: ['android/**', 'src/**', 'Cargo.toml', 'Cargo.lock', 'docs/android-preview-release.md', 'scripts/android-notices.mjs', 'services/p2p-*', 'tests/android*', 'tests/fixtures/native-catalog-server.cjs', '.github/workflows/android.yml']
   push:
     branches: [main]
-    paths: ['android/**', 'src/**', 'Cargo.toml', 'Cargo.lock', 'scripts/android-notices.mjs', 'services/p2p-*', 'tests/android*', 'tests/fixtures/native-catalog-server.cjs', '.github/workflows/android.yml']
+    paths: ['android/**', 'src/**', 'Cargo.toml', 'Cargo.lock', 'docs/android-preview-release.md', 'scripts/android-notices.mjs', 'services/p2p-*', 'tests/android*', 'tests/fixtures/native-catalog-server.cjs', '.github/workflows/android.yml']
 
 permissions:
   contents: read
@@ -119,3 +119,43 @@ jobs:
             target/android-e2e-*/*.xml
           if-no-files-found: ignore
           retention-days: 7
+
+  publish:
+    needs: apk
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v8
+        with:
+          name: lira-android-arm64-preview
+          path: dist/android
+      - name: Publish tested Android preview
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          cd dist/android
+          sha256sum --check SHA256SUMS.txt
+          tag="android-preview-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" Lira-Clean-Android-ARM64-preview.apk SHA256SUMS.txt \
+            --draft --prerelease --latest=false --target "$RELEASE_SHA" \
+            --title "Lira Clean Android — Prévia ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" \
+            --notes-file ../../docs/android-preview-release.md
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Verify published APK download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          LIRA_ANDROID_RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          LIRA_ANDROID_RELEASE_SHA: ${{ github.sha }}
+        run: node tests/android-release.e2e.mjs
