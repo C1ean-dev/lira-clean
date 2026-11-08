@@ -27,6 +27,7 @@ public final class LiraJourney extends Instrumentation {
     @Override public void onStart() {
         Bundle report = new Bundle();
         try {
+            waitNetwork();
             if ("true".equals(arguments.getString("restore"))) {
                 launch(); waitText("Ainda sem mensagens"); tap("Configurações");
                 waitText("Mika Android"); tap("Voltar ao chat"); tap("Salas");
@@ -91,6 +92,18 @@ public final class LiraJourney extends Instrumentation {
             finish(ActivityResult.FAIL, report);
         }
     }
+    private void waitNetwork() {
+        stage("Aguardar rede e DNS do emulador");
+        android.net.ConnectivityManager connectivity = getTargetContext().getSystemService(android.net.ConnectivityManager.class);
+        long deadline = SystemClock.uptimeMillis() + 60000;
+        do {
+            android.net.Network network = connectivity.getActiveNetwork();
+            android.net.LinkProperties link = network == null ? null : connectivity.getLinkProperties(network);
+            if (link != null && !link.getDnsServers().isEmpty()) return;
+            SystemClock.sleep(250);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError("O emulador não disponibilizou uma rede ativa com DNS para o app.");
+    }
     private void launch() {
         Intent launch = new Intent(Intent.ACTION_MAIN).setClassName("dev.lira.clean", "dev.lira.clean.MainActivity")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("fixture_catalog", arguments.getString("catalog"));
@@ -143,7 +156,12 @@ public final class LiraJourney extends Instrumentation {
     }
     private void waitText(String name) {
         long deadline = SystemClock.uptimeMillis() + 35000;
-        while (SystemClock.uptimeMillis() < deadline) { if (find(name, false) != null) return; SystemClock.sleep(150); }
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (find(name, false) != null) return;
+            if (find("Tentar novamente", false) != null)
+                throw new AssertionError("O núcleo Rust não iniciou; consulte LiraAndroid em app.log.");
+            SystemClock.sleep(150);
+        }
         throw new AssertionError("Controle ausente: " + name);
     }
     private void tap(String name) {

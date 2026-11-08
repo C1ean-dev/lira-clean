@@ -105,7 +105,9 @@ loja e não contém uma chave privada de distribuição.
 O emulador do CI usa a imagem API 35 `google_apis`, quatro núcleos e renderização
 por software em 720×1600, preservando o tamanho lógico da interface do Pixel 6.
 O teste espera o Android e o gerenciador de pacotes
-terminarem a inicialização. Em falhas, guarda logcat, o último ANR, atividades,
+terminarem a inicialização e confirma uma rede ativa com servidores DNS antes
+de abrir o app. O log `app.log` preserva as causas de falhas do núcleo Rust sem
+depender do buffer geral de logcat. Em falhas, guarda logcat, o último ANR, atividades,
 janelas e a árvore da interface junto dos relatórios do percurso.
 
 Após uma execução aprovada, baixe **lira-android-arm64-preview** em **Actions →

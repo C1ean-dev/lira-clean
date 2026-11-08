@@ -73,7 +73,11 @@ fn start<'local>(
                         *core = Some(value);
                         json!({"ok":true})
                     }
-                    Err(error) => json!({"ok":false,"error":error}),
+                    Err(error) => json!({
+                        "ok":false,
+                        "error":"Não foi possível abrir a rede e o perfil. Tente novamente quando houver conexão.",
+                        "diagnostic":error,
+                    }),
                 }
             }
         }

@@ -88,7 +88,10 @@ public final class MainActivity extends Activity {
                         }
                         refresh();
                     }
-                    else showStartFailure(result.optString("error", "Não foi possível iniciar a rede."));
+                    else {
+                        android.util.Log.e("LiraAndroid", result.optString("diagnostic", result.optString("error")));
+                        showStartFailure(result.optString("error", "Não foi possível iniciar a rede."));
+                    }
                 });
             } catch (Exception | LinkageError error) {
                 android.util.Log.e("LiraAndroid", "Falha ao iniciar a ponte Rust", error);

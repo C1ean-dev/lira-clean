@@ -26,6 +26,8 @@ try {
   await wait(()=>android('shell','getprop','sys.boot_completed').trim()==='1'
     && android('shell','getprop','init.svc.bootanim').trim()==='stopped'
     && android('shell','pm','path','android').trim().startsWith('package:'),'inicialização do Android',120000)
+  // Keep startup failures even when first-boot system chatter fills logcat.
+  start(adb,['-s',device,'logcat','-v','threadtime','LiraAndroid:E','AndroidRuntime:E','libc:F','*:S'],'app')
   // Reduce rendering work while preserving the Pixel 6's logical viewport.
   android('shell','wm','size','720x1600');android('shell','wm','density','280')
   const relayPort=await port(),apiPort=await port()

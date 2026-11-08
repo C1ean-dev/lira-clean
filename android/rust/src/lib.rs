@@ -65,11 +65,12 @@ enum Request {
 
 impl MobileCore {
     pub fn start(path: &Path, test: TestNetwork) -> Result<Self> {
-        std::fs::create_dir_all(path).map_err(|_| "Não foi possível abrir o perfil.".to_owned())?;
+        std::fs::create_dir_all(path)
+            .map_err(|error| format!("Não foi possível abrir o perfil: {error}"))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|_| "Não foi possível iniciar a rede.".to_owned())?;
+            .map_err(|error| format!("Não foi possível iniciar o runtime da rede: {error}"))?;
         let (node, handle) = {
             let _entered = runtime.enter();
             let listen = if test.loopback {
@@ -92,10 +93,7 @@ impl MobileCore {
                     Settings::default().without_port_mapping()
                 }),
             )
-            .map_err(|_| {
-                "Não foi possível abrir a rede e o perfil. Tente novamente quando houver conexão."
-                    .to_owned()
-            })?;
+            .map_err(|error| format!("Não foi possível criar o nó P2P: {error:?}"))?;
             // Mobile relaying consumes battery/data; users can enable it explicitly.
             let first_run = !path.join("p2p-catalogs.json").exists();
             let mut config = node.catalog_config();
@@ -107,10 +105,10 @@ impl MobileCore {
             }
             node = node
                 .with_catalog_config(config)
-                .map_err(|_| "Configuração de catálogos inválida.".to_owned())?;
+                .map_err(|error| format!("Configuração de catálogos inválida: {error}"))?;
             (
                 node.require_internet_groups(None)
-                    .map_err(|_| "Não foi possível restaurar as salas.".to_owned())?,
+                    .map_err(|error| format!("Não foi possível restaurar as salas: {error}"))?,
                 handle,
             )
         };
