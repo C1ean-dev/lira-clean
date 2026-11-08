@@ -154,6 +154,7 @@ pub struct App {
     last_notice: String,
     last_diagnostic_state: String,
     updater: updates::Updater,
+    network: crate::network::Panel,
 }
 
 impl App {
@@ -217,6 +218,7 @@ impl App {
             last_notice: String::new(),
             last_diagnostic_state: String::new(),
             updater,
+            network: Default::default(),
         }
     }
 
@@ -1974,6 +1976,9 @@ impl App {
         if ui.button("Enviar logs").clicked() {
             self.report_panel.open = true;
         }
+        if ui.button("Rede P2P e catálogos").clicked() {
+            self.network.open(&self.core);
+        }
         ui.small(format!("Versão {}", updates::VERSION));
         ui.button("Salvar configurações").clicked()
     }
@@ -2237,6 +2242,7 @@ impl eframe::App for App {
         self.report_panel
             .show(&ctx, frame, &self.reports, &self.diagnostic_state());
         self.updater.show(&ctx);
+        self.network.show(&ctx, &self.core);
         style::update_pointer(&ctx);
         ctx.request_repaint_after(Duration::from_millis(80));
     }

@@ -20,6 +20,20 @@ O chat e a presença são criptografados antes do GossipSub. A presença usa pul
 de 15 segundos e expira após 45 segundos sem atualização. O histórico offline,
 cargos e revogação individual não fazem parte desta entrega.
 
+O Windows consulta automaticamente `https://lira-signaling.onrender.com/p2p/catalog/v1`
+ao abrir o perfil e a cada minuto. Atualizações de catálogo também disparam uma
+sincronização automática. Em **Editar perfil → Rede P2P e catálogos**, é possível
+ver os nós conhecidos, consultar o estado de cada fonte, adicionar ou remover
+endpoints e escolher se o computador oferece relay público quando alcançável.
+Os convites atualizados carregam rotas assinadas e informações públicas de
+catálogo; a consulta HTTP não recebe o segredo nem o nome das salas.
+
+Ter a sala na lista não confirma a conexão: aguarde o outro participante aparecer
+e o estado indicar conexão direta ou via relay. **Só neste nó** identifica uma
+mensagem sem destinatários conectados; ela não é uma confirmação de entrega.
+As duas pontas precisam de versões que suportem o catálogo e o transporte WSS
+atualizados. A release Windows `v0.1.1` não contém essa integração automática.
+
 Anexos usam streams com prova de conhecimento do segredo, limite de 100 MiB,
 verificação SHA-256 e retomada do arquivo parcial durante a reconexão. A versão
 antiga do protocolo não permite baixar anexos de grupos de internet.

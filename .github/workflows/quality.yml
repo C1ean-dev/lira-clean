@@ -129,6 +129,7 @@ jobs:
       - run: cargo clippy --locked --release --manifest-path src/native-prototype/Cargo.toml --all-targets --timings -- -D warnings
       - run: cargo test --locked --release --manifest-path src/native-prototype/Cargo.toml --target-dir target/native-prototype --bin lira-native --timings
       - run: cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --target-dir target/native-prototype --bin lira-native --timings
+      - run: cargo build --locked --release --bin lira-p2p-node
       - name: OpenGL por software somente no runner de testes
         shell: pwsh
         run: |
@@ -147,11 +148,15 @@ jobs:
         run: |
           ./tests/native-reports.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
           ./tests/native-updates.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
+          ./tests/native-catalogs.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: native-test-diagnostics
-          path: target/*.log
+          path: |
+            target/*.log
+            target/catalogs-e2e-*/*.log
+            target/catalogs-e2e-*/*.err
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v7
         if: always()
