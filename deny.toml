@@ -25,3 +25,10 @@ name = "webpki-roots"
 allow = ["CDLA-Permissive-2.0"]
 # The bundled CA data license is included in Dependencias-Rust.txt by windows-resources.cjs.
 
+[[licenses.exceptions]]
+name = "attohttpc"
+version = "0.30.1"
+allow = ["MPL-2.0"]
+# Unmodified UPnP dependency. Android bundles its source and license through
+# android-notices.mjs; Windows includes its license through windows-resources.cjs.
+

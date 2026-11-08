@@ -3,10 +3,10 @@ name: Android
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['android/**', 'src/**', 'Cargo.toml', 'Cargo.lock', 'services/p2p-*', 'tests/android.e2e.mjs', 'tests/fixtures/native-catalog-server.cjs', '.github/workflows/android.yml']
+    paths: ['android/**', 'src/**', 'Cargo.toml', 'Cargo.lock', 'scripts/android-notices.mjs', 'services/p2p-*', 'tests/android*', 'tests/fixtures/native-catalog-server.cjs', '.github/workflows/android.yml']
   push:
     branches: [main]
-    paths: ['android/**', 'src/**', 'Cargo.toml', 'Cargo.lock', 'services/p2p-*', 'tests/android.e2e.mjs', 'tests/fixtures/native-catalog-server.cjs', '.github/workflows/android.yml']
+    paths: ['android/**', 'src/**', 'Cargo.toml', 'Cargo.lock', 'scripts/android-notices.mjs', 'services/p2p-*', 'tests/android*', 'tests/fixtures/native-catalog-server.cjs', '.github/workflows/android.yml']
 
 permissions:
   contents: read
@@ -56,6 +56,7 @@ jobs:
           cargo fmt --manifest-path android/rust/Cargo.toml -- --check
           cargo clippy --release --locked --manifest-path android/rust/Cargo.toml --all-targets -- -D warnings
           cargo test --release --locked --manifest-path android/rust/Cargo.toml
+          node --test tests/android-notices.test.mjs
       - name: Compile Rust for Android
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
@@ -63,7 +64,9 @@ jobs:
           cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --locked --manifest-path android/rust/Cargo.toml
           cargo ndk --platform 26 -t arm64-v8a clippy --release --locked --manifest-path android/rust/Cargo.toml -- -D warnings
       - name: Package APK and test application
-        run: bash android/gradlew -p android --no-daemon -PliraAbis=arm64-v8a,x86_64 assembleDebug assembleAndroidTest lintDebug
+        run: |
+          node scripts/android-notices.mjs
+          bash android/gradlew -p android --no-daemon -PliraAbis=arm64-v8a,x86_64 assembleDebug assembleAndroidTest lintDebug
       - name: Compile local test participants
         run: |
           cargo build --release --locked --bin lira-p2p-node

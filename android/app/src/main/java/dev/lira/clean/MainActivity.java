@@ -301,6 +301,7 @@ public final class MainActivity extends Activity {
                 call(object("action", "configure", "config", candidate), ignored -> { catalogConfig = candidate; endpoint.setText(""); renderSources(); notice("Catálogo salvo. Sincronização automática solicitada."); refresh(); });
             });
             button(page, "Consultar catálogos agora", () -> call(object("action", "sync"), ignored -> notice("Consulta solicitada.")));
+            button(page, "Licenças de código aberto", this::showLicenses);
             text(page, "O serviço mantém as chamadas disponíveis com a tela fechada. Forçar parada interrompe a recepção até abrir o aplicativo novamente.", 13);
             button(page, "Sair desta sala", () -> new AlertDialog.Builder(this).setTitle("Sair da sala?")
                 .setMessage("Você precisará de um convite para entrar novamente.").setNegativeButton("Cancelar", null)
@@ -330,6 +331,15 @@ public final class MainActivity extends Activity {
         JSONArray states = data.optJSONArray("status");
         for (int index = 0; states != null && index < states.length(); index++) summary.append("\n").append(states.optJSONObject(index).optString("result"));
         catalogSummary.setText(summary.toString());
+    }
+    private void showLicenses() {
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(getAssets().open("open-source-notices.txt"), java.nio.charset.StandardCharsets.UTF_8))) {
+            StringBuilder content = new StringBuilder(); String line;
+            while ((line = reader.readLine()) != null) content.append(line).append('\n');
+            ScrollView scroll = new ScrollView(this); TextView licenses = new TextView(this);
+            licenses.setText(content.toString()); licenses.setTextIsSelectable(true); licenses.setPadding(dp(16), dp(8), dp(16), dp(8)); scroll.addView(licenses);
+            new AlertDialog.Builder(this).setTitle("Licenças de código aberto").setView(scroll).setPositiveButton("Fechar", null).show();
+        } catch (java.io.IOException unavailable) { notice("Os avisos de licença não estão disponíveis nesta compilação."); }
     }
     private void notice(String message) { if (!isDestroyed()) Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }
     private void call(JSONObject request, Consumer<JSONObject> success) { call(request, success, () -> {}); }

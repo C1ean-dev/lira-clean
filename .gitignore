@@ -13,3 +13,5 @@
 /android/build/
 /android/app/src/main/jniLibs/
 /android/rust/target/
+/android/app/src/main/assets/open-source-notices.txt
+/android/app/src/main/assets/open-source/

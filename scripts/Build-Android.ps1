@@ -22,6 +22,8 @@ Push-Location $root
 try {
     & cargo @ndkArgs build --release --locked --manifest-path android/rust/Cargo.toml --target-dir $target
     if($LASTEXITCODE -ne 0){throw 'Falha na compilação Rust Android.'}
+    & node scripts/android-notices.mjs
+    if($LASTEXITCODE -ne 0){throw 'Falha ao preparar os avisos das dependências Android.'}
     # cargo-ndk/rust-lld defaults align loadable segments to 16 KB for modern Android.
     $gradleArgs=@('-p',(Join-Path $root 'android'),'--no-daemon',('-PliraAbis='+($Architectures -join ',')))
     $gradleArgs+= $(if($UnsignedRelease){'assembleRelease'}else{'assembleDebug'})

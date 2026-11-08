@@ -41,7 +41,7 @@ permissão de microfone, câmera ou arquivos é solicitada.
 
 ## Compilar
 
-Requisitos: Rust estável, JDK 17 ou posterior compatível com Gradle 8.11.1,
+Requisitos: Rust estável, Node.js 22 ou posterior, JDK 17 ou posterior compatível com Gradle 8.11.1,
 Android SDK API 35, build-tools 35.0.0 e NDK 28.2.13676358.
 O Gradle Wrapper incluído baixa e verifica o Gradle 8.11.1.
 Instale os componentes Android pelo SDK Manager e aceite as licenças indicadas.
@@ -69,6 +69,7 @@ Compilação equivalente no Linux:
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
 cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs \
   build --release --locked --manifest-path android/rust/Cargo.toml
+node scripts/android-notices.mjs
 bash android/gradlew -p android --no-daemon assembleDebug
 ```
 
@@ -107,3 +108,8 @@ os relatórios ficam no artefato separado **android-test-diagnostics**.
 O APK de CI é uma versão de testes assinada com a chave de depuração do runner.
 Para atualizar instalações sem reinstalar entre ambientes ou execuções, configure
 uma chave de assinatura persistente antes de distribuir uma versão definitiva.
+
+O empacotamento inclui os avisos de licença das dependências e o fonte original
+de `attohttpc 0.30.1`, usado pelo UPnP sob MPL-2.0. Os avisos podem ser consultados
+em **Configurações → Licenças de código aberto**; o fonte também está no APK em
+`assets/open-source/attohttpc-0.30.1/`.
