@@ -21,6 +21,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: Reserve disk space for the emulator
+        run: |
+          # These preinstalled runner toolchains are unused by the Android job.
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
