@@ -11,6 +11,7 @@ if(!device)throw new Error('Defina ANDROID_SERIAL com o emulador de teste; nenhu
 const dataRoot=join(root,'target');mkdirSync(dataRoot,{recursive:true})
 const data=mkdtempSync(join(dataRoot,'android-e2e-'))
 const children=[],reversed=[]
+let emulatorValidated=false
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 function run(file,args){const result=spawnSync(file,args,{encoding:'utf8',windowsHide:true,timeout:180000,maxBuffer:4*1024*1024});if(result.error)throw result.error;if(result.status!==0)throw new Error(`${file}: ${result.stdout}\n${result.stderr}`);return result.stdout}
 const android=(...args)=>run(adb,['-s',device,...args])
@@ -19,6 +20,14 @@ async function wait(test,label,timeout=30000){const until=Date.now()+timeout;whi
 async function port(){const server=createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port}
 try {
   if(android('shell','getprop','ro.kernel.qemu').trim()!=='1')throw new Error('Este teste usa apenas emulador Android isolado, pois limpa os dados do pacote de teste.')
+  emulatorValidated=true
+  // ADB is available before Android finishes its first boot. Wait for the
+  // framework and package manager before installing or starting UI tests.
+  await wait(()=>android('shell','getprop','sys.boot_completed').trim()==='1'
+    && android('shell','getprop','init.svc.bootanim').trim()==='stopped'
+    && android('shell','pm','path','android').trim().startsWith('package:'),'inicialização do Android',120000)
+  // Reduce rendering work while preserving the Pixel 6's logical viewport.
+  android('shell','wm','size','720x1600');android('shell','wm','density','280')
   const relayPort=await port(),apiPort=await port()
   start(process.execPath,[join(root,'tests/fixtures/native-catalog-server.cjs'),data,String(relayPort)],'catalog')
   await wait(()=>existsSync(join(data,'relay-address.txt')),'catálogo local')
@@ -44,8 +53,22 @@ try {
   const log=readFileSync(join(data,'requests.jsonl'),'utf8')
   if(/lira:\/\/|Sala Android E2E|Minha sala Android/.test(log))throw new Error('Dados privados foram enviados ao catálogo.')
   console.log('Android E2E passou. Relatórios: '+data)
+} catch(error) {
+  if(emulatorValidated){
+  for(const [name,args] of [
+    ['logcat.log',['logcat','-d','-t','3000','-v','threadtime']],
+    ['last-anr.log',['shell','dumpsys','activity','lastanr']],
+    ['activities.log',['shell','dumpsys','activity','activities']],
+    ['windows.log',['shell','dumpsys','window','windows']],
+  ]){try{writeFileSync(join(data,name),android(...args))}catch(diagnostic){console.error(`Falha ao coletar ${name}: ${diagnostic.message}`)}}
+  try {
+    android('shell','uiautomator','dump','/sdcard/lira-e2e-window.xml')
+    writeFileSync(join(data,'window.xml'),android('shell','cat','/sdcard/lira-e2e-window.xml'))
+  } catch(diagnostic){console.error(`Falha ao coletar a interface: ${diagnostic.message}`)}
+  }
+  throw error
 } finally {
   for(const value of reversed){try{android('reverse','--remove',`tcp:${value}`)}catch{}}
-  try{android('shell','am','force-stop','dev.lira.clean')}catch{}
+  if(emulatorValidated){try{android('shell','am','force-stop','dev.lira.clean')}catch{}}
   for(const child of children.reverse())child.kill()
 }

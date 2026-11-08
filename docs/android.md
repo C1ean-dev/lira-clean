@@ -102,6 +102,12 @@ O workflow **Android** compila o APK ARM64 e a variante x86_64 de teste, executa
 o teste no emulador e guarda APKs e relatórios como artefatos. Não publica em uma
 loja e não contém uma chave privada de distribuição.
 
+O emulador do CI usa a imagem API 35 `google_apis`, quatro núcleos e renderização
+por software em 720×1600, preservando o tamanho lógico da interface do Pixel 6.
+O teste espera o Android e o gerenciador de pacotes
+terminarem a inicialização. Em falhas, guarda logcat, o último ANR, atividades,
+janelas e a árvore da interface junto dos relatórios do percurso.
+
 Após uma execução aprovada, baixe **lira-android-arm64-preview** em **Actions →
 Android → Artifacts**. O arquivo contém o APK instalável e `SHA256SUMS.txt`;
 os relatórios ficam no artefato separado **android-test-diagnostics**.
