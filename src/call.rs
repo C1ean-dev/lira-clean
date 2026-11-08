@@ -101,6 +101,7 @@ pub struct RosterEntry {
     pub id: String,
     pub name: String,
     pub channel: String,
+    pub session: String,
 }
 
 struct Remote {
@@ -356,17 +357,24 @@ impl Call {
         !self.remote.is_empty()
     }
 
+    pub fn has_local(&mut self) -> bool {
+        self.expire();
+        self.local.is_some()
+    }
+
     pub fn roster(&mut self, id: &str, name: &str) -> Vec<RosterEntry> {
         self.expire();
         let local = self.local.iter().map(|local| RosterEntry {
             id: id.to_owned(),
             name: name.to_owned(),
             channel: local.channel.clone(),
+            session: local.session.clone(),
         });
         let remote = self.remote.values().map(|remote| RosterEntry {
             id: remote.participant.id.clone(),
             name: remote.participant.name.clone(),
             channel: remote.channel.clone(),
+            session: remote.participant.session.clone(),
         });
         local.chain(remote).collect()
     }

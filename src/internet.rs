@@ -9,19 +9,28 @@ use ring::{
 use serde::{Deserialize, Serialize};
 
 pub mod bootstrap;
+pub mod directory;
 #[cfg(feature = "native-media")]
 pub mod live;
+pub(crate) mod port_mapping;
 pub mod routing;
 
 const INVITE_PREFIX: &str = "lira://join/v1/";
+const ROUTED_INVITE_PREFIX: &str = "lira://join/v2/";
+const CATALOG_INVITE_PREFIX: &str = "lira://join/v3/";
 const INVALID_INVITE: &str = "Convite de internet inválido.";
 const MAX_NAME_BYTES: usize = 48 * 4;
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Invite {
     id: [u8; 32],
     secret: [u8; 32],
     name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    entries: Vec<routing::SignedContact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<directory::Document>,
 }
 
 impl Invite {
@@ -34,6 +43,8 @@ impl Invite {
             id: [0; 32],
             secret: [0; 32],
             name: name.to_owned(),
+            entries: Vec::new(),
+            directory: None,
         };
         let rng = SystemRandom::new();
         rng.fill(&mut invite.id)
@@ -44,6 +55,37 @@ impl Invite {
     }
 
     pub fn parse(link: &str) -> Result<Self, &'static str> {
+        if let Some(token) = link
+            .trim()
+            .strip_prefix(CATALOG_INVITE_PREFIX)
+            .or_else(|| link.trim().strip_prefix(ROUTED_INVITE_PREFIX))
+        {
+            if token.len() > 32 * 1024 {
+                return Err(INVALID_INVITE);
+            }
+            let data = URL_SAFE_NO_PAD.decode(token).map_err(|_| INVALID_INVITE)?;
+            let mut invite: Self = serde_json::from_slice(&data).map_err(|_| INVALID_INVITE)?;
+            if !valid_name(&invite.name) || invite.entries.len() > 4 {
+                return Err(INVALID_INVITE);
+            }
+            if let Some(document) = &mut invite.directory {
+                if !document.bounded() || document.nodes.len() > 4 {
+                    return Err(INVALID_INVITE);
+                }
+                document
+                    .nodes
+                    .retain(|record| record.verify_cached(true).is_some());
+                document
+                    .sources
+                    .retain(|source| directory::source_url(source, false).is_ok());
+            }
+            let group = invite.group_id();
+            // An old address must not invalidate the room's durable identity.
+            invite
+                .entries
+                .retain(|entry| entry.entry(&group, true).is_some());
+            return Ok(invite);
+        }
         let token = link
             .trim()
             .strip_prefix(INVITE_PREFIX)
@@ -69,15 +111,58 @@ impl Invite {
             id,
             secret,
             name: name.to_owned(),
+            entries: Vec::new(),
+            directory: None,
         })
     }
 
     pub fn link(&self) -> String {
+        if !self.entries.is_empty() || self.directory.is_some() {
+            let mut bounded = self.clone();
+            loop {
+                if let Ok(data) = serde_json::to_vec(&bounded)
+                    && data.len() <= 24 * 1024
+                {
+                    let prefix = if bounded.directory.is_some() {
+                        CATALOG_INVITE_PREFIX
+                    } else {
+                        ROUTED_INVITE_PREFIX
+                    };
+                    return format!("{prefix}{}", URL_SAFE_NO_PAD.encode(data));
+                }
+                if let Some(directory) = &mut bounded.directory
+                    && directory.nodes.pop().is_some()
+                {
+                    continue;
+                }
+                if bounded.entries.pop().is_some() {
+                    continue;
+                }
+                if let Some(directory) = &mut bounded.directory
+                    && directory.sources.pop().is_some()
+                {
+                    continue;
+                }
+                break;
+            }
+        }
         let mut raw = Vec::with_capacity(64 + self.name.len());
         raw.extend(self.id);
         raw.extend(self.secret);
         raw.extend(self.name.as_bytes());
         format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    pub(crate) fn with_directory(mut self, mut document: directory::Document) -> Self {
+        document.nodes.truncate(4);
+        document.sources.truncate(directory::MAX_SOURCES);
+        if !document.nodes.is_empty() || !document.sources.is_empty() {
+            self.directory = Some(document);
+        }
+        self
+    }
+    pub(crate) fn directory(&self) -> directory::Document {
+        self.directory.clone().unwrap_or_default()
     }
 
     pub fn group_id(&self) -> String {
@@ -159,6 +244,25 @@ impl Invite {
         let mut output = [0; 32];
         output.copy_from_slice(input.sign().as_ref());
         output
+    }
+
+    pub(crate) fn entries(&self) -> &[routing::SignedContact] {
+        &self.entries
+    }
+
+    pub(crate) fn with_entry(&self, entry: routing::SignedContact) -> Self {
+        let mut invite = self.clone();
+        let group = self.group_id();
+        if let Some((peer, _)) = entry.entry(&group, true) {
+            invite.entries.retain(|current| {
+                current
+                    .entry(&group, true)
+                    .is_some_and(|(id, _)| id != peer)
+            });
+            invite.entries.insert(0, entry);
+            invite.entries.truncate(4);
+        }
+        invite
     }
 }
 

@@ -98,6 +98,9 @@ As mensagens e a sinalização privadas passam pela conexão QUIC direta entre o
 
 ## Quality gates
 
+A versão inicial Android ARM64, seus recursos, compilação e testes estão em
+[Lira Clean para Android](docs/android.md).
+
 O fluxo de aprovação de PR, testes, publicação de releases e atualização do Nativo está em [CI/CD e atualizações](docs/releases.md).
 
 A implementação de internet do **Lira Clean Nativo**, incluindo configuração dos

@@ -1,0 +1,184 @@
+package dev.lira.clean;
+
+import android.app.Instrumentation;
+import android.app.Activity;
+import android.app.NotificationManager;
+import android.service.notification.StatusBarNotification;
+import android.content.Intent;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.graphics.Rect;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import org.json.*;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Exercises actual Android controls, against a real Rust peer through a local WS relay. */
+public final class LiraJourney extends Instrumentation {
+    private Bundle arguments;
+    private String api;
+    private Activity activity;
+    @Override public void onCreate(Bundle args) { arguments = args; start(); }
+    @Override public void onStart() {
+        Bundle report = new Bundle();
+        try {
+            if ("true".equals(arguments.getString("restore"))) {
+                launch(); waitText("Ainda sem mensagens"); tap("Configurações");
+                waitText("Mika Android"); tap("Voltar ao chat"); tap("Salas");
+                waitText("Minha sala Android"); waitText("Sala Android E2E");
+                report.putString("stream", "Android: perfil e salas restaurados após reiniciar o processo.\n");
+                finish(ActivityResult.OK, report); return;
+            }
+            api = arguments.getString("peer_api");
+            JSONObject created = peer(new JSONObject().put("action", "create").put("name", "Sala Android E2E"));
+            String group = created.getString("group");
+            // Wait for the host's relay reservation before copying its entry routes.
+            String invite = ""; long deadline = SystemClock.uptimeMillis() + 30000;
+            while (SystemClock.uptimeMillis() < deadline) {
+                JSONObject view = peer(new JSONObject().put("action", "snapshot").put("group", group));
+                if (view.getJSONArray("addresses").toString().contains("p2p-circuit")) {
+                    invite = peer(new JSONObject().put("action", "invite").put("group", group)).getString("invite"); break;
+                }
+                SystemClock.sleep(200);
+            }
+            if (invite.isEmpty()) throw new AssertionError("O participante Rust não reservou o relay.");
+            launch();
+            waitText("Ainda sem mensagens");
+            tap("Configurações"); set("Seu nome", "Mika Android"); tap("Salvar nome");
+            waitText("Nós no catálogo local: 1"); waitText("A sincronização é automática quando o catálogo muda.");
+            tap("Voltar ao chat"); tap("Criar sala"); set("Nome da sala", "Minha sala Android"); tap("Criar");
+            waitGone("Nome da sala"); waitText("Minha sala Android"); tap("Compartilhar convite"); tap("Copiar convite");
+            tap("Entrar com convite"); set("Link de convite", invite); tap("Entrar");
+            waitGone("Link de convite"); waitText("Sala Android E2E"); waitText("Conectado via relay");
+            // Let GossipSub's mesh heartbeat finish after the reservation.
+            SystemClock.sleep(1500);
+            set("Mensagem", "Olá do Android pelo relay"); tap("Enviar mensagem");
+            deadline = SystemClock.uptimeMillis() + 20000;
+            boolean received = false;
+            while (SystemClock.uptimeMillis() < deadline) {
+                JSONObject view = peer(new JSONObject().put("action", "snapshot").put("group", group));
+                if (view.getJSONArray("messages").toString().contains("Olá do Android pelo relay")) { received = true; break; }
+                SystemClock.sleep(250);
+            }
+            if (!received) throw new AssertionError("O participante Rust não recebeu a mensagem Android.");
+            peer(new JSONObject().put("action", "send").put("group", group).put("text", "Resposta do Rust no computador"));
+            waitText("Resposta do Rust no computador");
+            stage("Fechar a tela e remover dos recentes");
+            runOnMainSync(() -> activity.finishAndRemoveTask());
+            SystemClock.sleep(1000);
+            peer(new JSONObject().put("action", "start_call").put("group", group));
+            StatusBarNotification call = waitCall("Chamada na sala Sala Android E2E");
+            int notification = call.getId();
+            SystemClock.sleep(3000);
+            if (waitCall("Chamada na sala Sala Android E2E").getId() != notification || callCount() != 1)
+                throw new AssertionError("A chamada gerou notificações repetidas: first=" + notification + "; active=" + notificationDump());
+            stage("Abrir chamada pela notificação");
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS);
+            tap("Chamada na sala Sala Android E2E");
+            waitText("Sala Android E2E"); waitText("Conectado via relay");
+            peer(new JSONObject().put("action", "end_call").put("group", group));
+            SystemClock.sleep(2500);
+            if (callCount() != 0) throw new AssertionError("O aviso de chamada encerrada permaneceu ativo.");
+            report.putString("stream", "Android: perfil, salas, chat por relay, serviço com tela fechada, aviso de chamada sem duplicação e abertura pela notificação passaram.\n");
+            finish(ActivityResult.OK, report);
+        } catch (Throwable failure) {
+            report.putString("stream", "FAIL: " + failure + "\nUI: " + dump() + "\n");
+            finish(ActivityResult.FAIL, report);
+        }
+    }
+    private void launch() {
+        Intent launch = new Intent(Intent.ACTION_MAIN).setClassName("dev.lira.clean", "dev.lira.clean.MainActivity")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("fixture_catalog", arguments.getString("catalog"));
+        activity = startActivitySync(launch);
+    }
+    private int callCount() {
+        int count = 0;
+        for (StatusBarNotification notification : getTargetContext().getSystemService(NotificationManager.class).getActiveNotifications())
+            if ("lira-calls".equals(notification.getNotification().getChannelId())
+                    && (notification.getNotification().flags & android.app.Notification.FLAG_GROUP_SUMMARY) == 0) count++;
+        return count;
+    }
+    private String notificationDump() { StringBuilder text = new StringBuilder(); for (StatusBarNotification item : getTargetContext().getSystemService(NotificationManager.class).getActiveNotifications()) text.append(item.getId()).append(':').append(item.getNotification().getChannelId()).append(':').append(item.getNotification().extras.getCharSequence(android.app.Notification.EXTRA_TITLE, "")).append(';'); return text.toString(); }
+    private StatusBarNotification waitCall(String title) {
+        long deadline = SystemClock.uptimeMillis() + 20000;
+        do {
+            for (StatusBarNotification notification : getTargetContext().getSystemService(NotificationManager.class).getActiveNotifications())
+                if (title.contentEquals(notification.getNotification().extras.getCharSequence(android.app.Notification.EXTRA_TITLE, ""))) return notification;
+            SystemClock.sleep(150);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError("Notificação ausente com a tela fechada: " + title);
+    }
+    private static final class ActivityResult { static final int OK = -1, FAIL = 0; }
+    private JSONObject peer(JSONObject request) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection)new URL(api).openConnection();
+        connection.setConnectTimeout(5000); connection.setReadTimeout(7000); connection.setRequestMethod("POST");
+        connection.setRequestProperty("Content-Type", "application/json"); connection.setDoOutput(true);
+        try {
+            connection.getOutputStream().write(request.toString().getBytes(StandardCharsets.UTF_8));
+            JSONObject reply = new JSONObject(new String(connection.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+            if (!reply.getBoolean("ok")) throw new AssertionError(reply.toString());
+            return reply.optJSONObject("data");
+        } finally { connection.disconnect(); }
+    }
+    private List<AccessibilityNodeInfo> nodes() {
+        List<AccessibilityNodeInfo> all = new ArrayList<>();
+        AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
+        if (root != null) descend(root, all); return all;
+    }
+    private void descend(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> all) {
+        all.add(node); for (int i = 0; i < node.getChildCount(); i++) { AccessibilityNodeInfo child = node.getChild(i); if (child != null) descend(child, all); }
+    }
+    private AccessibilityNodeInfo find(String name, boolean editor) {
+        for (AccessibilityNodeInfo node : nodes()) {
+            String text = node.getText() == null ? "" : node.getText().toString();
+            String label = node.getContentDescription() == null ? "" : node.getContentDescription().toString();
+            if ((!editor || node.isEditable()) && (label.equalsIgnoreCase(name) || (editor ? text.equalsIgnoreCase(name) : text.toLowerCase(java.util.Locale.ROOT).contains(name.toLowerCase(java.util.Locale.ROOT))))) return node;
+        }
+        return null;
+    }
+    private void waitText(String name) {
+        long deadline = SystemClock.uptimeMillis() + 35000;
+        while (SystemClock.uptimeMillis() < deadline) { if (find(name, false) != null) return; SystemClock.sleep(150); }
+        throw new AssertionError("Controle ausente: " + name);
+    }
+    private void tap(String name) {
+        stage("Tocar: " + name);
+        waitText(name); AccessibilityNodeInfo node = null;
+        for (AccessibilityNodeInfo candidate : nodes()) {
+            String text = candidate.getText() == null ? "" : candidate.getText().toString();
+            String label = candidate.getContentDescription() == null ? "" : candidate.getContentDescription().toString();
+            if (candidate.isClickable() && (text.equalsIgnoreCase(name) || label.equalsIgnoreCase(name))) { node = candidate; break; }
+        }
+        if (node == null) node = find(name, false);
+        if (!node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            Rect bounds = new Rect(); node.getBoundsInScreen(bounds);
+            long now = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, bounds.centerX(), bounds.centerY(), 0); down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            MotionEvent up = MotionEvent.obtain(now, now + 30, MotionEvent.ACTION_UP, bounds.centerX(), bounds.centerY(), 0); up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            getUiAutomation().injectInputEvent(down, true); getUiAutomation().injectInputEvent(up, true); down.recycle(); up.recycle();
+        }
+        SystemClock.sleep(250);
+    }
+    private void set(String name, String value) {
+        stage("Preencher: " + name);
+        long deadline = SystemClock.uptimeMillis() + 10000;
+        do {
+            AccessibilityNodeInfo node = find(name, true);
+            if (node != null) { Bundle text = new Bundle(); text.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value); if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, text)) return; }
+            SystemClock.sleep(150);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError("Campo ausente: " + name);
+    }
+    private void waitGone(String name) {
+        long deadline = SystemClock.uptimeMillis() + 12000;
+        while (SystemClock.uptimeMillis() < deadline) { if (find(name, false) == null) return; SystemClock.sleep(100); }
+        throw new AssertionError("A operação não fechou o formulário: " + name);
+    }
+    private void stage(String message) { Bundle status = new Bundle(); status.putString("stream", message + "\n"); sendStatus(1, status); }
+    private String dump() { StringBuilder text = new StringBuilder(); for (AccessibilityNodeInfo node : nodes()) if (node.getText() != null) text.append(node.getText()).append(" | "); return text.toString(); }
+}

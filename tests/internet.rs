@@ -40,6 +40,372 @@ async fn join(handle: &Handle, invite: Invite) {
     assert!(result.await.unwrap().is_ok());
 }
 
+async fn copy_invite(handle: &Handle, group: &str) -> String {
+    let (reply, result) = oneshot::channel();
+    handle
+        .send(Command::CopyInvite(group.to_owned(), reply))
+        .await
+        .unwrap();
+    result.await.unwrap().unwrap()
+}
+
+async fn wait_members(handle: &Handle, group: &str, names: &[&str]) {
+    timeout(Duration::from_secs(25), async {
+        loop {
+            let view = snapshot(handle, group).await;
+            if names
+                .iter()
+                .all(|name| view.members.iter().any(|member| member.name == *name))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn websocket_relay_discovered_from_a_cached_catalog_and_invite_survives_catalog_outage() {
+    use lira_clean::internet::directory::{Advertisement, Document};
+    let data = tempfile::tempdir().unwrap();
+    let relay_data = data.path().join("ws-relay");
+    let (store, key) =
+        lira_clean::social::Store::open(Some(&relay_data), "WS relay".into()).unwrap();
+    let peer = key.public().to_peer_id();
+    drop(store);
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let listen: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}/ws").parse().unwrap();
+    let address: Multiaddr = format!("{listen}/p2p/{peer}").parse().unwrap();
+    let record = Advertisement::sign(&key, vec![address], true, true).unwrap();
+    let alice_data = data.path().join("alice");
+    std::fs::create_dir_all(&alice_data).unwrap();
+    std::fs::write(
+        alice_data.join("p2p-catalog-cache.json"),
+        serde_json::to_vec(&Document {
+            version: 1,
+            nodes: vec![record],
+            sources: vec![],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let server_path = relay_data.clone();
+    let server_listen = listen.clone();
+    let server = tokio::spawn(async move {
+        run_public_node(
+            &server_path,
+            vec![server_listen],
+            vec![],
+            Settings::default(),
+        )
+        .await
+    });
+    let open = |name: &str, path: &std::path::Path| {
+        Node::with_internet(
+            "legacy".into(),
+            name.into(),
+            false,
+            "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+            vec![],
+            Some(path),
+            Some(Settings::default().with_relay_only()),
+        )
+        .unwrap()
+    };
+    let (alice, alice_handle) = open("Alice", &alice_data);
+    let alice = alice.require_internet_groups(None).unwrap();
+    let alice = tokio::spawn(alice.run());
+    let group = snapshot(&alice_handle, "").await.room;
+    let invite = copy_invite(&alice_handle, &group).await;
+    assert!(invite.starts_with("lira://join/v3/"));
+    let bob_data = data.path().join("bob");
+    let (bob, bob_handle) = open("Bob", &bob_data);
+    let bob = bob
+        .require_internet_groups(Some(Invite::parse(&invite).unwrap()))
+        .unwrap();
+    let bob = tokio::spawn(bob.run());
+    wait_members(&alice_handle, &group, &["Bob"]).await;
+    assert_eq!(
+        snapshot(&alice_handle, &group).await.internet_status,
+        Some("Conectado via relay")
+    );
+    assert!(bob_data.join("p2p-catalog-cache.json").exists());
+    let send = |handle: Handle, group: String, text: &'static str| async move {
+        let (reply, result) = oneshot::channel();
+        handle
+            .send(Command::Send(
+                Conversation {
+                    group: Some(group),
+                    channel: None,
+                },
+                Content::text(text),
+                reply,
+            ))
+            .await
+            .unwrap();
+        let _ = result.await;
+    };
+    send(
+        alice_handle.clone(),
+        group.clone(),
+        "WS sem catálogo central",
+    )
+    .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if snapshot(&bob_handle, &group)
+                .await
+                .messages
+                .iter()
+                .any(|message| message.content.text == "WS sem catálogo central")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+    let server = tokio::spawn(async move {
+        run_public_node(&relay_data, vec![listen], vec![], Settings::default()).await
+    });
+    timeout(Duration::from_secs(45), async {
+        loop {
+            send(alice_handle.clone(), group.clone(), "WS voltou").await;
+            if snapshot(&bob_handle, &group)
+                .await
+                .messages
+                .iter()
+                .any(|message| message.content.text == "WS voltou")
+            {
+                break;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    alice.abort();
+    bob.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn room_host_invite_connects_without_bootstrap_or_mdns_and_survives_the_creator() {
+    let open = |name: &str| {
+        Node::with_internet(
+            "legacy".into(),
+            name.into(),
+            false,
+            "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+            vec![],
+            None,
+            Some(Settings::default()),
+        )
+        .unwrap()
+    };
+    let (alice, alice_handle) = open("Alice");
+    let alice = alice.require_internet_groups(None).unwrap();
+    let alice_task = tokio::spawn(alice.run());
+    let group = snapshot(&alice_handle, "").await.room;
+    let link = timeout(Duration::from_secs(5), async {
+        loop {
+            let link = copy_invite(&alice_handle, &group).await;
+            if link.starts_with("lira://join/v2/") || link.starts_with("lira://join/v3/") {
+                break link;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (bob, bob_handle) = open("Bob");
+    let bob = bob
+        .require_internet_groups(Some(Invite::parse(&link).unwrap()))
+        .unwrap();
+    let bob_task = tokio::spawn(bob.run());
+    wait_members(&bob_handle, &group, &["Alice"]).await;
+    assert_eq!(
+        snapshot(&bob_handle, &group).await.internet_status,
+        Some("Conectado diretamente")
+    );
+    let replacement = copy_invite(&bob_handle, &group).await;
+    alice_task.abort();
+    let _ = alice_task.await;
+    let (carol, carol_handle) = open("Carol");
+    let carol = carol
+        .require_internet_groups(Some(Invite::parse(&replacement).unwrap()))
+        .unwrap();
+    let carol_task = tokio::spawn(carol.run());
+    wait_members(&carol_handle, &group, &["Bob"]).await;
+    wait_members(&bob_handle, &group, &["Carol"]).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let (reply, result) = oneshot::channel();
+            bob_handle
+                .send(Command::Send(
+                    Conversation {
+                        group: Some(group.clone()),
+                        channel: None,
+                    },
+                    Content::text("O grupo continua sem o criador"),
+                    reply,
+                ))
+                .await
+                .unwrap();
+            assert!(result.await.unwrap().is_ok());
+            if snapshot(&carol_handle, &group)
+                .await
+                .messages
+                .iter()
+                .any(|message| message.content.text == "O grupo continua sem o criador")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap();
+    bob_task.abort();
+    carol_task.abort();
+}
+
+#[cfg(feature = "native-media")]
+#[tokio::test]
+async fn room_host_relays_authenticated_members_but_denies_an_unrelated_participant() {
+    use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
+    let (host, host_handle) = Node::with_internet(
+        "legacy".into(),
+        "Host".into(),
+        false,
+        "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+        vec![],
+        None,
+        Some(Settings::default()),
+    )
+    .unwrap();
+    let host = host.require_internet_groups(None).unwrap();
+    let host_task = tokio::spawn(host.run());
+    let group = snapshot(&host_handle, "").await.room;
+    let address: Multiaddr = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(address) = snapshot(&host_handle, &group)
+                .await
+                .addresses
+                .iter()
+                .find(|address| address.contains("/tcp/"))
+            {
+                break address.parse().unwrap();
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let invite = Invite::parse(&copy_invite(&host_handle, &group).await).unwrap();
+    let open = |name: &str| {
+        Node::with_internet(
+            "legacy".into(),
+            name.into(),
+            false,
+            "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+            vec![],
+            None,
+            Some(
+                Settings::new(vec![address.clone()])
+                    .unwrap()
+                    .with_relay_only(),
+            ),
+        )
+        .unwrap()
+    };
+    let (bob, bob_handle) = open("Bob");
+    let mut bob_streams = bob.native_streams();
+    let bob = bob.require_internet_groups(Some(invite.clone())).unwrap();
+    let bob_task = tokio::spawn(bob.run());
+    let (carol, carol_handle) = open("Carol");
+    let mut carol_streams = carol.native_streams();
+    let protocol = libp2p::StreamProtocol::new("/lira/test/room-host/1");
+    let mut incoming = carol_streams.accept(protocol.clone()).unwrap();
+    let carol = carol.require_internet_groups(Some(invite.clone())).unwrap();
+    let carol_task = tokio::spawn(carol.run());
+    let (outsider, outsider_handle) = open("Outsider");
+    let outsider = outsider.require_internet_groups(None).unwrap();
+    let outsider_task = tokio::spawn(outsider.run());
+    wait_members(&host_handle, &group, &["Bob", "Carol"]).await;
+    let carol_id = snapshot(&carol_handle, &group)
+        .await
+        .local
+        .id
+        .parse()
+        .unwrap();
+    let receive = tokio::spawn(async move {
+        let (_, mut stream) = timeout(Duration::from_secs(45), incoming.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut payload = vec![0; 15];
+        stream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(payload, b"relay pelo host");
+    });
+    timeout(Duration::from_secs(45), async {
+        loop {
+            if let Ok(mut stream) = bob_streams.open_stream(carol_id, protocol.clone()).await {
+                stream.write_all(b"relay pelo host").await.unwrap();
+                stream.close().await.unwrap();
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    receive.await.unwrap();
+    assert!(
+        snapshot(&bob_handle, &group)
+            .await
+            .addresses
+            .iter()
+            .any(|address| address.contains("/p2p-circuit"))
+    );
+    assert!(
+        snapshot(&outsider_handle, "")
+            .await
+            .addresses
+            .iter()
+            .all(|address| !address.contains("/p2p-circuit"))
+    );
+    // The same identity gains relay access only after proving room membership.
+    join(&outsider_handle, invite).await;
+    timeout(Duration::from_secs(25), async {
+        loop {
+            if snapshot(&outsider_handle, &group)
+                .await
+                .addresses
+                .iter()
+                .any(|address| address.contains("/p2p-circuit"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for task in [host_task, bob_task, carol_task, outsider_task] {
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn internet_only_startup_has_no_local_group_and_rejects_legacy_creation() {
     use lira_clean::room::GroupInfo;
@@ -232,7 +598,7 @@ async fn invite_discovers_a_peer_through_dht_and_delivers_encrypted_chat_over_re
         "local".into(),
         "Alice".into(),
         false,
-        "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+        "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
         vec![],
         Some(&data.path().join("alice")),
         Some(settings.clone()),
@@ -242,7 +608,7 @@ async fn invite_discovers_a_peer_through_dht_and_delivers_encrypted_chat_over_re
         "local".into(),
         "Bob".into(),
         false,
-        "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+        "/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap(),
         vec![],
         Some(&data.path().join("bob")),
         Some(settings),

@@ -14,15 +14,17 @@ base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 chacha20poly1305 = "0.10"
 futures = "0.3"
-libp2p = { version = "0.57", features = ["autonat", "dcutr", "dns", "ed25519", "gossipsub", "identify", "kad", "macros", "mdns", "noise", "quic", "relay", "tcp", "tokio", "request-response", "json", "serde", "yamux"] }
+libp2p = { version = "0.57", features = ["autonat", "dcutr", "dns", "ed25519", "gossipsub", "identify", "kad", "macros", "mdns", "noise", "quic", "relay", "tcp", "tokio", "upnp", "request-response", "json", "serde", "websocket", "yamux"] }
 libp2p-stream = { version = "=0.5.0-alpha", optional = true }
 ring = "0.17"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+url = "2"
 
 [dev-dependencies]
+rcgen = "0.13"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 

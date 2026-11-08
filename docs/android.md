@@ -1,0 +1,109 @@
+# Lira Clean para Android
+
+O primeiro APK Android usa o mesmo núcleo Rust do aplicativo Windows: identidade
+Ed25519, salas privadas, convites `v1`/`v2`/`v3`, chat criptografado, TCP/QUIC/WS/WSS,
+relay e cache de catálogos. A interface usa controles nativos Android acessíveis,
+ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
+
+## Funcionalidades desta versão
+
+- Criar uma sala, entrar por convite e alternar entre salas.
+- Enviar e receber mensagens de texto de participantes do computador e Android.
+- Compartilhar ou copiar convites e editar o nome do perfil.
+- Consultar os nós conhecidos, adicionar/remover/ativar catálogos e oferecer relay
+  público quando houver um endereço externo alcançável.
+- Sincronizar automaticamente quando o catálogo local mudar, com agrupamento
+  de eventos e consulta remota a cada minuto.
+- Guardar identidade, perfil, salas e cache no armazenamento privado do app.
+
+O relay público começa desativado no celular para poupar bateria e dados. A
+Render continua como catálogo inicial, sem ser um requisito quando há convites e
+rotas conhecidas. Um catálogo sem nenhum relay alcançável não garante conexão
+entre redes com NAT restritivo; a implantação do serviço Render é separada do APK.
+
+O app mantém a conexão P2P em um serviço de primeiro plano, com notificação
+persistente. **Receber chamadas com o app fechado**, nas configurações, controla
+esse serviço. Android 13 ou posterior pede permissão para mostrar notificações.
+Um aviso identifica a sala e quem iniciou a chamada; tocar nele reabre a sala.
+Chamadas privadas só geram avisos para contatos aceitos. A mesma sessão não toca
+repetidamente; o aviso é removido quando a chamada termina ou expira.
+
+Fechar a tela ou remover a tarefa dos recentes mantém o serviço. O Android pode
+reiniciá-lo após encerrar o processo por memória; ele restaura as salas e refaz
+as conexões. **Forçar parada**, reiniciar o aparelho sem abrir o app e restrições
+de bateria do fabricante podem interromper a recepção. Esta implementação usa
+P2P com serviço persistente; não usa FCM/push para acordar um processo parado.
+
+Esta versão avisa sobre chamadas, mas ainda não captura nem reproduz áudio no
+Android. Arquivos, captura de tela e notificações de mensagens ficam fora deste
+escopo. O histórico de mensagens de grupo continua limitado à memória. Nenhuma
+permissão de microfone, câmera ou arquivos é solicitada.
+
+## Compilar
+
+Requisitos: Rust estável, JDK 17 ou posterior compatível com Gradle 8.11.1,
+Android SDK API 35, build-tools 35.0.0 e NDK 28.2.13676358.
+O Gradle Wrapper incluído baixa e verifica o Gradle 8.11.1.
+Instale os componentes Android pelo SDK Manager e aceite as licenças indicadas.
+
+```powershell
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk --version 4.1.2 --locked
+$env:ANDROID_HOME = 'C:\Android\sdk'
+.\scripts\Build-Android.ps1
+```
+
+O comando gera `dist/android/Lira-Clean-Android-preview.apk` para ARM64, Android 8
+ou posterior. O APK de desenvolvimento usa a chave de depuração do ambiente.
+Mantenha essa chave para atualizá-lo sem reinstalar. Uma reinstalação apagando os
+dados remove a identidade e os convites guardados.
+
+Para uma distribuição definitiva, use `-UnsignedRelease` e assine o APK com a
+chave de publicação do projeto, mantida fora do repositório. Não usamos a chave
+de depuração como chave de publicação. O NDK e o empacotamento são configurados
+para bibliotecas compatíveis com páginas de memória de 16 KB.
+
+Compilação equivalente no Linux:
+
+```sh
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs \
+  build --release --locked --manifest-path android/rust/Cargo.toml
+bash android/gradlew -p android --no-daemon assembleDebug
+```
+
+## Validação
+
+```powershell
+cargo test --release --locked --manifest-path android/rust/Cargo.toml
+cargo clippy --locked --manifest-path android/rust/Cargo.toml --all-targets -- -D warnings
+.\scripts\Build-Android.ps1 -Architectures arm64-v8a,x86_64 -Tests
+cargo build --release --locked --bin lira-p2p-node
+cargo build --release --locked --manifest-path android/rust/Cargo.toml --example test_peer
+$env:ANDROID_SERIAL = 'emulator-5554'
+node tests/android.e2e.mjs
+```
+
+O teste de ponta a ponta exige um emulador isolado; recusa dispositivos físicos,
+pois limpa os dados de `dev.lira.clean` nesse emulador. Usa os controles reais da
+interface para salvar nome, criar sala, copiar convite, entrar na sala de outro
+participante Rust e trocar mensagens nos dois sentidos por relay WS. Reinicia o
+processo e confirma o perfil e as salas restaurados. Fecha a tela e remove a
+tarefa dos recentes, inicia uma chamada real pelo participante Rust, verifica
+o aviso sem duplicação e abre a sala tocando na notificação. Todos os serviços de teste
+são locais e só seus próprios processos são encerrados. Nenhum áudio é iniciado.
+
+`ADB`, `LIRA_P2P_NODE`, `LIRA_ANDROID_PEER` e `LIRA_ANDROID_APK` permitem escolher
+ferramentas e executáveis já compilados. O catálogo de teste é aceito por intent
+somente em APKs com `FLAG_DEBUGGABLE`; o APK release não usa esse parâmetro.
+
+O workflow **Android** compila o APK ARM64 e a variante x86_64 de teste, executa
+o teste no emulador e guarda APKs e relatórios como artefatos. Não publica em uma
+loja e não contém uma chave privada de distribuição.
+
+Após uma execução aprovada, baixe **lira-android-arm64-preview** em **Actions →
+Android → Artifacts**. O arquivo contém o APK instalável e `SHA256SUMS.txt`;
+os relatórios ficam no artefato separado **android-test-diagnostics**.
+O APK de CI é uma versão de testes assinada com a chave de depuração do runner.
+Para atualizar instalações sem reinstalar entre ambientes ou execuções, configure
+uma chave de assinatura persistente antes de distribuir uma versão definitiva.

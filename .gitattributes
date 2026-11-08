@@ -4,3 +4,7 @@ src/native-prototype/assets/spelling/pt-BR/index.dic -text -diff
 
 # Unified patches include space-only context lines by design.
 patches/*.patch -text whitespace=-blank-at-eol,-blank-at-eof
+
+# The Android wrapper also runs on Linux CI when authored from Windows.
+android/gradlew text eol=lf
+android/gradle/wrapper/gradle-wrapper.jar -text -diff

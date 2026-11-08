@@ -73,6 +73,12 @@ pub enum Packet {
     Presence {
         name: String,
     },
+    Routes {
+        contact: crate::internet::routing::SignedContact,
+    },
+    Catalog {
+        document: crate::internet::directory::Document,
+    },
     Chat {
         name: String,
         #[serde(flatten)]

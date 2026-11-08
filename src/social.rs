@@ -168,7 +168,16 @@ impl Store {
         &mut self,
         invite: &crate::internet::Invite,
     ) -> Result<(), &'static str> {
-        self.update(|data| data.internet_groups.push(invite.link()))
+        self.update(|data| {
+            if let Some(link) = data.internet_groups.iter_mut().find(|link| {
+                crate::internet::Invite::parse(link)
+                    .is_ok_and(|saved| saved.group_id() == invite.group_id())
+            }) {
+                *link = invite.link();
+            } else {
+                data.internet_groups.push(invite.link());
+            }
+        })
     }
 
     pub(crate) fn internet_contacts(&self) -> Vec<crate::internet::routing::SignedContact> {

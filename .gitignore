@@ -7,3 +7,9 @@
 /.lira-data/
 /dist/
 /debug.log
+/android/.gradle/
+/android/local.properties
+/android/app/build/
+/android/build/
+/android/app/src/main/jniLibs/
+/android/rust/target/

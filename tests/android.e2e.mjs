@@ -1,0 +1,51 @@
+import {spawn,spawnSync} from 'node:child_process'
+import {createServer} from 'node:net'
+import {mkdtempSync,mkdirSync,readFileSync,existsSync,openSync,closeSync,writeFileSync} from 'node:fs'
+import {join,resolve,dirname} from 'node:path'
+import {fileURLToPath} from 'node:url'
+
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'..')
+const adb=process.env.ADB || 'adb'
+const device=process.env.ANDROID_SERIAL
+if(!device)throw new Error('Defina ANDROID_SERIAL com o emulador de teste; nenhum dispositivo pessoal é selecionado automaticamente.')
+const dataRoot=join(root,'target');mkdirSync(dataRoot,{recursive:true})
+const data=mkdtempSync(join(dataRoot,'android-e2e-'))
+const children=[],reversed=[]
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+function run(file,args){const result=spawnSync(file,args,{encoding:'utf8',windowsHide:true,timeout:180000,maxBuffer:4*1024*1024});if(result.error)throw result.error;if(result.status!==0)throw new Error(`${file}: ${result.stdout}\n${result.stderr}`);return result.stdout}
+const android=(...args)=>run(adb,['-s',device,...args])
+function start(file,args,name){const output=openSync(join(data,name+'.log'),'w');const child=spawn(file,args,{windowsHide:true,stdio:['ignore',output,output]});closeSync(output);children.push(child);return child}
+async function wait(test,label,timeout=30000){const until=Date.now()+timeout;while(Date.now()<until){if(await test())return;await sleep(150)}throw new Error('Tempo esgotado: '+label)}
+async function port(){const server=createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port}
+try {
+  if(android('shell','getprop','ro.kernel.qemu').trim()!=='1')throw new Error('Este teste usa apenas emulador Android isolado, pois limpa os dados do pacote de teste.')
+  const relayPort=await port(),apiPort=await port()
+  start(process.execPath,[join(root,'tests/fixtures/native-catalog-server.cjs'),data,String(relayPort)],'catalog')
+  await wait(()=>existsSync(join(data,'relay-address.txt')),'catálogo local')
+  const catalog=readFileSync(join(data,'endpoint-1.txt'),'utf8'),relayAddress=readFileSync(join(data,'relay-address.txt'),'utf8')
+  const node=process.env.LIRA_P2P_NODE || join(root,'target/release/lira-p2p-node'+(process.platform==='win32'?'.exe':''))
+  const peer=process.env.LIRA_ANDROID_PEER || join(root,'android/rust/target/release/examples/test_peer'+(process.platform==='win32'?'.exe':''))
+  start(node,['--data',join(data,'relay'),'--listen',`/ip4/127.0.0.1/tcp/${relayPort}/ws`,'--advertise',relayAddress,'--catalog-url',catalog],'relay')
+  start(peer,[join(data,'peer'),catalog,String(apiPort)],'peer')
+  await wait(async()=>{try{return(await fetch(`http://127.0.0.1:${apiPort}/api`,{method:'POST',body:'{"action":"snapshot"}'})).ok}catch{return false}},'participante Rust')
+  for(const value of [new URL(catalog).port,relayAddress.split('/')[4],apiPort]){android('reverse',`tcp:${value}`,`tcp:${value}`);reversed.push(value)}
+  const apk=process.env.LIRA_ANDROID_APK || join(root,'android/app/build/outputs/apk/debug/app-debug.apk')
+  const tests=join(root,'android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk')
+  android('install','-r',apk);android('install','-r',tests);android('shell','pm','clear','dev.lira.clean')
+  android('shell','pm','grant','dev.lira.clean','android.permission.POST_NOTIFICATIONS')
+  android('shell','input','keyevent','KEYCODE_WAKEUP');android('shell','wm','dismiss-keyguard')
+  for(const restore of [false,true]){
+    android('shell','am','force-stop','dev.lira.clean')
+    const result=android('shell','am','instrument','-w','-r','-e','peer_api',`http://127.0.0.1:${apiPort}/api`,'-e','catalog',catalog,'-e','restore',String(restore),'dev.lira.clean.test/dev.lira.clean.LiraJourney')
+    writeFileSync(join(data,restore?'restore.txt':'journey.txt'),result)
+    if(!result.includes('INSTRUMENTATION_CODE: -1') || result.includes('FAIL:'))throw new Error(result)
+    console.log(result.trim())
+  }
+  const log=readFileSync(join(data,'requests.jsonl'),'utf8')
+  if(/lira:\/\/|Sala Android E2E|Minha sala Android/.test(log))throw new Error('Dados privados foram enviados ao catálogo.')
+  console.log('Android E2E passou. Relatórios: '+data)
+} finally {
+  for(const value of reversed){try{android('reverse','--remove',`tcp:${value}`)}catch{}}
+  try{android('shell','am','force-stop','dev.lira.clean')}catch{}
+  for(const child of children.reverse())child.kill()
+}
