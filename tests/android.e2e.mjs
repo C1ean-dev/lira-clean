@@ -23,9 +23,10 @@ try {
   emulatorValidated=true
   // ADB is available before Android finishes its first boot. Wait for the
   // framework and package manager before installing or starting UI tests.
+  // A fresh AVD can still be starting system services after two minutes.
   await wait(()=>android('shell','getprop','sys.boot_completed').trim()==='1'
     && android('shell','getprop','init.svc.bootanim').trim()==='stopped'
-    && android('shell','pm','path','android').trim().startsWith('package:'),'inicialização do Android',120000)
+    && android('shell','pm','path','android').trim().startsWith('package:'),'inicialização do Android',240000)
   // Keep startup failures even when first-boot system chatter fills logcat.
   start(adb,['-s',device,'logcat','-v','threadtime','LiraAndroid:E','AndroidRuntime:E','libc:F','*:S'],'app')
   // Reduce rendering work while preserving the Pixel 6's logical viewport.
@@ -51,7 +52,7 @@ try {
     const result=android('shell','am','instrument','-w','-r','-e','peer_api',`http://127.0.0.1:${apiPort}/api`,'-e','catalog',catalog,'-e','restore',String(restore),'dev.lira.clean.test/dev.lira.clean.LiraJourney')
     writeFileSync(join(data,restore?'restore.txt':'journey.txt'),result)
     if(!result.includes('INSTRUMENTATION_CODE: -1') || result.includes('FAIL:'))throw new Error(result)
-    if(!restore)for(const name of ['grupos','conversa']){
+    if(!restore)for(const name of ['grupos','conversa','transmissao']){
       const capture=spawnSync(adb,['-s',device,'exec-out','run-as','dev.lira.clean','cat',`cache/${name}.png`],{windowsHide:true,timeout:10000,maxBuffer:4*1024*1024})
       if(capture.status===0 && capture.stdout.subarray(0,4).toString('hex')==='89504e47')writeFileSync(join(data,`${name}.png`),capture.stdout)
     }

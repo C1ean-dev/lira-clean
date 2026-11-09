@@ -25,8 +25,11 @@ opcional para participar da chamada do grupo.
 
 **Conexão P2P** informa a descoberta, a conexão direta, o relay ou a reconexão.
 O chat e a presença são criptografados antes do GossipSub. A presença usa pulsos
-de 15 segundos e expira após 45 segundos sem atualização. O histórico offline,
-cargos e revogação individual não fazem parte desta entrega.
+de 15 segundos e expira após 45 segundos sem atualização. Ao entrar ou reconectar,
+o aplicativo busca as mensagens que outros participantes atualizados ainda têm
+em memória, incluindo as enviadas quando alguém estava sozinho. Cada sala retém
+até 100 mensagens por nó. Se todos os participantes fecharem o app, esse histórico
+se perde. Cargos e revogação individual não fazem parte desta entrega.
 
 Anexos usam streams com prova de conhecimento do segredo, limite de 100 MiB,
 verificação SHA-256 e retomada do arquivo parcial durante a reconexão. A versão

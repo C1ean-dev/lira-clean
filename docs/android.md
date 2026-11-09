@@ -48,7 +48,9 @@ estiver ativa. Sair da chamada libera os dispositivos e restaura o modo de áudi
 O Android aplica as restrições de permissão e foco de áudio do sistema. A saída
 inicial usa o modo de comunicação do aparelho, incluindo fones conectados.
 Arquivos, câmera, transmissão de tela e chamadas privadas Android ficam fora
-desta versão. O histórico de mensagens de grupo continua limitado à memória.
+desta versão. Ao entrar em um grupo, o Android recebe o histórico que os outros
+participantes atualizados ainda têm em memória, com até 100 mensagens por sala
+em cada nó.
 
 ## Compilar
 

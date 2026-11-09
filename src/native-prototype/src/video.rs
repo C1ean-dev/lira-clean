@@ -24,7 +24,7 @@ type ErrorBox = Box<dyn Error + Send + Sync>;
 
 pub struct Capture {
     output: Outgoing,
-    last: Option<Instant>,
+    next_frame: Option<Instant>,
     rgb: Vec<u8>,
 }
 
@@ -78,7 +78,7 @@ impl GraphicsCaptureApiHandler for Capture {
     fn new(context: Context<Outgoing>) -> Result<Self, ErrorBox> {
         Ok(Self {
             output: context.flags,
-            last: None,
+            next_frame: None,
             rgb: Vec::new(),
         })
     }
@@ -89,13 +89,9 @@ impl GraphicsCaptureApiHandler for Capture {
         _: InternalCaptureControl,
     ) -> Result<(), ErrorBox> {
         let now = Instant::now();
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(125))
-        {
+        if self.next_frame.is_some_and(|next| now < next) {
             return Ok(());
         }
-        self.last = Some(now);
 
         let mut buffer = frame.buffer()?;
         let source_width = buffer.width() as usize;
@@ -129,6 +125,11 @@ impl GraphicsCaptureApiHandler for Capture {
             height as u16,
             ColorType::Rgb,
         )?;
+        // Keep headroom under the Internet video budget when a detailed image
+        // requires a larger JPEG. The capture source can also update less often.
+        let interval =
+            Duration::from_secs_f64(jpeg.len() as f64 / 110_000.0).max(Duration::from_millis(80));
+        self.next_frame = Some(now + interval);
         self.output.media(Kind::Picture, jpeg);
         Ok(())
     }

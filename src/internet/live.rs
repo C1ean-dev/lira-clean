@@ -334,16 +334,13 @@ impl Hub {
                     drop(permit);
                     if let Ok(Ok((hop, mut packets, _child))) = accepted {
                         let life = Duration::from_secs(hop.expires.saturating_sub(now()));
+                        let video = hop.stream.ends_with("/3");
                         let (mut reader, mut writer) = socket.split();
                         let sending = async {
-                            loop {
-                                match packets.recv().await {
-                                    Ok(packet) if packet.is_empty() => return Ok::<_, io::Error>(()),
-                                    Ok(packet) => tokio::time::timeout(STREAM_IDLE, write_bytes(&mut writer, &packet)).await.map_err(|_| invalid())??,
-                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                    Err(_) => return Ok::<_, io::Error>(()),
-                                }
+                            while let Some(packet) = relay_packet(&mut packets, video).await {
+                                tokio::time::timeout(STREAM_IDLE, write_bytes(&mut writer, &packet)).await.map_err(|_| invalid())??;
                             }
+                            Ok::<_, io::Error>(())
                         };
                         let mut closed = [0];
                         tokio::select! { _ = tokio::time::timeout(life, sending) => {}, _ = reader.read(&mut closed) => {} }
@@ -530,6 +527,21 @@ impl Drop for Hub {
         self.clear();
         for task in &self.listeners {
             task.abort();
+        }
+    }
+}
+
+async fn relay_packet(
+    packets: &mut broadcast::Receiver<Arc<Vec<u8>>>,
+    video: bool,
+) -> Option<Arc<Vec<u8>>> {
+    loop {
+        match packets.recv().await {
+            Ok(packet) if !packet.is_empty() => return Some(packet),
+            // Shed only this child's video socket once it cannot keep up with
+            // the bounded queue. Its subscriber can then request a new route.
+            Err(broadcast::error::RecvError::Lagged(_)) if !video => continue,
+            _ => return None,
         }
     }
 }
@@ -732,6 +744,24 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    #[tokio::test]
+    async fn slow_video_child_is_shed_without_closing_the_remaining_child() {
+        let (packets, mut slow) = broadcast::channel(2);
+        let mut remaining = packets.subscribe();
+        for frame in 1..=3 {
+            let bytes = Arc::new(vec![frame]);
+            packets.send(bytes.clone()).unwrap();
+            let received = relay_packet(&mut remaining, true).await.unwrap();
+            assert!(Arc::ptr_eq(&received, &bytes));
+        }
+        assert!(relay_packet(&mut slow, true).await.is_none());
+        packets.send(Arc::new(vec![4])).unwrap();
+        assert_eq!(
+            relay_packet(&mut remaining, true).await.unwrap().as_slice(),
+            &[4]
+        );
+    }
+
     #[test]
     fn a_reported_failed_forwarder_is_not_reassigned_to_other_viewers() {
         let source = PeerId::random();
@@ -751,5 +781,32 @@ mod tests {
             let path = tree.assign(PeerId::random(), true).unwrap();
             assert!(!path.contains(&failed));
         }
+    }
+
+    #[test]
+    fn recovering_viewer_uses_a_free_direct_slot_without_moving_its_sibling() {
+        let source = PeerId::random();
+        let mut tree = Tree::new(source);
+        let parent = PeerId::random();
+        let spare = PeerId::random();
+        tree.assign(parent, true).unwrap();
+        tree.assign(spare, false).unwrap();
+        tree.assign(PeerId::random(), false).unwrap();
+        let viewer = PeerId::random();
+        let sibling = PeerId::random();
+        assert_eq!(
+            tree.assign(viewer, false),
+            Some(vec![source, parent, viewer])
+        );
+        let sibling_path = tree.assign(sibling, false).unwrap();
+
+        tree.remove(spare);
+        // Same single-edge removal used when the viewer reports a failed hop.
+        tree.branches.remove(&viewer);
+        assert_eq!(
+            tree.assign_avoiding(viewer, false, Some(parent)),
+            Some(vec![source, viewer])
+        );
+        assert_eq!(tree.assign(sibling, false), Some(sibling_path));
     }
 }

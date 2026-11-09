@@ -518,7 +518,7 @@ pub enum Packet {
     Media {
         event: call::Event,
     },
-    /// Room presence/call state authenticated with the invitation's shared secret.
+    /// Room state authenticated with the invitation's shared secret.
     Room {
         group: String,
         sealed: Vec<u8>,
@@ -529,6 +529,8 @@ pub enum Packet {
 pub struct Reply {
     pub ok: bool,
     pub card: Option<Card>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<u8>>,
 }
 
 #[derive(Serialize)]

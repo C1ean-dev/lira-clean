@@ -1,4 +1,9 @@
-use std::{collections::VecDeque, io, sync::Arc};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 pub const FRAME_SAMPLES: usize = 480;
 const MAX_JPEG: usize = 640 * 480 * 3;
 const MAX_AUDIO_QUEUE: usize = FRAME_SAMPLES * 12;
@@ -50,6 +55,7 @@ pub struct Incoming {
     pub picture: Option<Vec<u8>>,
     pub window_level: f32,
     pub voice_level: f32,
+    picture_arrivals: VecDeque<(Instant, usize)>,
     window_audio: VecDeque<f32>,
     voice_audio: VecDeque<f32>,
 }
@@ -88,9 +94,7 @@ impl Incoming {
             Kind::Share => self.sharing = true,
             Kind::StopShare => {
                 self.sharing = false;
-                self.picture = None;
-                self.window_level = 0.0;
-                self.window_audio.clear();
+                self.clear_screen();
             }
             Kind::OpenMic => self.microphone = true,
             Kind::MuteMic => {
@@ -98,7 +102,16 @@ impl Incoming {
                 self.voice_level = 0.0;
                 self.voice_audio.clear();
             }
-            Kind::Picture if joined && self.joined && self.sharing => self.picture = Some(payload),
+            Kind::Picture if joined && self.joined && self.sharing => {
+                let now = Instant::now();
+                self.picture_arrivals
+                    .retain(|(time, _)| now.duration_since(*time) < Duration::from_secs(1));
+                if self.picture_arrivals.len() == 120 {
+                    self.picture_arrivals.pop_front();
+                }
+                self.picture_arrivals.push_back((now, payload.len()));
+                self.picture = Some(payload);
+            }
             Kind::Mic if joined && self.joined && self.microphone => {
                 self.voice_level = receive_sound(&mut self.voice_audio, &payload, quiet);
             }
@@ -110,11 +123,26 @@ impl Incoming {
     }
 
     pub fn clear_media(&mut self) {
+        self.clear_screen();
+        self.clear_voice();
+    }
+
+    pub fn picture_rates(&self) -> (usize, usize) {
+        let now = Instant::now();
+        self.picture_arrivals
+            .iter()
+            .rev()
+            .take_while(|(time, _)| now.duration_since(*time) < Duration::from_secs(1))
+            .fold((0, 0), |(frames, bytes), (_, size)| {
+                (frames + 1, bytes + size)
+            })
+    }
+
+    fn clear_screen(&mut self) {
         self.picture = None;
+        self.picture_arrivals.clear();
         self.window_level = 0.0;
-        self.voice_level = 0.0;
         self.window_audio.clear();
-        self.voice_audio.clear();
     }
 
     pub fn clear_voice(&mut self) {

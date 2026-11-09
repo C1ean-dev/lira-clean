@@ -10,4 +10,5 @@ final class NativeCore {
     static native void stop();
     static native void capture(short[] pcm);
     static native short[] playback();
+    static native byte[] picture(String id);
 }

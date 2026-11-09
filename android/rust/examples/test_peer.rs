@@ -5,10 +5,12 @@ use axum::{
     routing::post,
 };
 use lira_android::{MobileCore, TestNetwork};
+use lira_clean::media::link::Kind;
 use serde_json::Value;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 #[tokio::main]
@@ -40,11 +42,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 async fn request(State(core): State<Arc<Mutex<MobileCore>>>, body: String) -> Json<Value> {
+    let action = serde_json::from_str::<Value>(&body).ok();
+    if action
+        .as_ref()
+        .is_some_and(|request| request["action"] == "fixture_screen")
+    {
+        let outgoing = core.lock().ok().and_then(|core| core.fixture_output());
+        let Some(outgoing) = outgoing else {
+            return Json(serde_json::json!({"ok":false,"error":"Sem chamada para transmitir"}));
+        };
+        tokio::spawn(async move {
+            let mut jpeg = Vec::new();
+            let pixels = [64, 192, 224].repeat(96 * 64);
+            if jpeg_encoder::Encoder::new(&mut jpeg, 72)
+                .encode(&pixels, 96, 64, jpeg_encoder::ColorType::Rgb)
+                .is_err()
+                || outgoing.control(Kind::Share).is_err()
+            {
+                return;
+            }
+            let audio: Vec<_> = (0..480)
+                .flat_map(|sample| {
+                    let phase = sample as f32 * std::f32::consts::TAU * 400.0 / 48_000.0;
+                    ((phase.sin() * 7_000.0) as i16).to_le_bytes()
+                })
+                .collect();
+            let mut timer = tokio::time::interval(Duration::from_millis(10));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            for index in 0..1000 {
+                timer.tick().await;
+                if index % 8 == 0 {
+                    outgoing.media(Kind::Picture, jpeg.clone());
+                }
+                outgoing.media(Kind::WindowSound, audio.clone());
+            }
+            let _ = outgoing.control(Kind::StopShare);
+        });
+        return Json(serde_json::json!({"ok":true}));
+    }
     let result = tokio::task::spawn_blocking(move || {
-        if serde_json::from_str::<Value>(&body)
-            .ok()
-            .is_some_and(|request| request["action"] == "fixture_tone")
-        {
+        if action.is_some_and(|request| request["action"] == "fixture_tone") {
             let Ok(core) = core.lock() else {
                 return serde_json::json!({"ok":false});
             };

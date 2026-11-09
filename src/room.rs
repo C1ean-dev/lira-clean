@@ -1,7 +1,8 @@
+mod history;
 mod social_net;
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     error::Error,
     io,
     path::Path,
@@ -110,6 +111,8 @@ pub struct Message {
     #[serde(flatten)]
     pub content: wire::Content,
     pub local_only: bool,
+    #[serde(skip)]
+    proof: Option<wire::ChatProof>,
 }
 
 #[derive(Clone, Serialize)]
@@ -179,6 +182,7 @@ struct Group {
     call: call::Call,
     invite: Option<Invite>,
     was_online: bool,
+    history_peers: HashSet<PeerId>,
 }
 
 #[derive(Default)]
@@ -197,6 +201,7 @@ impl Group {
             call: call::Call::default(),
             invite: None,
             was_online: false,
+            history_peers: HashSet::new(),
         }
     }
 
@@ -234,26 +239,13 @@ impl Group {
     }
 }
 
-impl History {
-    fn record(&mut self, author: Member, content: wire::Content, local_only: bool) {
-        if self.messages.len() == MAX_HISTORY {
-            self.messages.pop_front();
-        }
-        self.sequence += 1;
-        self.messages.push_back(Message {
-            sequence: self.sequence,
-            author,
-            content,
-            local_only,
-        });
-    }
-}
-
 pub struct Node {
     swarm: Swarm<Behaviour>,
     social: social::Store,
     direct_calls: BTreeMap<PeerId, call::Call>,
     pending_social: HashMap<social_net::RequestId, social_net::Pending>,
+    pending_history: HashMap<social_net::RequestId, social_net::HistorySync>,
+    history_deliveries: HashMap<social_net::InboundId, (String, wire::HistoryPage)>,
     commands: mpsc::Receiver<Command>,
     groups: BTreeMap<String, Group>,
     default_group: String,
@@ -274,8 +266,7 @@ pub struct Node {
     reachability_confirmed: bool,
     directory: directory::Directory,
     directory_sync: std::sync::Arc<tokio::sync::Notify>,
-    #[cfg(feature = "native-media")]
-    native_identity: libp2p::identity::Keypair,
+    identity: libp2p::identity::Keypair,
 }
 
 impl Node {
@@ -477,6 +468,7 @@ impl Node {
             return Err(RoomError::Social(error));
         }
         if let Some(group) = self.groups.remove(code) {
+            self.pending_history.retain(|_, sync| sync.group != code);
             let _ = self.swarm.behaviour_mut().gossip.unsubscribe(&group.topic);
             if let Some(invite) = group.invite
                 && let Some(internet) = self.swarm.behaviour_mut().internet.as_mut()
@@ -872,12 +864,10 @@ impl Node {
                 .as_ref()
                 .is_some_and(|settings| settings.is_local()),
         );
-        #[cfg(feature = "native-media")]
-        let native_identity = identity.clone();
         let routing = settings
             .as_ref()
             .map(|settings| routing::Routing::new(settings.clone(), identity.clone()));
-        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity)
+        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity.clone())
             .with_tokio()
             .with_other_transport(routing::network_transport)?
             .with_relay_client(noise::Config::new, yamux::Config::default)?
@@ -962,6 +952,8 @@ impl Node {
                 social,
                 direct_calls: BTreeMap::new(),
                 pending_social: HashMap::new(),
+                pending_history: HashMap::new(),
+                history_deliveries: HashMap::new(),
                 commands,
                 groups,
                 default_group: room,
@@ -981,8 +973,7 @@ impl Node {
                 reachability_confirmed: false,
                 directory,
                 directory_sync: std::sync::Arc::new(tokio::sync::Notify::new()),
-                #[cfg(feature = "native-media")]
-                native_identity,
+                identity,
                 addresses: Vec::new(),
             },
             handle,
@@ -996,7 +987,7 @@ impl Node {
 
     #[cfg(feature = "native-media")]
     pub fn native_identity(&self) -> libp2p::identity::Keypair {
-        self.native_identity.clone()
+        self.identity.clone()
     }
 
     pub async fn run(mut self) -> Result<(), ErrorBox> {
@@ -1169,7 +1160,15 @@ impl Node {
                     self.share_profile(peer_id, true);
                 }
             }
-            SwarmEvent::ConnectionClosed { connection_id, .. } => {
+            SwarmEvent::ConnectionClosed {
+                connection_id,
+                peer_id,
+                num_established,
+                ..
+            } => {
+                if num_established == 0 {
+                    self.forget_history_peer(peer_id);
+                }
                 let lifetime = self
                     .connected_since
                     .remove(&connection_id)
@@ -1319,6 +1318,13 @@ impl Node {
                     && let Some(packet) = group.read(&author, &message.data)
                 {
                     group.was_online = true;
+                    let history_group = match &packet {
+                        Packet::Presence {
+                            name,
+                            has_history: true,
+                        } if wire::nickname(name).is_ok() => Some(group.info.code.clone()),
+                        _ => None,
+                    };
                     match packet {
                         Packet::Catalog { document } => {
                             if group.invite.is_some() {
@@ -1363,6 +1369,9 @@ impl Node {
                             }
                         }
                         packet => Self::receive(group, author, packet),
+                    }
+                    if let Some(code) = history_group {
+                        self.sync_group_history(author, &code);
                     }
                 }
             }
@@ -1455,6 +1464,7 @@ impl Node {
     fn announce(swarm: &mut Swarm<Behaviour>, group: &Group, name: &str) {
         let packet = Packet::Presence {
             name: name.to_owned(),
+            has_history: group.has_history(),
         };
         if let Err(error) = Self::publish(swarm, group, &packet) {
             eprintln!("Falha ao anunciar presença: {error}");
@@ -1464,8 +1474,11 @@ impl Node {
 
     fn receive(group: &mut Group, author: PeerId, packet: Packet) {
         let (name, message) = match packet {
-            Packet::Presence { name } => (name, None),
-            Packet::Media { .. } | Packet::Routes { .. } | Packet::Catalog { .. } => return,
+            Packet::Presence { name, .. } => (name, None),
+            Packet::Media { .. }
+            | Packet::Routes { .. }
+            | Packet::Catalog { .. }
+            | Packet::HistoryRequest { .. } => return,
             Packet::Channels { channels } => {
                 for code in channels.into_iter().take(MAX_CHANNELS) {
                     if let Ok(channel) = wire::channel_code(&code) {
@@ -1474,12 +1487,17 @@ impl Node {
                 }
                 return;
             }
-            Packet::Chat { name, content } => (name, Some((GENERAL.into(), content))),
+            Packet::Chat {
+                name,
+                content,
+                proof,
+            } => (name, Some((GENERAL.into(), content, proof))),
             Packet::ChannelChat {
                 channel,
                 name,
                 content,
-            } => (name, Some((channel, content))),
+                proof,
+            } => (name, Some((channel, content, proof))),
         };
         let Ok(name) = wire::nickname(&name) else {
             return;
@@ -1502,13 +1520,16 @@ impl Node {
                 seen: Instant::now(),
             },
         );
-        if let Some((code, mut content)) = message
+        if let Some((code, mut content, proof)) = message
             && content.validate().is_ok()
             && let Ok(channel) = wire::channel_code(&code)
+            && proof.as_ref().is_none_or(|proof| {
+                proof.author(&group.info.code, &channel, &member.name, &content) == Some(author)
+            })
             && group.add_channel(channel.clone()).is_ok()
             && let Some(history) = group.channels.get_mut(&channel)
         {
-            history.record(member, content, false);
+            history.record(member, content, proof, false);
         }
     }
 
@@ -1527,22 +1548,35 @@ impl Node {
             return Err(RoomError::UnknownChannel);
         }
         let name = self.local.name.clone();
+        let proof = group
+            .invite
+            .as_ref()
+            .map(|_| {
+                wire::ChatProof::sign(&self.identity, &group.info.code, &channel, &name, &content)
+            })
+            .transpose()
+            .map_err(|error| {
+                eprintln!("Falha ao assinar mensagem: {error}");
+                RoomError::Unavailable
+            })?;
         let packet = if channel == GENERAL {
             Packet::Chat {
                 name,
                 content: content.clone(),
+                proof: proof.clone(),
             }
         } else {
             Packet::ChannelChat {
                 channel: channel.clone(),
                 name,
                 content: content.clone(),
+                proof: proof.clone(),
             }
         };
         match Self::publish(&mut self.swarm, group, &packet) {
             Ok(has_peers) => {
                 if let Some(history) = group.channels.get_mut(&channel) {
-                    history.record(self.local.clone(), content, !has_peers);
+                    history.record(self.local.clone(), content, proof, !has_peers);
                 }
                 Ok(())
             }

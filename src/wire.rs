@@ -67,11 +67,41 @@ impl Content {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChatProof {
+    pub sent_at: u64,
+    pub nonce: String,
+    pub public_key: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
+pub struct HistoryCursor {
+    pub sent_at: u64,
+    pub signature: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct HistoryEntry {
+    pub channel: String,
+    pub name: String,
+    pub content: Content,
+    pub proof: ChatProof,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct HistoryPage {
+    pub entries: Vec<HistoryEntry>,
+    pub more: bool,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Packet {
     Presence {
         name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_history: bool,
     },
     Routes {
         contact: crate::internet::routing::SignedContact,
@@ -83,12 +113,19 @@ pub enum Packet {
         name: String,
         #[serde(flatten)]
         content: Content,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<ChatProof>,
     },
     ChannelChat {
         channel: String,
         name: String,
         #[serde(flatten)]
         content: Content,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<ChatProof>,
+    },
+    HistoryRequest {
+        after: Option<HistoryCursor>,
     },
     Channels {
         channels: Vec<String>,

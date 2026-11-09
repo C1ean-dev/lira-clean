@@ -43,6 +43,14 @@ public final class LiraJourney extends Instrumentation {
             peer(new JSONObject().put("action", "save_name").put("name", "Computador E2E"));
             JSONObject created = peer(new JSONObject().put("action", "create").put("name", "Sala Android E2E"));
             String group = created.getString("group");
+            for (int index = 1; index <= 15; index++) {
+                peer(new JSONObject().put("action", "send").put("group", group).put("text", "Histórico do PC " + index));
+            }
+            peer(new JSONObject().put("action", "add_channel").put("group", group).put("name", "arquivo"));
+            peer(new JSONObject().put("action", "send").put("group", group).put("channel", "arquivo").put("text", "Mensagem anterior na sala arquivo"));
+            JSONObject offline = peer(new JSONObject().put("action", "snapshot").put("group", group));
+            if (!offline.getJSONArray("messages").getJSONObject(0).getBoolean("local_only"))
+                throw new AssertionError("O PC precisa enviar a primeira mensagem antes da entrada do Android.");
             // Wait for the host's relay reservation before copying its entry routes.
             String invite = ""; long deadline = SystemClock.uptimeMillis() + 30000;
             while (SystemClock.uptimeMillis() < deadline) {
@@ -76,7 +84,10 @@ public final class LiraJourney extends Instrumentation {
             tap("Participantes");
             waitText("Mika Android (você)");
             waitText("Computador E2E");
-            tap("Fechar"); tap("Abrir sala geral"); waitText("# geral"); waitText("Ainda sem mensagens");
+            tap("Fechar"); tap("Abrir sala geral"); waitText("# geral"); waitText("Histórico do PC 15");
+            tap("Voltar às salas"); tap("Abrir sala arquivo"); waitText("Mensagem anterior na sala arquivo");
+            waitGone("Histórico do PC 15");
+            tap("Voltar às salas"); tap("Abrir sala geral"); waitText("Histórico do PC 15");
             long membersDeadline = SystemClock.uptimeMillis() + 20000;
             boolean memberVisible = false;
             do {
@@ -161,11 +172,21 @@ public final class LiraJourney extends Instrumentation {
             tap("Ativar saída"); waitText("Silenciar saída");
             tap("Silenciar saída"); waitText("Ativar saída");
             if(!CallAudio.usesTestAudio())throw new AssertionError("Alternar a saída abriu dispositivos físicos no teste silenciado.");
+            stage("Assistir à tela compartilhada pelo participante no computador");
+            peer(new JSONObject().put("action", "fixture_screen"));
+            waitText("Imagem da tela compartilhada");
+            tap("Estatísticas da transmissão");
+            waitText("JPEG · 96 × 64");
+            waitText("Som da tela recebido");
+            capture("transmissao");
+            tap("Estatísticas da transmissão");
+            waitGone("JPEG · 96 × 64");
+            waitGone("Imagem da tela compartilhada");
             tap("Sair da chamada"); waitText("Entrar na chamada");
             peer(new JSONObject().put("action", "end_call").put("group", group));
             SystemClock.sleep(2500);
             if (callCount() != 0) throw new AssertionError("O aviso de chamada encerrada permaneceu ativo.");
-            report.putString("stream", "Android [--muted]: perfil, navegação entre grupos, mensagens isoladas por sala, chat por relay, aviso com tela fechada, chamadas e voz nos dois sentidos antes da saída silenciada passaram.\n");
+            report.putString("stream", "Android [--muted]: perfil, salas, chat por relay, chamadas, voz e reprodução da tela com estatísticas e áudio medido antes da saída silenciada passaram.\n");
             finish(ActivityResult.OK, report);
         } catch (Throwable failure) {
             report.putString("stream", "FAIL: " + failure + "\nUI: " + dump() + "\n");

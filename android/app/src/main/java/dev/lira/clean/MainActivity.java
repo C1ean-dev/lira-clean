@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
+import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -54,6 +55,9 @@ public final class MainActivity extends Activity {
     private ImageButton joinCall;
     private Button micButton, muteButton, leaveCall;
     private JSONObject callState;
+    private LiveScreens liveScreens;
+    private boolean loadingFrame;
+    private final Runnable pollFrame = this::refreshFrame;
     private String pendingCall;
     private final Runnable poll = new Runnable() {
         @Override public void run() {
@@ -133,6 +137,8 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() { super.onStart(); active = true; visible = true; startNetwork(); }
     @Override protected void onStop() {
         active = false; visible = false; main.removeCallbacks(poll);
+        main.removeCallbacks(pollFrame);
+        if (liveScreens != null) liveScreens.reset();
         if (!BackgroundCallsService.enabled(this) && !CallAudio.isRunning()) { ready = false; network.execute(NativeCore::stop); }
         super.onStop();
     }
@@ -157,6 +163,9 @@ public final class MainActivity extends Activity {
 
     private void refresh() { main.removeCallbacks(poll); if (active && ready && !polling) main.post(poll); }
     private void setScreen(int next) {
+        main.removeCallbacks(pollFrame);
+        if (liveScreens != null) liveScreens.reset();
+        liveScreens = null;
         screen = next;
         navigation++;
         if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -433,6 +442,7 @@ public final class MainActivity extends Activity {
         iconButton(bar, LiraStyle.Icon.PEOPLE, "Participantes", this::showParticipants);
         shell.addView(bar, new LinearLayout.LayoutParams(-1, -2));
         divider(shell);
+        liveScreens = new LiveScreens(this, style, shell);
 
         messageScroll = new ScrollView(this); messageScroll.setFillViewport(true);
         history = column(); history.setPadding(dp(16), dp(14), dp(16), dp(12));
@@ -772,6 +782,31 @@ public final class MainActivity extends Activity {
         JSONArray peers=data.optJSONArray("peers");
         for(int index=0;peers!=null && index<peers.length();index++)description.append("\n").append(peers.optJSONObject(index).optString("name")).append(peers.optJSONObject(index).optDouble("level")>0.01 ? " · voz recebida" : "");
         callStatus.setText(description);callStatus.setTextColor(joined ? LiraStyle.ONLINE : style.muted);
+        if (liveScreens != null) {
+            liveScreens.render(active && joined && Objects.equals(group, data.optString("group")) ? peers : null);
+            if (!loadingFrame) {
+                main.removeCallbacks(pollFrame);
+                main.post(pollFrame);
+            }
+        }
+    }
+    private void refreshFrame() {
+        LiveScreens target = liveScreens;
+        if (!active || target == null || loadingFrame) return;
+        String id = target.selected();
+        if (id == null) return;
+        loadingFrame = true;
+        network.execute(() -> {
+            Bitmap bitmap = LiveScreens.decode(NativeCore.picture(id));
+            main.post(() -> {
+                loadingFrame = false;
+                if (bitmap != null) {
+                    if (active && liveScreens == target && id.equals(target.selected())) target.show(bitmap);
+                    else bitmap.recycle();
+                }
+                if (active && liveScreens != null) main.postDelayed(pollFrame, 80);
+            });
+        });
     }
     private void renderSources() {
         sourceList.removeAllViews(); JSONArray sources = catalogConfig.optJSONArray("sources");

@@ -1,12 +1,15 @@
 use libp2p::request_response::{self, Message};
 use std::time::Duration;
 
-use super::{Node, PeerId, RoomError, call, oneshot, wire};
+use super::{
+    MAX_CHANNELS, MAX_HISTORY, Node, PeerId, RoomError, call, history::PAGE_SIZE, oneshot, wire,
+};
 use crate::social::{self, Card, Packet, Relationship, Reply};
 
 pub(super) type Behaviour = request_response::json::Behaviour<Packet, Reply>;
 pub(super) type Event = request_response::Event<Packet, Reply>;
 pub(super) type RequestId = request_response::OutboundRequestId;
+pub(super) type InboundId = request_response::InboundRequestId;
 pub(super) type ActionReply = oneshot::Sender<Result<(), RoomError>>;
 
 pub(super) struct Pending {
@@ -14,11 +17,28 @@ pub(super) struct Pending {
     reply: ActionReply,
 }
 
+const MAX_HISTORY_SYNCS: usize = 16;
+const MAX_HISTORY_PAGES: usize = (MAX_CHANNELS * MAX_HISTORY).div_ceil(PAGE_SIZE);
+
+pub(super) struct HistorySync {
+    peer: PeerId,
+    pub(super) group: String,
+    after: Option<wire::HistoryCursor>,
+    pages: usize,
+}
+
+struct HistoryReply {
+    sealed: Vec<u8>,
+    group: String,
+    page: wire::HistoryPage,
+}
+
 pub(super) fn behaviour() -> Behaviour {
     Behaviour::with_codec(
         request_response::json::codec::Codec::default()
             .set_request_size_maximum((wire::MAX_PACKET + social::MAX_AVATAR_DATA) as u64)
-            .set_response_size_maximum(2048),
+            // The sealed room page is encoded as a JSON byte array.
+            .set_response_size_maximum((4 * (wire::MAX_PACKET + 64) + 512) as u64),
         [(
             libp2p::StreamProtocol::new("/lira-clean/private/1"),
             request_response::ProtocolSupport::Full,
@@ -196,18 +216,33 @@ impl Node {
         match event {
             Event::Message { peer, message, .. } => match message {
                 Message::Request {
-                    request, channel, ..
+                    request_id,
+                    request,
+                    channel,
+                    ..
                 } => {
                     let include_card =
                         matches!(&request, Packet::Invite { .. } | Packet::Accept { .. });
                     let accepted = matches!(&request, Packet::Accept { .. });
-                    let ok = self.receive_private(peer, request).is_ok();
+                    let result = self.receive_private(peer, request);
+                    let ok = result.is_ok();
                     let card = (ok && include_card).then(|| self.social.profile().card.clone());
-                    let _ = self
+                    let (history, delivery) = match result.ok().flatten() {
+                        Some(history) => {
+                            (Some(history.sealed), Some((history.group, history.page)))
+                        }
+                        None => (None, None),
+                    };
+                    if self
                         .swarm
                         .behaviour_mut()
                         .social
-                        .send_response(channel, Reply { ok, card });
+                        .send_response(channel, Reply { ok, card, history })
+                        .is_ok()
+                        && let Some(delivery) = delivery
+                    {
+                        self.history_deliveries.insert(request_id, delivery);
+                    }
                     if ok && accepted {
                         self.share_avatar(peer);
                     }
@@ -220,6 +255,8 @@ impl Node {
                     if let Some(pending) = self.pending_social.remove(&request_id) {
                         let result = self.complete_social_action(peer, pending.action, response);
                         let _ = pending.reply.send(result);
+                    } else if let Some(sync) = self.pending_history.remove(&request_id) {
+                        self.receive_history_page(sync, response);
                     }
                 }
             },
@@ -229,8 +266,22 @@ impl Node {
                         "Não foi possível entregar. Tente novamente com a pessoa online.",
                     )));
                 }
+                if let Some(sync) = self.pending_history.remove(&request_id)
+                    && let Some(group) = self.groups.get_mut(&sync.group)
+                {
+                    group.history_peers.remove(&sync.peer);
+                }
             }
-            _ => {}
+            Event::ResponseSent { request_id, .. } => {
+                if let Some((code, page)) = self.history_deliveries.remove(&request_id)
+                    && let Some(group) = self.groups.get_mut(&code)
+                {
+                    group.mark_history_shared(&page);
+                }
+            }
+            Event::InboundFailure { request_id, .. } => {
+                self.history_deliveries.remove(&request_id);
+            }
         }
     }
 
@@ -269,9 +320,15 @@ impl Node {
         Ok(())
     }
 
-    fn receive_private(&mut self, peer: PeerId, packet: Packet) -> Result<(), &'static str> {
+    fn receive_private(
+        &mut self,
+        peer: PeerId,
+        packet: Packet,
+    ) -> Result<Option<HistoryReply>, &'static str> {
         match packet {
-            Packet::Room { group, sealed } => self.receive_room_state(peer, &group, &sealed),
+            Packet::Room { group, sealed } => {
+                return self.receive_room_state(peer, &group, &sealed);
+            }
             Packet::Invite { card } => self.social.invite(peer, card, true),
             Packet::Accept { card }
                 if self
@@ -297,6 +354,7 @@ impl Node {
             }
             _ => Err("Ação privada não autorizada."),
         }
+        .map(|()| None)
     }
 
     fn send_private(&mut self, peer: PeerId, packet: Packet) -> RequestId {
@@ -309,6 +367,7 @@ impl Node {
     pub(super) fn send_room_state(&mut self, peer: PeerId, code: &str) {
         let presence = wire::Packet::Presence {
             name: self.local.name.clone(),
+            has_history: self.groups.get(code).is_some_and(super::Group::has_history),
         };
         self.send_room_packet(peer, code, &presence);
         let event = self
@@ -326,8 +385,17 @@ impl Node {
         code: &str,
         packet: &wire::Packet,
     ) -> bool {
+        self.request_room(peer, code, packet).is_some()
+    }
+
+    fn request_room(
+        &mut self,
+        peer: PeerId,
+        code: &str,
+        packet: &wire::Packet,
+    ) -> Option<RequestId> {
         if peer == *self.swarm.local_peer_id() || !self.swarm.is_connected(&peer) {
-            return false;
+            return None;
         }
         let sealed = self.groups.get(code).and_then(|group| {
             let invite = group.invite.as_ref()?;
@@ -337,18 +405,81 @@ impl Node {
                     &serde_json::to_vec(packet).ok()?,
                 )
                 .ok()
-        });
-        if let Some(sealed) = sealed {
-            self.send_private(
-                peer,
-                Packet::Room {
-                    group: code.to_owned(),
-                    sealed,
-                },
-            );
+        })?;
+        Some(self.send_private(
+            peer,
+            Packet::Room {
+                group: code.to_owned(),
+                sealed,
+            },
+        ))
+    }
+
+    pub(super) fn sync_group_history(&mut self, peer: PeerId, code: &str) {
+        if self.pending_history.len() >= MAX_HISTORY_SYNCS
+            || !self
+                .groups
+                .get(code)
+                .is_some_and(|group| group.invite.is_some() && !group.history_peers.contains(&peer))
+        {
+            return;
+        }
+        if self.request_history_page(HistorySync {
+            peer,
+            group: code.to_owned(),
+            after: None,
+            pages: 0,
+        }) && let Some(group) = self.groups.get_mut(code)
+        {
+            group.history_peers.insert(peer);
+        }
+    }
+
+    fn request_history_page(&mut self, sync: HistorySync) -> bool {
+        let request = wire::Packet::HistoryRequest {
+            after: sync.after.clone(),
+        };
+        if let Some(id) = self.request_room(sync.peer, &sync.group, &request) {
+            self.pending_history.insert(id, sync);
             return true;
         }
         false
+    }
+
+    fn receive_history_page(&mut self, mut sync: HistorySync, response: Reply) {
+        let Some(group) = self.groups.get_mut(&sync.group) else {
+            return;
+        };
+        let Some(page) = response
+            .history
+            .filter(|sealed| response.ok && sealed.len() <= wire::MAX_PACKET + 64)
+            .and_then(|sealed| group.invite.as_ref()?.open(&sync.peer, &sealed))
+            .and_then(|clear| serde_json::from_slice::<wire::HistoryPage>(&clear).ok())
+        else {
+            return;
+        };
+        if page.entries.len() > PAGE_SIZE || (page.more && page.entries.len() != PAGE_SIZE) {
+            return;
+        }
+        for entry in page.entries {
+            let cursor = entry.proof.cursor();
+            if sync.after.as_ref().is_some_and(|after| cursor <= *after) {
+                return;
+            }
+            sync.after = Some(cursor);
+            group.import_history(entry);
+        }
+        sync.pages += 1;
+        if page.more && sync.pages < MAX_HISTORY_PAGES {
+            self.request_history_page(sync);
+        }
+    }
+
+    pub(super) fn forget_history_peer(&mut self, peer: PeerId) {
+        self.pending_history.retain(|_, sync| sync.peer != peer);
+        for group in self.groups.values_mut() {
+            group.history_peers.remove(&peer);
+        }
     }
 
     fn receive_room_state(
@@ -356,7 +487,7 @@ impl Node {
         peer: PeerId,
         code: &str,
         sealed: &[u8],
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<HistoryReply>, &'static str> {
         if sealed.len() > wire::MAX_PACKET + 64 {
             return Err("Estado da sala muito grande.");
         }
@@ -370,23 +501,42 @@ impl Node {
             .ok_or("Convite da sala inválido.")?;
         let packet: wire::Packet =
             serde_json::from_slice(&clear).map_err(|_| "Estado da sala inválido.")?;
-        let reply = match packet {
-            wire::Packet::Presence { name } => {
+        let (reply, has_history) = match packet {
+            wire::Packet::Presence { name, has_history } => {
                 wire::nickname(&name)?;
                 group.expire_presence();
                 let unknown = !group.presence.contains_key(&peer);
-                Self::receive(group, peer, wire::Packet::Presence { name });
-                unknown
+                Self::receive(group, peer, wire::Packet::Presence { name, has_history });
+                (unknown, has_history)
             }
-            wire::Packet::Media { event } => {
-                group.call.receive(self.swarm.local_peer_id(), peer, event)
+            wire::Packet::Media { event } => (
+                group.call.receive(self.swarm.local_peer_id(), peer, event),
+                false,
+            ),
+            wire::Packet::HistoryRequest { after } => {
+                let page = group.history_page(after.as_ref());
+                let clear = serde_json::to_vec(&page).map_err(|_| "Histórico inválido.")?;
+                if clear.len() > wire::MAX_PACKET {
+                    return Err("Página de histórico muito grande.");
+                }
+                let sealed = invite
+                    .seal(self.swarm.local_peer_id(), &clear)
+                    .map_err(|_| "Histórico indisponível.")?;
+                return Ok(Some(HistoryReply {
+                    sealed,
+                    group: code.to_owned(),
+                    page,
+                }));
             }
-            _ => return Err("Este canal aceita apenas presença e chamada da sala."),
+            _ => return Err("Estado da sala inválido."),
         };
         if reply {
             self.send_room_state(peer, code);
         }
-        Ok(())
+        if has_history {
+            self.sync_group_history(peer, code);
+        }
+        Ok(None)
     }
 
     pub(super) fn sync_room_members(&mut self) {
@@ -484,6 +634,7 @@ mod tests {
             .to_peer_id();
         let presence = wire::Packet::Presence {
             name: "Nara".into(),
+            has_history: false,
         };
         let sealed = invite
             .seal(&remote, &serde_json::to_vec(&presence).unwrap())

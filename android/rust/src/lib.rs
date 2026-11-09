@@ -313,7 +313,55 @@ impl MobileCore {
     fn call_state(&self) -> Value {
         let active = self.active_call.lock().ok().and_then(|value| value.clone());
         let peers = self.media.peers();
-        json!({"active":active.is_some(),"group":active.as_ref().map(|value|&value.group),"microphone":active.as_ref().is_some_and(|value|value.microphone),"output_muted":self.output_muted.load(Relaxed),"connected":peers.iter().filter(|peer|peer.online.load(Relaxed)).count(),"peers":peers.iter().map(|peer|json!({"name":peer.person.name,"connected":peer.online.load(Relaxed),"level":peer.incoming.lock().map(|incoming|incoming.voice_level).unwrap_or_default()})).collect::<Vec<_>>()})
+        let connected = peers
+            .iter()
+            .filter(|peer| peer.online.load(Relaxed))
+            .count();
+        let peers: Vec<_> = peers
+            .iter()
+            .filter_map(|peer| {
+                let incoming = peer.incoming.lock().ok()?;
+                let (fps, bytes) = incoming.picture_rates();
+                Some(json!({
+                    "id": peer.person.id,
+                    "name": peer.person.name,
+                    "connected": peer.online.load(Relaxed),
+                    "level": incoming.voice_level,
+                    "sharing": incoming.sharing,
+                    "screen_level": incoming.window_level,
+                    "fps": fps,
+                    "kbps": bytes * 8 / 1000,
+                }))
+            })
+            .collect();
+        json!({
+            "active": active.is_some(),
+            "group": active.as_ref().map(|value| &value.group),
+            "microphone": active.as_ref().is_some_and(|value| value.microphone),
+            "output_muted": self.output_muted.load(Relaxed),
+            "connected": connected,
+            "peers": peers,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    fn take_screen_frame(&self, id: &str) -> Option<Vec<u8>> {
+        self.media
+            .peers()
+            .into_iter()
+            .find(|peer| peer.person.id == id)?
+            .incoming
+            .lock()
+            .ok()?
+            .picture
+            .take()
+    }
+
+    /// Host-only helper used by the Android instrumentation peer.
+    #[cfg(not(target_os = "android"))]
+    pub fn fixture_output(&self) -> Option<lira_clean::media::link::Outgoing> {
+        self.active_call.lock().ok()?.as_ref()?;
+        Some(self.media.outgoing())
     }
 
     async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T> {

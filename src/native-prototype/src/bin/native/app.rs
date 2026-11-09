@@ -137,9 +137,13 @@ pub struct App {
     output_muted: Arc<AtomicBool>,
     sources: Vec<(ShareSource, String)>,
     selected_source: Option<usize>,
+    preview: Option<(video::Session, Receiver<Vec<u8>>)>,
+    preview_image: Option<TextureHandle>,
+    share_windows: bool,
     show_share: bool,
     share_sound: bool,
     pictures: std::collections::BTreeMap<String, TextureHandle>,
+    picture_info: Option<String>,
     own_avatar: avatar::Preview,
     friend_avatar: avatar::Preview,
     draft_avatar: avatar::Preview,
@@ -204,9 +208,13 @@ impl App {
             output_muted: Arc::new(AtomicBool::new(false)),
             sources: Vec::new(),
             selected_source: None,
+            preview: None,
+            preview_image: None,
+            share_windows: false,
             show_share: false,
             share_sound: false,
             pictures: Default::default(),
+            picture_info: None,
             own_avatar: Default::default(),
             friend_avatar: Default::default(),
             draft_avatar: Default::default(),
@@ -416,6 +424,7 @@ impl App {
         self.playback = None;
         self.media.clear();
         self.pictures.clear();
+        self.picture_info = None;
         self.show_share = false;
         if let Some(session) = self.call.take() {
             let _ = self.call_action(session, CallAction::Leave);
@@ -458,7 +467,7 @@ impl App {
     }
 
     fn sources(&mut self) {
-        self.selected_source = None;
+        self.clear_preview();
         self.sources.clear();
         if let Ok(displays) = Monitor::enumerate() {
             self.sources.extend(
@@ -485,6 +494,34 @@ impl App {
         }
     }
 
+    fn clear_preview(&mut self) {
+        if let Some((capture, _)) = self.preview.take() {
+            let _ = capture.stop();
+        }
+        self.preview_image = None;
+        self.selected_source = None;
+    }
+
+    fn select_source(&mut self, index: usize) {
+        self.clear_preview();
+        self.notice.clear();
+        let source = self.sources[index].0;
+        let (send, frames) = mpsc::sync_channel(1);
+        let local = lira_native_prototype::link::Outgoing::new(move |kind, bytes, _| {
+            if matches!(kind, Kind::Picture) {
+                let _ = send.try_send(bytes);
+            }
+            Ok(())
+        });
+        match source.video(local) {
+            Ok(capture) => {
+                self.preview = Some((capture, frames));
+                self.selected_source = Some(index);
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
     fn share(&mut self) {
         let Some((target, title)) = self
             .selected_source
@@ -499,6 +536,8 @@ impl App {
         } else {
             target.audio().map(Some)
         };
+        let target = *target;
+        self.clear_preview();
         let outgoing = self.media.outgoing();
         let _ = outgoing.control(Kind::Share);
         match target.video(outgoing.clone()) {
@@ -1748,20 +1787,31 @@ impl App {
         self.pictures
             .retain(|id, _| peers.iter().any(|peer| &peer.person.id == id));
         for peer in peers {
-            let Ok(mut incoming) = peer.incoming.lock() else {
-                continue;
+            let (joined, microphone, voice_level, sharing, picture, rates, window_level) = {
+                let Ok(mut incoming) = peer.incoming.lock() else {
+                    continue;
+                };
+                (
+                    incoming.joined,
+                    incoming.microphone,
+                    incoming.voice_level,
+                    incoming.sharing,
+                    incoming.picture.take(),
+                    incoming.picture_rates(),
+                    incoming.window_level,
+                )
             };
-            if incoming.joined && !incoming.microphone {
+            if joined && !microphone {
                 ui.small(format!("Microfone de {} silenciado", peer.person.name));
             }
-            if self.quiet && incoming.voice_level > 0.02 {
+            if self.quiet && voice_level > 0.02 {
                 ui.small(format!("Voz de {} recebida", peer.person.name));
             }
-            if !incoming.sharing {
+            if !sharing {
                 self.pictures.remove(&peer.person.id);
                 continue;
             }
-            if let Some(image) = incoming.picture.take().and_then(video::decode) {
+            if let Some(image) = picture.and_then(video::decode) {
                 if let Some(texture) = self.pictures.get_mut(&peer.person.id) {
                     texture.set(image, TextureOptions::LINEAR);
                 } else {
@@ -1774,53 +1824,156 @@ impl App {
             }
             if let Some(texture) = self.pictures.get(&peer.person.id) {
                 ui.small(format!("Tela de {}", peer.person.name));
-                ui.add(
+                let video = ui.add(
                     egui::Image::new(texture)
                         .max_width(ui.available_width())
-                        .max_height(155.0),
+                        .max_height(240.0),
                 );
+                let info = egui::Rect::from_min_size(
+                    video.rect.min + egui::vec2(6.0, 6.0),
+                    egui::vec2(26.0, 26.0),
+                );
+                let expanded = self.picture_info.as_ref() == Some(&peer.person.id);
+                if ui
+                    .put(info, egui::Button::new("i").selected(expanded))
+                    .on_hover_text("Estatísticas da transmissão")
+                    .clicked()
+                {
+                    self.picture_info = if expanded {
+                        None
+                    } else {
+                        Some(peer.person.id.clone())
+                    };
+                }
+                if self.picture_info.as_ref() == Some(&peer.person.id) {
+                    let [width, height] = texture.size();
+                    ui.group(|ui| {
+                        ui.strong("Estatísticas da transmissão");
+                        ui.label(format!(
+                            "JPEG · {width} × {height} · {} FPS · {} kbps recebidos",
+                            rates.0,
+                            rates.1 * 8 / 1000
+                        ));
+                        ui.small(if peer.waiting_for_live.load(Relaxed) {
+                            "Reconectando à transmissão"
+                        } else if peer.online.load(Relaxed) {
+                            "Chamada conectada"
+                        } else {
+                            "Reconectando à chamada"
+                        });
+                    });
+                }
             }
-            if incoming.window_level > 0.02 {
+            if window_level > 0.02 {
                 ui.small("Som da janela recebido");
             }
+        }
+        if self
+            .picture_info
+            .as_ref()
+            .is_some_and(|id| !self.pictures.contains_key(id))
+        {
+            self.picture_info = None;
         }
     }
 
     fn share_picker(&mut self, ctx: &egui::Context) {
         if !self.show_share || self.call.is_none() {
+            if self.preview.is_some() {
+                self.clear_preview();
+            }
             return;
+        }
+        if let Some((capture, frames)) = &self.preview {
+            if capture.is_finished() {
+                self.clear_preview();
+                self.notice = "A fonte deixou de estar disponível.".into();
+            } else if let Ok(bytes) = frames.try_recv()
+                && let Some(image) = video::decode(bytes)
+            {
+                if let Some(texture) = &mut self.preview_image {
+                    texture.set(image, TextureOptions::LINEAR);
+                } else {
+                    self.preview_image =
+                        Some(ctx.load_texture("prévia local", image, TextureOptions::LINEAR));
+                }
+            }
         }
         let mut open = true;
         egui::Window::new("Compartilhar tela")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(560.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label("Escolha um monitor ou uma janela.");
-                if ui.button("Atualizar janelas").clicked() {
-                    self.sources();
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("sources")
-                    .max_height(208.0)
-                    .show(ui, |ui| {
-                        for (index, (_, title)) in self.sources.iter().enumerate() {
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 32.0],
-                                    egui::Button::new(title)
-                                        .truncate()
-                                        .selected(self.selected_source == Some(index)),
-                                )
-                                .on_hover_text(title)
-                                .clicked()
-                            {
-                                self.selected_source = Some(index);
-                            }
+                ui.horizontal_wrapped(|ui| {
+                    for (windows, label) in [(false, "Telas"), (true, "Janelas")] {
+                        if ui
+                            .selectable_label(self.share_windows == windows, label)
+                            .clicked()
+                            && self.share_windows != windows
+                        {
+                            self.clear_preview();
+                            self.share_windows = windows;
                         }
-                    });
+                    }
+                    if ui.button("Atualizar janelas").clicked() {
+                        self.sources();
+                    }
+                });
+                ui.separator();
+                let mut selected = None;
+                ui.columns(2, |columns| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sources")
+                        .max_height(208.0)
+                        .show(&mut columns[0], |ui| {
+                            let mut has_source = false;
+                            for (index, (source, title)) in self.sources.iter().enumerate() {
+                                if matches!(source, ShareSource::Window(_)) != self.share_windows {
+                                    continue;
+                                }
+                                has_source = true;
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 32.0],
+                                        egui::Button::new(title)
+                                            .truncate()
+                                            .selected(self.selected_source == Some(index)),
+                                    )
+                                    .on_hover_text(title)
+                                    .clicked()
+                                {
+                                    selected = Some(index);
+                                }
+                            }
+                            if !has_source {
+                                ui.label("Nenhuma fonte disponível.");
+                            }
+                        });
+                    let ui = &mut columns[1];
+                    ui.strong("Prévia local");
+                    if let Some(texture) = &self.preview_image {
+                        ui.add(
+                            egui::Image::new(texture)
+                                .max_width(ui.available_width())
+                                .max_height(164.0),
+                        );
+                        ui.small("Prévia da fonte pronta");
+                    } else {
+                        ui.small(if self.preview.is_some() {
+                            "Aguardando imagem…"
+                        } else {
+                            "Selecione uma fonte para conferir a imagem."
+                        });
+                    }
+                });
+                if let Some(index) = selected {
+                    self.select_source(index);
+                }
+                ui.separator();
+                ui.small("Resolução automática · FPS automático");
                 ui.checkbox(&mut self.share_sound, "Compartilhar áudio da fonte");
                 let online = self
                     .media
@@ -1829,7 +1982,7 @@ impl App {
                     .any(|peer| peer.online.load(Relaxed));
                 if ui
                     .add_enabled(
-                        online && self.selected_source.is_some(),
+                        online && self.preview_image.is_some(),
                         egui::Button::new("Iniciar compartilhamento"),
                     )
                     .clicked()
@@ -1842,6 +1995,9 @@ impl App {
                 }
             });
         self.show_share &= open;
+        if !self.show_share {
+            self.clear_preview();
+        }
     }
 
     fn forms(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {

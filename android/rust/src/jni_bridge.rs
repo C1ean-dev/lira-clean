@@ -1,7 +1,7 @@
 use super::{MobileCore, TestNetwork};
 use jni::{
     Env, native_method,
-    objects::{Global, JObject, JShortArray, JString},
+    objects::{Global, JByteArray, JObject, JShortArray, JString},
 };
 use serde_json::json;
 use std::{
@@ -23,6 +23,26 @@ const _: jni::NativeMethod = native_method! {
     java_type = "dev.lira.clean.NativeCore",
     static extern fn playback() -> [short],
 };
+#[allow(deprecated)]
+const _: jni::NativeMethod = native_method! {
+    java_type = "dev.lira.clean.NativeCore",
+    static extern fn picture(id: JString) -> [byte],
+};
+
+fn picture<'local>(
+    env: &mut Env<'local>,
+    _class: jni::objects::JClass<'local>,
+    id: JString<'local>,
+) -> jni::errors::Result<JByteArray<'local>> {
+    let frame = CORE
+        .lock()
+        .ok()
+        .and_then(|core| core.as_ref()?.take_screen_frame(&id.to_string()));
+    match frame {
+        Some(bytes) => env.byte_array_from_slice(&bytes),
+        None => Ok(JByteArray::null()),
+    }
+}
 
 fn capture(
     env: &mut Env<'_>,

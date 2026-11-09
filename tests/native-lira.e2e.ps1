@@ -616,7 +616,9 @@ function Test-InternetSession {
         if (!$InternetAudioOnly) {
             Click-Control $mika 'Compartilhar tela'
             Click-Control $mika 'Atualizar janelas'
+            Click-Control $mika 'Janelas'
             Click-Control $mika 'Fonte nativa de teste'
+            $null = Wait-Control $mika 'Prévia da fonte pronta'
             Click-Control $mika 'Compartilhar áudio da fonte'
             Click-Control $mika 'Iniciar compartilhamento'
             Assert-NativeCaptureStarted $mika
@@ -818,6 +820,12 @@ try {
     Set-Field $mika 'Nome do grupo' 'Grupo nativo'
     Click-Control $mika 'Confirmar grupo'
     $null = Wait-Control $mika 'Grupo nativo'
+    $beforeJoin = 'Mensagem antes da entrada de Nara'
+    Set-Field $mika 'Mensagem' $beforeJoin
+    $null = Wait-Control $mika "$($beforeJoin.Length)/500"
+    Click-Control $mika 'Enviar mensagem'
+    $null = Wait-Control $mika "Mika: $beforeJoin"
+    $null = Wait-Control $mika 'Só neste nó'
     $sharedInvite = Copy-GroupInvite $mika
     Click-Control $nara 'Entrar com convite'
     Wait-Absent $nara 'Nome do grupo'
@@ -827,6 +835,8 @@ try {
     Set-Field $nara 'Link de convite' $sharedInvite
     Click-Control $nara 'Confirmar grupo'
     $null = Wait-Control $nara 'Grupo nativo'
+    $null = Wait-Control $nara "Mika: $beforeJoin"
+    Wait-Absent $mika 'Só neste nó'
     Click-Control $mika 'Usuários do grupo'
     $null = Wait-Control $mika 'Adicionar Nara'
     Click-Control $mika 'Usuários do grupo'
@@ -905,12 +915,18 @@ try {
     Click-Control $mika 'Compartilhar tela'
     Click-Control $mika 'Atualizar janelas'
     $null = Wait-Control $mika 'Tela 1'
+    Click-Control $mika 'Janelas'
     Click-Control $mika 'Fonte nativa de teste'
+    $null = Wait-Control $mika 'Prévia da fonte pronta'
+    Wait-Absent $nara 'Tela de Mika'
     Click-Control $mika 'Compartilhar áudio da fonte'
     Click-Control $mika 'Iniciar compartilhamento'
     Assert-NativeCaptureStarted $mika
     Wait-Absent $mika 'Iniciar compartilhamento'
     $null = Wait-Control $nara 'Tela de Mika'
+    Click-Control $nara 'i'
+    $null = Wait-Control $nara 'Estatísticas da transmissão'
+    Click-Control $nara 'i'
     $null = Wait-Control $nara 'Som da janela recebido'
     $null = Wait-Control $nara 'Microfone de Mika silenciado'
     Click-Control $nara 'Ativar áudio'
