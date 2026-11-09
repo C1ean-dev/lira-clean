@@ -3,6 +3,9 @@ ${env:ProgramFiles(x86)}=$env:ProgramFiles
 function Update-ReleasePath {}
 
 function Write-FixtureFile([string]$Path,[string]$Value='fixture'){
+    if(![IO.Path]::GetFullPath($Path).StartsWith($env:LIRA_FIXTURE_ROOT+'\',[StringComparison]::OrdinalIgnoreCase)){
+        throw 'Caminho fora do diretorio de teste.'
+    }
     $null=New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
     [IO.File]::WriteAllText($Path,$Value,[Text.Encoding]::ASCII)
 }
@@ -36,6 +39,12 @@ function Invoke-ReleaseCommand {
         'Instalar OpenJS.NodeJS.LTS' {Write-FixtureFile (Join-Path $env:ProgramFiles 'nodejs/node.exe') '24.0.0';return}
         'Instalar Git.Git' {Write-FixtureFile (Join-Path $env:ProgramFiles 'Git/cmd/git.exe');return}
         'Instalar GitHub.cli' {Write-FixtureFile (Join-Path $env:ProgramFiles 'GitHub CLI/gh.exe');return}
+        'Instalar Kitware.CMake' {Write-FixtureFile (Join-Path $env:ProgramFiles 'CMake/bin/cmake.exe');return}
+        'Instalar Ninja-build.Ninja' {Write-FixtureFile (Join-Path $env:LIRA_FIXTURE_BIN 'ninja.exe');return}
+        {$_ -in @('CMakeVersion','NinjaVersion')} {
+            if($Arguments[-1] -ne '--version' -or (Get-Command (Split-Path -Leaf $File)).Source -ne $File){throw 'Ferramenta nativa indisponivel no PATH da sessao.'}
+            return 'installed'
+        }
         'Instalar NSIS.NSIS' {Write-FixtureFile (Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe');return}
         'Instalar EclipseAdoptium.Temurin.17.JDK' {
             $bin=Join-Path $env:ProgramFiles 'Eclipse Adoptium/jdk-17-fixture/bin'
@@ -47,7 +56,7 @@ function Invoke-ReleaseCommand {
             if($Arguments[-1] -notmatch 'Workload\.VCTools --includeRecommended'){throw 'Carga C++ ausente.'}
             Write-FixtureFile (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe')
             Write-FixtureFile (Join-Path $env:LIRA_FIXTURE_BIN 'cl.exe')
-            Write-FixtureFile (Join-Path $env:LIRA_FIXTURE_ROOT 'vcvars64.bat') "@echo off`r`nset WindowsSdkDir=fixture`r`nset VCToolsRedistDir=fixture`r`n"
+            Write-FixtureFile (Join-Path $env:LIRA_FIXTURE_ROOT 'vcvars64.bat') "@echo off`r`nset WindowsSdkDir=fixture`r`nset VCToolsRedistDir=fixture`r`nset `"ProgramFiles=$env:ProgramFiles`"`r`nset `"ProgramFiles(x86)=${env:ProgramFiles(x86)}`"`r`n"
             return
         }
         'VisualCpp' {return (Join-Path $env:LIRA_FIXTURE_ROOT 'vcvars64.bat')}

@@ -7,18 +7,20 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
 
 ## Funcionalidades desta versão
 
-- Criar uma sala, entrar por convite e alternar entre salas.
-- Enviar e receber mensagens de texto de participantes do computador e Android.
+- Criar um grupo ou entrar por convite. Toque em um grupo na lateral para ver
+  suas salas de texto e toque em uma sala para abrir a conversa.
+- Criar salas de texto e trocar mensagens com participantes do computador e
+  Android. Cada sala tem sua própria conversa.
 - Escolher e salvar o nome na primeira abertura; editar depois nas configurações.
-- Compartilhar ou copiar convites e ver os participantes da sala automaticamente.
+- Compartilhar ou copiar convites e consultar os participantes do grupo.
 - Consultar os nós conhecidos, adicionar/remover/ativar catálogos e oferecer relay
   público quando houver um endereço externo alcançável.
 - Sincronizar automaticamente quando o catálogo local mudar, com agrupamento
   de eventos e consulta remota a cada minuto.
-- Guardar identidade, perfil, salas e cache no armazenamento privado do app.
+- Guardar identidade, perfil, grupos e cache no armazenamento privado do app.
 - Aparência do Lira: Pixelify Sans nos títulos, Martian Mono no texto, painéis
   roxos e temas Noite, Dia e Natureza em Configurações.
-- Entrar e sair da chamada da sala, ativar/silenciar o microfone e silenciar a
+- Entrar e sair da chamada do grupo, ativar/silenciar o microfone e silenciar a
   saída. O áudio usa Opus a 48 kHz e o transporte criptografado do Windows.
 
 O relay público começa desativado no celular para poupar bateria e dados. A

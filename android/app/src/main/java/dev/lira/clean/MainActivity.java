@@ -11,35 +11,48 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputFilter;
+import android.text.TextUtils;
+import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import org.json.*;
 import java.io.File;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /** Platform UI only: validation, crypto, persistence and P2P are implemented in Rust. */
 public final class MainActivity extends Activity {
+    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3;
     static volatile boolean visible;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private LinearLayout page;
-    private TextView status, history, roomTitle, identity, participants;
+    private TextView status, groupTitle, profileName, profileAvatar, channelTitle, groupSubtitle;
+    private LinearLayout groupTiles, channelRows, history;
+    private ScrollView groupScroll, messageScroll;
     private EditText draft;
-    private Spinner rooms;
-    private String group, renderedMessages = "", renderedRooms = "";
-    private JSONArray currentRooms = new JSONArray();
-    private boolean active, ready, polling, selecting, starting, profileChecked, needsName;
+    private ImageButton sendButton;
+    private String group, channel, localName = "", renderedMessages, renderedGroups, renderedChannels;
+    private JSONArray groups = new JSONArray();
+    private JSONObject snapshot;
+    private final Map<String, String> drafts = new HashMap<>();
+    private boolean active, ready, polling, starting, profileChecked, needsName;
     private int screen;
+    private long navigation;
+    private Object backCallback;
     private JSONObject catalogConfig;
     private LinearLayout sourceList;
     private TextView catalogSummary;
     private LiraStyle style;
     private TextView callStatus;
-    private Button joinCall, micButton, muteButton, leaveCall;
+    private ImageButton joinCall;
+    private Button micButton, muteButton, leaveCall;
     private JSONObject callState;
     private String pendingCall;
     private final Runnable poll = new Runnable() {
@@ -47,14 +60,16 @@ public final class MainActivity extends Activity {
             if (!active || !ready || !profileChecked || polling) return;
             polling = true;
             final int targetScreen = screen;
-            final String requestedGroup = group;
-            call(object("action", targetScreen == 1 ? "catalogs" : "snapshot", "group", requestedGroup), data -> {
+            final long requestedNavigation = navigation;
+            call(object("action", targetScreen == SETTINGS ? "catalogs" : "snapshot", "group", group, "channel", channel), data -> {
                 polling = false;
-                if (screen == targetScreen) {
-                    if (screen == 1) updateCatalogSummary(data);
-                    else if (java.util.Objects.equals(requestedGroup, group)) { renderSnapshot(data); refreshCall(); }
+                if (requestedNavigation != navigation) {
+                    refresh();
+                    return;
                 }
-                if (active) main.postDelayed(this, 900);
+                if (targetScreen == SETTINGS) updateCatalogSummary(data);
+                else { renderSnapshot(data); refreshCall(); }
+                if (active && requestedNavigation == navigation) main.postDelayed(this, 900);
             }, () -> { polling = false; if (active) main.postDelayed(this, 2000); });
         }
     };
@@ -62,10 +77,12 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         style = new LiraStyle(this);
-        if (saved != null) group = saved.getString("group");
-        openCall(getIntent());
-        showChat();
-        status.setText("Iniciando a rede…");
+        if (saved != null) {
+            group = saved.getString("group"); channel = saved.getString("channel");
+            if (saved.getBoolean("chat")) drafts.put(draftKey(), saved.getString("draft", ""));
+        }
+        if ((saved == null && openCall(getIntent())) || (saved != null && saved.getBoolean("chat"))) showChat();
+        else showBrowser();
     }
 
     private void startNetwork() {
@@ -81,7 +98,7 @@ public final class MainActivity extends Activity {
                     starting = false;
                     ready = result.optBoolean("ok");
                     if (ready) {
-                        status.setText("Rede iniciada");
+                        if (screen == BROWSER || screen == CHAT) status.setText("Rede iniciada");
                         if (active) {
                             try { BackgroundCallsService.begin(this, fixture); }
                             catch (RuntimeException unavailable) { notice("Não foi possível manter a conexão em segundo plano."); }
@@ -119,15 +136,45 @@ public final class MainActivity extends Activity {
         if (!BackgroundCallsService.enabled(this) && !CallAudio.isRunning()) { ready = false; network.execute(NativeCore::stop); }
         super.onStop();
     }
-    @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); openCall(intent); showChat(); }
-    private void openCall(Intent intent) { String selected = intent.getStringExtra("call_group"); if (selected != null && !selected.isEmpty()) group = selected; }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent); setIntent(intent);
+        rememberDraft();
+        if (openCall(intent)) showChat();
+    }
+    private boolean openCall(Intent intent) {
+        String selected = intent.getStringExtra("call_group");
+        if (selected == null || selected.isEmpty()) return false;
+        group = selected; channel = "geral"; return true;
+    }
     @Override protected void onDestroy() { network.shutdown(); super.onDestroy(); }
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putString("group", group);
+        out.putString("channel", channel);
+        out.putBoolean("chat", screen == CHAT);
+        if (screen == CHAT) out.putString("draft", draft.getText().toString());
         super.onSaveInstanceState(out);
     }
 
     private void refresh() { main.removeCallbacks(poll); if (active && ready && !polling) main.post(poll); }
+    private void setScreen(int next) {
+        screen = next;
+        navigation++;
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            if (backCallback != null) {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback)backCallback);
+                backCallback = null;
+            }
+            if (next == CHAT || next == SETTINGS) {
+                android.window.OnBackInvokedCallback callback = this::showBrowser;
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+                backCallback = callback;
+            }
+        }
+    }
+    @Override public void onBackPressed() {
+        if (screen == CHAT || screen == SETTINGS) showBrowser();
+        else super.onBackPressed();
+    }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private TextView text(LinearLayout parent, String value, int size) {
         TextView view = new TextView(this); view.setText(value); view.setTextSize(size);
@@ -137,7 +184,7 @@ public final class MainActivity extends Activity {
     private Button button(LinearLayout parent, String label, Runnable action) {
         Button view = new Button(this); view.setText(label); view.setAllCaps(false);
         style.button(view); view.setContentDescription(label);
-        view.setOnClickListener(ignored -> { if (ready && (profileChecked || screen == 2)) action.run(); });
+        view.setOnClickListener(ignored -> { if (ready && (profileChecked || screen == FIRST_NAME)) action.run(); });
         LinearLayout.LayoutParams params = parent.getOrientation() == LinearLayout.HORIZONTAL ? new LinearLayout.LayoutParams(0,-2,1) : new LinearLayout.LayoutParams(-1,-2);
         params.setMargins(dp(2),dp(3),dp(2),dp(3)); parent.addView(view,params); return view;
     }
@@ -149,20 +196,24 @@ public final class MainActivity extends Activity {
         editor.setSingleLine(!multiline); editor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(max)});
         parent.addView(editor, new LinearLayout.LayoutParams(-1, -2)); return editor;
     }
-    private void layout(String title, boolean scroll) {
-        setTitle(audioFixture() ? title+" [--muted]" : title);
+    private LinearLayout shell(String title, int horizontal, int vertical, int color) {
+        setTitle(audioFixture() ? title + " [--muted]" : title);
         LinearLayout shell = new LinearLayout(this); shell.setOrientation(LinearLayout.VERTICAL);
-        shell.setPadding(dp(16), dp(10), dp(16), dp(10)); shell.setBackgroundColor(LiraStyle.PANEL);
+        shell.setPadding(dp(horizontal), dp(vertical), dp(horizontal), dp(vertical)); shell.setBackgroundColor(color);
         shell.setOnApplyWindowInsetsListener((view, insets) -> {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
-                view.setPadding(dp(16) + edges.left, dp(10) + edges.top, dp(16) + edges.right, dp(10) + edges.bottom);
+                android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(dp(horizontal) + edges.left, dp(vertical) + edges.top, dp(horizontal) + edges.right, dp(vertical) + edges.bottom);
             } else {
-                view.setPadding(dp(16) + insets.getSystemWindowInsetLeft(), dp(10) + insets.getSystemWindowInsetTop(),
-                        dp(16) + insets.getSystemWindowInsetRight(), dp(10) + insets.getSystemWindowInsetBottom());
+                view.setPadding(dp(horizontal) + insets.getSystemWindowInsetLeft(), dp(vertical) + insets.getSystemWindowInsetTop(),
+                        dp(horizontal) + insets.getSystemWindowInsetRight(), dp(vertical) + insets.getSystemWindowInsetBottom());
             }
             return insets;
         });
+        return shell;
+    }
+    private void layout(String title, boolean scroll) {
+        LinearLayout shell = shell(title, 16, 10, LiraStyle.PANEL);
         LinearLayout brand = new LinearLayout(this); brand.setOrientation(LinearLayout.HORIZONTAL); brand.setGravity(android.view.Gravity.CENTER_VERTICAL); shell.addView(brand);
         ImageView logo = new ImageView(this); logo.setImageResource(R.drawable.lira_icon); logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); brand.addView(logo,new LinearLayout.LayoutParams(dp(36),dp(36)));
         TextView heading = text(brand, title, 28); heading.setPadding(dp(10),dp(4),0,dp(8));
@@ -173,74 +224,303 @@ public final class MainActivity extends Activity {
         setContentView(shell);
     }
 
+    private LinearLayout column() {
+        LinearLayout column = new LinearLayout(this); column.setOrientation(LinearLayout.VERTICAL);
+        return column;
+    }
+    private LinearLayout row() {
+        LinearLayout row = new LinearLayout(this); row.setGravity(Gravity.CENTER_VERTICAL);
+        return row;
+    }
+    private TextView label(String value, int size, boolean heading, int color) {
+        TextView label = new TextView(this); style.text(label, heading);
+        label.setText(value); label.setTextSize(size); label.setTextColor(color);
+        return label;
+    }
+    private void markHeading(TextView view) {
+        if (android.os.Build.VERSION.SDK_INT >= 28) view.setAccessibilityHeading(true);
+    }
+    private void divider(LinearLayout parent) {
+        View line = new View(this); line.setBackgroundColor((style.rule & 0xffffff) | 0x40000000);
+        parent.addView(line, new LinearLayout.LayoutParams(-1, dp(1)));
+    }
+    private ImageButton iconButton(LinearLayout parent, LiraStyle.Icon icon, String description, Runnable action) {
+        ImageButton button = new ImageButton(this);
+        button.setImageDrawable(style.icon(icon, style.accent)); button.setContentDescription(description);
+        button.setPadding(dp(12), dp(12), dp(12), dp(12));
+        button.setBackground(style.touch(this, Color.TRANSPARENT, 12));
+        button.setOnClickListener(view -> action.run());
+        parent.addView(button, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        return button;
+    }
+    private ImageView mark(int size) {
+        ImageView mark = new ImageView(this); mark.setImageResource(R.drawable.lira_icon);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        mark.setLayoutParams(new LinearLayout.LayoutParams(dp(size), dp(size)));
+        return mark;
+    }
+    private String initials(String name, int limit) {
+        StringBuilder result = new StringBuilder();
+        for (String word : name.trim().split("\\s+")) {
+            if (!word.isEmpty()) result.appendCodePoint(word.codePointAt(0));
+            if (result.codePointCount(0, result.length()) == limit) break;
+        }
+        return result.length() == 0 ? "L" : result.toString().toUpperCase(java.util.Locale.ROOT);
+    }
+    private TextView avatar(String name, int size) {
+        TextView avatar = label(initials(name, 2), 13, false, style.accent);
+        avatar.setGravity(Gravity.CENTER); avatar.setBackground(style.fill(this, LiraStyle.SURFACE, size / 2));
+        avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        avatar.setLayoutParams(new LinearLayout.LayoutParams(dp(size), dp(size)));
+        return avatar;
+    }
+    private String groupName() {
+        for (int index = 0; index < groups.length(); index++) {
+            JSONObject item = groups.optJSONObject(index);
+            if (item.optString("code").equals(group)) return item.optString("name");
+        }
+        return "Seus grupos";
+    }
+    private boolean hasCurrentSnapshot() {
+        return snapshot != null && Objects.equals(group, snapshot.optString("room"));
+    }
+    private String draftKey() { return group + "\n" + channel; }
+    private void rememberDraft() {
+        if (screen != CHAT || draft == null) return;
+        String value = draft.getText().toString();
+        if (value.isEmpty()) drafts.remove(draftKey());
+        else drafts.put(draftKey(), value);
+    }
+
+    private void showBrowser() {
+        if (needsName) { showFirstName(); return; }
+        rememberDraft(); setScreen(BROWSER);
+        renderedGroups = null; renderedChannels = null;
+        LinearLayout shell = shell("Lira Clean", 0, 0, LiraStyle.GROUND);
+        LinearLayout browser = row(); browser.setGravity(Gravity.TOP);
+        shell.addView(browser, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        groupScroll = new ScrollView(this);
+        groupScroll.setBackgroundColor(LiraStyle.GROUND);
+        groupScroll.setFillViewport(true);
+        groupScroll.setVerticalScrollBarEnabled(false);
+        browser.addView(groupScroll, new LinearLayout.LayoutParams(dp(70), -1));
+        LinearLayout rail = column(); rail.setGravity(Gravity.CENTER_HORIZONTAL);
+        rail.setPadding(dp(7), dp(9), dp(7), dp(12)); groupScroll.addView(rail);
+        rail.addView(mark(44));
+        View space = new View(this); rail.addView(space, new LinearLayout.LayoutParams(1, dp(9)));
+        divider(rail);
+        groupTiles = column(); groupTiles.setGravity(Gravity.CENTER_HORIZONTAL);
+        rail.addView(groupTiles, new LinearLayout.LayoutParams(-1, -2));
+        iconButton(rail, LiraStyle.Icon.ADD, "Criar grupo", this::createGroup);
+
+        ScrollView rooms = new ScrollView(this); rooms.setFillViewport(true);
+        rooms.setBackgroundColor(LiraStyle.PANEL); rooms.setClipToPadding(false);
+        browser.addView(rooms, new LinearLayout.LayoutParams(0, -1, 1));
+        page = column(); page.setPadding(dp(15), dp(14), dp(15), dp(20)); rooms.addView(page);
+        FrameLayout banner = new FrameLayout(this);
+        banner.setBackground(style.fill(this, LiraStyle.SURFACE, 14));
+        page.addView(banner, new LinearLayout.LayoutParams(-1, -2));
+        ImageView ornament = mark(76); ornament.setAlpha(0.19f);
+        FrameLayout.LayoutParams ornamentLayout = new FrameLayout.LayoutParams(dp(76), dp(76), Gravity.END | Gravity.CENTER_VERTICAL);
+        ornamentLayout.setMarginEnd(dp(8)); banner.addView(ornament, ornamentLayout);
+        LinearLayout heading = column(); heading.setPadding(dp(14), dp(16), dp(14), dp(16));
+        banner.addView(heading, new FrameLayout.LayoutParams(-1, -2));
+        groupTitle = text(heading, groupName(), 24); markHeading(groupTitle);
+        status = label("", 11, false, style.muted);
+        heading.addView(status, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout actions = row();
+        LinearLayout.LayoutParams actionsLayout = new LinearLayout.LayoutParams(-1, -2);
+        actionsLayout.topMargin = dp(8); actionsLayout.bottomMargin = dp(12);
+        page.addView(actions, actionsLayout);
+        button(actions, "Entrar com convite", this::joinGroup);
+        iconButton(actions, LiraStyle.Icon.PEOPLE, "Participantes", this::showParticipants);
+        iconButton(actions, LiraStyle.Icon.SHARE, "Compartilhar convite", this::shareInvite);
+        divider(page);
+
+        LinearLayout title = row(); page.addView(title, new LinearLayout.LayoutParams(-1, -2));
+        TextView roomsLabel = label("Salas de texto", 14, false, style.ink);
+        markHeading(roomsLabel);
+        title.addView(roomsLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        iconButton(title, LiraStyle.Icon.ADD, "Criar sala", this::createChannel);
+        channelRows = column(); page.addView(channelRows, new LinearLayout.LayoutParams(-1, -2));
+
+        divider(shell);
+        LinearLayout footer = row(); footer.setPadding(dp(14), dp(6), dp(8), dp(6));
+        profileAvatar = avatar(localName, 38); footer.addView(profileAvatar);
+        profileName = label(localName.isEmpty() ? "Seu perfil" : localName, 14, false, style.ink);
+        profileName.setMaxLines(1); profileName.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams profileLayout = new LinearLayout.LayoutParams(0, -2, 1);
+        profileLayout.setMarginStart(dp(12)); footer.addView(profileName, profileLayout);
+        iconButton(footer, LiraStyle.Icon.SETTINGS, "Configurações", () -> { if (profileChecked) showSettings(); });
+        shell.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+        setContentView(shell);
+        renderGroups(); renderChannels();
+        refresh();
+    }
+
+    private void renderGroups() {
+        String key = groups + "\n" + group;
+        if (key.equals(renderedGroups)) return;
+        renderedGroups = key;
+        int offset = groupScroll.getScrollY();
+        groupTiles.removeAllViews();
+        for (int index = 0; index < groups.length(); index++) {
+            JSONObject item = groups.optJSONObject(index);
+            String code = item.optString("code"), name = item.optString("name");
+            boolean selected = code.equals(group);
+            Button tile = new Button(this); style.button(tile);
+            tile.setText(initials(name, 2)); tile.setTextSize(14);
+            tile.setContentDescription("Grupo " + name); tile.setSelected(selected);
+            tile.setTextColor(selected ? LiraStyle.GROUND : style.accent);
+            tile.setBackground(style.touch(this, selected ? style.accent : LiraStyle.SURFACE, selected ? 14 : 24));
+            LinearLayout.LayoutParams dimensions = new LinearLayout.LayoutParams(dp(48), dp(48));
+            dimensions.topMargin = dp(9); groupTiles.addView(tile, dimensions);
+            tile.setOnClickListener(view -> selectGroup(code));
+        }
+        ScrollView scroll = groupScroll;
+        scroll.post(() -> scroll.scrollTo(0, offset));
+    }
+    private void selectGroup(String code) {
+        if (Objects.equals(group, code)) return;
+        group = code; channel = null; navigation++;
+        renderGroups(); renderChannels(); refresh();
+    }
+    private void renderChannels() {
+        groupTitle.setText(groupName());
+        profileName.setText(localName.isEmpty() ? "Seu perfil" : localName);
+        profileAvatar.setText(initials(localName, 2));
+        boolean loaded = hasCurrentSnapshot();
+        status.setText(loaded ? connectionLabel() : ready ? "Carregando salas…" : "Iniciando a rede…");
+        JSONArray channels = loaded ? snapshot.optJSONArray("channels") : null;
+        String key = channels + "\n" + group + "\n" + channel;
+        if (key.equals(renderedChannels)) return;
+        renderedChannels = key;
+        channelRows.removeAllViews();
+        for (int index = 0; channels != null && index < channels.length(); index++) {
+            String room = channels.optString(index);
+            LinearLayout entry = row(); entry.setPadding(dp(11), dp(5), dp(10), dp(5));
+            entry.setMinimumHeight(dp(48));
+            entry.setBackground(style.touch(this, room.equals(channel) ? LiraStyle.SURFACE : Color.TRANSPARENT, 9));
+            entry.setSelected(room.equals(channel));
+            entry.setContentDescription("Abrir sala " + room);
+            entry.setFocusable(true);
+            ImageView hash = new ImageView(this); hash.setImageDrawable(style.icon(LiraStyle.Icon.HASH, style.accent));
+            entry.addView(hash, new LinearLayout.LayoutParams(dp(20), dp(20)));
+            TextView name = label(room, 14, false, style.ink);
+            LinearLayout.LayoutParams nameLayout = new LinearLayout.LayoutParams(0, -2, 1);
+            nameLayout.setMarginStart(dp(11)); entry.addView(name, nameLayout);
+            name.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            entry.setOnClickListener(view -> { channel = room; showChat(); });
+            channelRows.addView(entry, new LinearLayout.LayoutParams(-1, -2));
+        }
+    }
+
     private void showChat() {
         if (needsName) { showFirstName(); return; }
-        screen = 0; renderedMessages = ""; renderedRooms = "";
-        layout("Lira Clean", false);
-        status = text(page, "Conectando…", 13);
-        rooms = new Spinner(this); rooms.setContentDescription("Salas"); page.addView(rooms);
-        rooms.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
-            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (!selecting && position < currentRooms.length()) {
-                    String next = currentRooms.optJSONObject(position).optString("code");
-                    if (!next.equals(group)) { group = next; renderedMessages = ""; refresh(); }
-                }
+        setScreen(CHAT); renderedMessages = null;
+        LinearLayout shell = shell("Lira Clean", 0, 0, LiraStyle.GROUND);
+        LinearLayout bar = row(); bar.setPadding(dp(5), dp(4), dp(5), dp(6));
+        bar.setBackgroundColor(LiraStyle.PANEL);
+        iconButton(bar, LiraStyle.Icon.BACK, "Voltar às salas", this::showBrowser);
+        LinearLayout heading = column(); bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        channelTitle = label("", 20, true, style.ink); markHeading(channelTitle);
+        groupSubtitle = label("", 11, false, style.muted);
+        status = label("", 10, false, style.muted);
+        heading.addView(channelTitle); heading.addView(groupSubtitle); heading.addView(status);
+        joinCall = iconButton(bar, LiraStyle.Icon.CALL, "Entrar na chamada", this::joinCall);
+        iconButton(bar, LiraStyle.Icon.PEOPLE, "Participantes", this::showParticipants);
+        shell.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        divider(shell);
+
+        messageScroll = new ScrollView(this); messageScroll.setFillViewport(true);
+        history = column(); history.setPadding(dp(16), dp(14), dp(16), dp(12));
+        messageScroll.addView(history); shell.addView(messageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        divider(shell);
+        page = column(); page.setBackgroundColor(LiraStyle.PANEL); page.setPadding(dp(12), dp(8), dp(12), dp(8));
+        shell.addView(page, new LinearLayout.LayoutParams(-1, -2));
+        callStatus = text(page, "", 10); callStatus.setVisibility(View.GONE);
+        LinearLayout callActions = row(); page.addView(callActions);
+        leaveCall = button(callActions, "Sair da chamada", this::leaveCall);
+        leaveCall.setVisibility(View.GONE); leaveCall.setTextColor(LiraStyle.ERROR);
+        micButton = button(callActions, "Ativar microfone", this::toggleMicrophone); micButton.setVisibility(View.GONE);
+        muteButton = button(callActions, "Silenciar saída", () -> {
+            if (callState != null) call(object("action", "output_muted", "muted", !callState.optBoolean("output_muted")), this::renderCall);
+        });
+        muteButton.setVisibility(View.GONE);
+
+        LinearLayout composer = row(); composer.setPadding(dp(4), 0, dp(1), 0);
+        composer.setBackground(style.fill(this, LiraStyle.SURFACE, 18));
+        page.addView(composer, new LinearLayout.LayoutParams(-1, -2));
+        draft = new EditText(this); style.text(draft, false);
+        draft.setTextSize(14); draft.setSingleLine(true); draft.setHint("Mensagem");
+        draft.setContentDescription("Mensagem"); draft.setHintTextColor(style.muted);
+        draft.setFilters(new InputFilter[]{new InputFilter.LengthFilter(500)});
+        draft.setBackgroundColor(Color.TRANSPARENT); draft.setPadding(dp(10), dp(10), dp(5), dp(10));
+        draft.setText(drafts.getOrDefault(draftKey(), ""));
+        composer.addView(draft, new LinearLayout.LayoutParams(0, dp(48), 1));
+        sendButton = iconButton(composer, LiraStyle.Icon.SEND, "Enviar mensagem", this::sendMessage);
+        shell.setFocusableInTouchMode(true); shell.requestFocus();
+        setContentView(shell);
+        renderChat(); renderCall(callState); refresh(); refreshCall();
+    }
+
+    private void sendMessage() {
+        if (!profileChecked || !hasCurrentSnapshot() || !Objects.equals(channel, snapshot.optString("channel"))) return;
+        final EditText editor = draft;
+        final ImageButton button = sendButton;
+        final String message = editor.getText().toString(), key = draftKey();
+        if (message.trim().isEmpty()) return;
+        button.setEnabled(false);
+        call(object("action", "send", "group", group, "channel", channel, "text", message), ignored -> {
+            button.setEnabled(true);
+            if (Objects.equals(drafts.get(key), message)) drafts.remove(key);
+            if (screen == CHAT && editor == draft && editor.getText().toString().equals(message)) {
+                editor.setText("");
+                ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(editor.getWindowToken(), 0);
             }
-        });
-        LinearLayout actions = new LinearLayout(this); actions.setOrientation(LinearLayout.HORIZONTAL); page.addView(actions);
-        button(actions, "Criar sala", this::createRoom);
-        button(actions, "Entrar com convite", this::joinRoom);
-        roomTitle = text(page, "Sua sala", 18);
-        participants = text(page, "Usuários da sala", 12);
-        ScrollView messages = new ScrollView(this); history = new TextView(this);
-        style.text(history,false); history.setTextSize(13); history.setTextIsSelectable(true);
-        history.setPadding(dp(10),dp(10),dp(10),dp(10)); messages.setBackground(style.surface(this,LiraStyle.GROUND));
-        history.setContentDescription("Histórico de mensagens"); messages.addView(history);
-        page.addView(messages, new LinearLayout.LayoutParams(-1, 0, 1));
-        callStatus = text(page, "", 11); callStatus.setTextColor(style.muted);
-        LinearLayout callActions = new LinearLayout(this); callActions.setOrientation(LinearLayout.HORIZONTAL); page.addView(callActions);
-        joinCall = button(callActions, "Entrar na chamada", this::joinCall);
-        leaveCall = button(callActions, "Sair da chamada", this::leaveCall); leaveCall.setVisibility(View.GONE); leaveCall.setTextColor(LiraStyle.ERROR);
-        LinearLayout soundActions = new LinearLayout(this); soundActions.setOrientation(LinearLayout.HORIZONTAL); page.addView(soundActions);
-        micButton = button(soundActions,"Ativar microfone",this::toggleMicrophone); micButton.setVisibility(View.GONE);
-        muteButton = button(soundActions,"Silenciar saída",()-> { if(callState!=null) call(object("action","output_muted","muted",!callState.optBoolean("output_muted")),this::renderCall); }); muteButton.setVisibility(View.GONE);
-        LinearLayout composer = new LinearLayout(this); composer.setOrientation(LinearLayout.HORIZONTAL); page.addView(composer);
-        draft = new EditText(this); style.text(draft,false); draft.setTextSize(13); draft.setSingleLine(true); draft.setHint("Mensagem"); draft.setContentDescription("Mensagem"); draft.setHintTextColor(style.muted); draft.setFilters(new InputFilter[]{new InputFilter.LengthFilter(500)});
-        draft.setBackground(style.surface(this,LiraStyle.GROUND)); draft.setPadding(dp(8),dp(8),dp(8),dp(8)); composer.addView(draft,new LinearLayout.LayoutParams(0,-2,3));
-        Button send = button(composer, "Enviar mensagem", () -> {
-            final String message = draft.getText().toString();
-            call(object("action", "send", "group", group, "text", message), ignored -> {
-                if (draft.getText().toString().equals(message)) draft.setText("");
-                ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(draft.getWindowToken(), 0);
-                refresh();
-            });
-        });
-        send.setText("Enviar");
-        LinearLayout footer = new LinearLayout(this); footer.setOrientation(LinearLayout.HORIZONTAL); page.addView(footer);
-        button(footer, "Compartilhar convite", () -> call(object("action", "invite", "group", group), data -> {
-            final String invite = data.optString("invite");
-            new AlertDialog.Builder(this).setTitle("Convite da sala")
-                .setMessage("O convite permite entrar nesta sala. Compartilhe com quem deseja convidar.")
+            refresh();
+        }, () -> button.setEnabled(true));
+    }
+
+    private void showParticipants() {
+        if (!hasCurrentSnapshot()) return;
+        StringBuilder names = new StringBuilder(localName).append(" (você)");
+        JSONArray members = snapshot.optJSONArray("members");
+        String id = snapshot.optJSONObject("local").optString("id");
+        for (int index = 0; index < members.length(); index++) {
+            JSONObject member = members.optJSONObject(index);
+            if (!id.equals(member.optString("id"))) names.append('\n').append(member.optString("name"));
+        }
+        new AlertDialog.Builder(this).setTitle("Participantes").setMessage(names)
+                .setPositiveButton("Fechar", null).show();
+    }
+
+    private void shareInvite() {
+        if (!profileChecked || group == null) return;
+        call(object("action", "invite", "group", group), data -> {
+            String invite = data.optString("invite");
+            new AlertDialog.Builder(this).setTitle("Convite do grupo")
+                .setMessage("Compartilhe com quem você quer convidar para o grupo.")
                 .setPositiveButton("Compartilhar", (dialog, which) -> startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, invite), "Enviar convite")))
                 .setNeutralButton("Copiar convite", (dialog, which) -> {
                     ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Convite Lira", invite));
                     notice("Convite copiado.");
                 }).setNegativeButton("Cancelar", null).show();
-        }));
-        button(footer, "Configurações", this::showSettings);
-        refresh();
-        refreshCall();
+        });
     }
+
 
     private void checkFirstName() {
         call(object("action", "profile"), data -> {
             needsName = !data.optBoolean("name_selected");
             profileChecked = !needsName;
             if (needsName) {
-                if (screen != 2) showFirstName();
+                if (screen != FIRST_NAME) showFirstName();
             } else {
-                if (screen == 2) showChat();
+                if (screen == FIRST_NAME) showBrowser();
                 refresh();
             }
         }, () -> {
@@ -249,7 +529,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showFirstName() {
-        screen = 2; main.removeCallbacks(poll);
+        setScreen(FIRST_NAME); main.removeCallbacks(poll);
         layout("Seu nome no Lira", true);
         text(page, "Como você quer ser chamado?", 24);
         text(page, "Escolha o nome que as pessoas verão nas salas e chamadas.", 14);
@@ -257,84 +537,126 @@ public final class MainActivity extends Activity {
         button(page, "Continuar", () -> call(object("action", "save_name", "name", name.getText().toString()), ignored -> {
             needsName = false; profileChecked = true;
             ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(name.getWindowToken(), 0);
-            showChat(); refresh();
+            showBrowser();
         }));
     }
 
     private void renderSnapshot(JSONObject data) {
         if (data == null) return;
-        group = data.optString("room", group);
-        JSONArray list = data.optJSONArray("groups");
-        if (list != null && !list.toString().equals(renderedRooms)) {
-            currentRooms = list; renderedRooms = list.toString(); selecting = true;
-            String[] names = new String[list.length()]; int chosen = 0;
-            for (int index = 0; index < list.length(); index++) {
-                names[index] = list.optJSONObject(index).optString("name");
-                if (list.optJSONObject(index).optString("code").equals(group)) chosen = index;
-            }
-            rooms.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, names) {
-                private View themed(View view) { if(view instanceof TextView){style.text((TextView)view,false);((TextView)view).setTextSize(12);view.setBackgroundColor(LiraStyle.SURFACE);}return view; }
-                @Override public View getView(int position, View recycled, android.view.ViewGroup parent){return themed(super.getView(position,recycled,parent));}
-                @Override public View getDropDownView(int position, View recycled, android.view.ViewGroup parent){return themed(super.getDropDownView(position,recycled,parent));}
-            });
-            rooms.setSelection(chosen, false);
-            rooms.post(() -> selecting = false);
-        }
-        for (int index = 0; index < currentRooms.length(); index++) if (currentRooms.optJSONObject(index).optString("code").equals(group)) {
-            roomTitle.setText(currentRooms.optJSONObject(index).optString("name"));
-            if (rooms.getSelectedItemPosition() != index) { selecting = true; rooms.setSelection(index, false); rooms.post(() -> selecting = false); }
-        }
-        status.setText(data.optString("internet_status", "Buscando participantes") + " · " + (1 + data.optJSONArray("members").length()) + " participantes");
-        JSONArray members = data.optJSONArray("members");
-        String localId = data.optJSONObject("local").optString("id");
-        StringBuilder names = new StringBuilder("Usuários: ").append(data.optJSONObject("local").optString("name")).append(" (você)");
-        for (int index = 0; members != null && index < members.length(); index++) {
-            JSONObject member = members.optJSONObject(index);
-            if (localId.equals(member.optString("id"))) continue;
-            names.append(" · ");
-            names.append(member.optString("name"));
-        }
-        participants.setText(names.toString());
-        JSONArray messages = data.optJSONArray("messages"); StringBuilder content = new StringBuilder();
-        for (int index = 0; messages != null && index < messages.length(); index++) {
-            JSONObject message = messages.optJSONObject(index);
-            content.append(message.optJSONObject("author").optString("name")).append(": ").append(message.optString("text"));
-            if (message.optBoolean("local_only")) content.append(" · Só neste nó");
-            content.append("\n\n");
-        }
-        String next = content.length() == 0 ? "Ainda sem mensagens" : content.toString();
-        if (!next.equals(renderedMessages)) { history.setText(next); renderedMessages = next; }
+        String actualGroup = data.optString("room");
+        String actualChannel = data.optString("channel");
+        boolean unavailable = screen == CHAT && (!Objects.equals(group, actualGroup) || !Objects.equals(channel, actualChannel));
+        if (unavailable) { rememberDraft(); draft = null; }
+        snapshot = data;
+        group = actualGroup;
+        channel = actualChannel;
+        groups = data.optJSONArray("groups");
+        localName = data.optJSONObject("local").optString("name");
+        if (unavailable) showBrowser();
+        else if (screen == BROWSER) { renderGroups(); renderChannels(); }
+        else if (screen == CHAT) renderChat();
     }
 
-    private void createRoom() {
+    private String connectionLabel() {
+        int count = 1 + snapshot.optJSONArray("members").length();
+        return snapshot.optString("internet_status", "Buscando participantes") + " · " + count
+                + (count == 1 ? " participante" : " participantes");
+    }
+
+    private void renderChat() {
+        channelTitle.setText("# " + (channel == null ? "geral" : channel));
+        groupSubtitle.setText(groupName());
+        boolean loaded = hasCurrentSnapshot() && Objects.equals(channel, snapshot.optString("channel"));
+        status.setText(loaded ? connectionLabel() : "Carregando mensagens…");
+        JSONArray messages = loaded ? snapshot.optJSONArray("messages") : null;
+        String key = messages == null ? "" : messages.toString();
+        if (key.equals(renderedMessages)) return;
+        boolean atBottom = renderedMessages == null || !messageScroll.canScrollVertically(1);
+        int offset = messageScroll.getScrollY();
+        renderedMessages = key;
+        history.removeAllViews();
+        if (messages == null || messages.length() == 0) {
+            history.setGravity(Gravity.BOTTOM);
+            ImageView hash = new ImageView(this); hash.setImageDrawable(style.icon(LiraStyle.Icon.HASH, style.accent));
+            hash.setBackground(style.fill(this, LiraStyle.SURFACE, 22));
+            hash.setPadding(dp(10), dp(10), dp(10), dp(10));
+            history.addView(hash, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            text(history, "Ainda sem mensagens", 22).setVisibility(loaded ? View.VISIBLE : View.GONE);
+            TextView hint = text(history, loaded ? "Dê um oi para começar a conversa nesta sala." : "Buscando mensagens desta sala…", 12);
+            hint.setTextColor(style.muted);
+            return;
+        }
+        history.setGravity(Gravity.TOP);
+        for (int index = 0; index < messages.length(); index++) {
+            JSONObject message = messages.optJSONObject(index);
+            String author = message.optJSONObject("author").optString("name");
+            LinearLayout entry = row(); entry.setGravity(Gravity.TOP);
+            entry.setPadding(0, dp(7), 0, dp(7));
+            entry.addView(avatar(author, 36));
+            LinearLayout content = column();
+            LinearLayout.LayoutParams contentLayout = new LinearLayout.LayoutParams(0, -2, 1);
+            contentLayout.setMarginStart(dp(10)); entry.addView(content, contentLayout);
+            TextView name = label(author, 13, false, style.accent);
+            name.setTypeface(style.body, android.graphics.Typeface.BOLD); content.addView(name);
+            String body = message.optString("text");
+            JSONObject attachment = message.optJSONObject("attachment");
+            if (attachment != null) body = body.isEmpty() ? attachment.optString("name") : body + "\n" + attachment.optString("name");
+            TextView text = label(body, 14, false, style.ink);
+            text.setLineSpacing(dp(3), 1); text.setTextIsSelectable(true);
+            text.setPadding(0, dp(3), 0, 0); content.addView(text);
+            if (message.optBoolean("local_only")) content.addView(label("Só neste nó", 10, false, style.muted));
+            history.addView(entry, new LinearLayout.LayoutParams(-1, -2));
+        }
+        ScrollView scroll = messageScroll;
+        LinearLayout content = history;
+        scroll.post(() -> scroll.scrollTo(0, atBottom ? content.getHeight() : offset));
+    }
+
+
+    private void createGroup() {
+        if (!profileChecked) return;
         LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(20), dp(8), dp(20), dp(8));
-        EditText name = input(form, "Nome da sala", 64, false);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Criar sala").setView(form)
+        EditText name = input(form, "Nome do grupo", 64, false);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Criar grupo").setView(form)
             .setPositiveButton("Criar", null).setNegativeButton("Cancelar", null).create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view ->
-            call(object("action", "create", "name", name.getText().toString()), data -> { group = data.optString("group"); dialog.dismiss(); refresh(); })));
+            call(object("action", "create", "name", name.getText().toString()), data -> { dialog.dismiss(); selectGroup(data.optString("group")); })));
         dialog.show();
     }
-    private void joinRoom() {
+    private void createChannel() {
+        if (!profileChecked || group == null || !hasCurrentSnapshot()) return;
+        String currentGroup = group;
+        LinearLayout form = column(); form.setPadding(dp(20), dp(8), dp(20), dp(8));
+        EditText name = input(form, "Nome da sala", 32, false);
+        text(form, "Use letras minúsculas, números ou hífens.", 12);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Criar sala").setView(form)
+                .setPositiveButton("Criar", null).setNegativeButton("Cancelar", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view ->
+                call(object("action", "add_channel", "group", currentGroup, "name", name.getText().toString()), data -> {
+                    dialog.dismiss(); refresh();
+                })));
+        dialog.show();
+    }
+    private void joinGroup() {
         LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(20), dp(8), dp(20), dp(8));
         EditText invite = input(form, "Link de convite", 34000, true); invite.setMaxLines(5);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Entrar com convite").setView(form)
             .setPositiveButton("Entrar", null).setNegativeButton("Cancelar", null).create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view ->
-            call(object("action", "join", "invite", invite.getText().toString()), data -> { group = data.optString("group"); dialog.dismiss(); refresh(); })));
+            call(object("action", "join", "invite", invite.getText().toString()), data -> { dialog.dismiss(); selectGroup(data.optString("group")); })));
         dialog.show();
     }
 
     private void showSettings() {
-        screen = 1; layout("Configurações", true);
-        button(page, "Voltar ao chat", this::showChat);
+        setScreen(SETTINGS); layout("Configurações", true);
+        button(page, "Voltar aos grupos", this::showBrowser);
         text(page,"Aparência",20);
         LinearLayout themes = new LinearLayout(this); themes.setOrientation(LinearLayout.HORIZONTAL); page.addView(themes);
         String[] themeNames = {"Noite","Dia","Natureza"};
         for(int index=0;index<themeNames.length;index++) { final int chosen=index; Button theme=button(themes,themeNames[index],()-> {getSharedPreferences("appearance",MODE_PRIVATE).edit().putInt("theme",chosen).apply();style=new LiraStyle(this);showSettings();});if(index==style.index)theme.setText("✓ "+themeNames[index]); }
-        identity = text(page, "Perfil", 18);
+        text(page, "Perfil", 18);
         EditText name = input(page, "Seu nome", 24, false);
-        call(object("action", "profile"), data -> { if (screen == 1) name.setText(data.optString("name")); });
+        call(object("action", "profile"), data -> { if (screen == SETTINGS) name.setText(data.optString("name")); });
         button(page, "Salvar nome", () -> call(object("action", "save_name", "name", name.getText().toString()), ignored -> notice("Nome salvo.")));
         CheckBox background = new CheckBox(this); background.setText("Receber chamadas com o app fechado"); background.setTextColor(Color.WHITE);
         background.setTypeface(style.body); background.setTextColor(style.ink); background.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
@@ -353,7 +675,7 @@ public final class MainActivity extends Activity {
         catalogSummary = text(page, "Carregando catálogos…", 13);
         sourceList = new LinearLayout(this); sourceList.setOrientation(LinearLayout.VERTICAL); page.addView(sourceList);
         call(object("action", "catalogs"), data -> {
-            if (screen != 1) return;
+            if (screen != SETTINGS) return;
             catalogConfig = data.optJSONObject("config"); renderSources(); updateCatalogSummary(data);
             button(page, "Ver nós conhecidos", () -> call(object("action", "catalogs"), view -> {
                 StringBuilder description = new StringBuilder(); JSONArray nodes = view.optJSONArray("nodes");
@@ -382,15 +704,15 @@ public final class MainActivity extends Activity {
             button(page, "Consultar catálogos agora", () -> call(object("action", "sync"), ignored -> notice("Consulta solicitada.")));
             button(page, "Licenças de código aberto", this::showLicenses);
             text(page, "O serviço mantém as chamadas disponíveis com a tela fechada. Forçar parada interrompe a recepção até abrir o aplicativo novamente.", 13);
-            button(page, "Sair desta sala", () -> new AlertDialog.Builder(this).setTitle("Sair da sala?")
+            button(page, "Sair deste grupo", () -> new AlertDialog.Builder(this).setTitle("Sair do grupo?")
                 .setMessage("Você precisará de um convite para entrar novamente.").setNegativeButton("Cancelar", null)
-                .setPositiveButton("Sair", (dialog, which) -> call(object("action", "leave", "group", group), ignored -> { group = null; showChat(); })).show());
+                .setPositiveButton("Sair", (dialog, which) -> call(object("action", "leave", "group", group), ignored -> { group = null; channel = null; snapshot = null; showBrowser(); })).show());
         });
         refresh();
     }
     private boolean audioFixture() { return !BackgroundCallsService.fixtureCatalog(this, getIntent()).isEmpty(); }
     private void joinCall() {
-        if(group == null)return;
+        if(!profileChecked || group == null || !hasCurrentSnapshot())return;
         pendingCall = group;
         if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 3); return;
@@ -432,15 +754,16 @@ public final class MainActivity extends Activity {
         call(object("action","microphone","enabled",enabled),data -> {CallAudio.microphone(enabled);renderCall(data);});
     }
     private void refreshCall() {
-        if(!ready || screen!=0)return;
+        if(!ready || screen!=CHAT)return;
         String failure=CallAudio.takeFailure(); if(failure!=null)notice(failure);
         call(object("action","call_state"),this::renderCall);
     }
     private void renderCall(JSONObject data) {
         callState=data;
-        if(screen!=0 || data==null || callStatus==null)return;
+        if(screen!=CHAT || data==null || callStatus==null)return;
         boolean joined=data.optBoolean("active");
         joinCall.setVisibility(joined ? View.GONE : View.VISIBLE);
+        callStatus.setVisibility(joined ? View.VISIBLE : View.GONE);
         leaveCall.setVisibility(joined ? View.VISIBLE : View.GONE);
         micButton.setVisibility(joined ? View.VISIBLE : View.GONE);muteButton.setVisibility(joined ? View.VISIBLE : View.GONE);
         micButton.setText(data.optBoolean("microphone") ? "Silenciar microfone" : "Ativar microfone");micButton.setContentDescription(micButton.getText());
@@ -465,7 +788,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void saveCatalogs() {
-        call(object("action", "configure", "config", catalogConfig), ignored -> { notice("Configurações salvas."); refresh(); }, () -> call(object("action", "catalogs"), data -> { if (screen == 1) { catalogConfig = data.optJSONObject("config"); renderSources(); } }));
+        call(object("action", "configure", "config", catalogConfig), ignored -> { notice("Configurações salvas."); refresh(); }, () -> call(object("action", "catalogs"), data -> { if (screen == SETTINGS) { catalogConfig = data.optJSONObject("config"); renderSources(); } }));
     }
     private void updateCatalogSummary(JSONObject data) {
         if (data == null || catalogSummary == null) return;

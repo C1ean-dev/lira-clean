@@ -82,6 +82,25 @@ function Initialize-ReleaseCompiler([string]$Cache,[switch]$Install){
     if(!$env:WindowsSdkDir -or !$env:VCToolsRedistDir -or !(Find-ReleaseFile 'cl.exe' @())){throw 'O Visual Studio precisa do Windows SDK e das ferramentas C++ x64 com redistribuivel.'}
 }
 
+function Initialize-ReleaseCMake([switch]$Install){
+    $cmakePaths=@((Join-Path $env:ProgramFiles 'CMake/bin/cmake.exe'))
+    $ninjaPaths=@()
+    if($env:VSINSTALLDIR){
+        $bundled=Join-Path $env:VSINSTALLDIR 'Common7/IDE/CommonExtensions/Microsoft/CMake'
+        $cmakePaths=@((Join-Path $bundled 'CMake/bin/cmake.exe'))+$cmakePaths
+        $ninjaPaths+=Join-Path $bundled 'Ninja/ninja.exe'
+    }
+    foreach($tool in @(
+        @{Name='cmake.exe';Package='Kitware.CMake';Paths=$cmakePaths;Check='CMakeVersion'},
+        @{Name='ninja.exe';Package='Ninja-build.Ninja';Paths=$ninjaPaths;Check='NinjaVersion'}
+    )){
+        if($Install -and !(Find-ReleaseFile $tool.Name $tool.Paths)){Install-ReleasePackage $tool.Package}
+        $file=Require-ReleaseTool $tool.Name $tool.Paths
+        $env:Path=(Split-Path -Parent $file)+';'+$env:Path
+        $null=Invoke-ReleaseCommand $tool.Check $file @('--version') $true
+    }
+}
+
 function Initialize-ReleaseRust([string]$Root,[hashtable]$Settings,[string]$Cache,[switch]$Install){
     $localTools=Join-Path $Root 'target/native-validation'
     if($Settings.CargoHome){$env:CARGO_HOME=$Settings.CargoHome}
@@ -228,6 +247,7 @@ function Get-LocalReleaseTools([string]$Root,[hashtable]$Settings,[switch]$Insta
     $env:JAVA_HOME=$javaHome
     $env:Path=(Join-Path $javaHome 'bin')+';'+$env:Path
     Initialize-ReleaseCompiler $cache -Install:$Install
+    Initialize-ReleaseCMake -Install:$Install
     $tools.Cargo=Initialize-ReleaseRust $Root $Settings $cache -Install:$Install
     $tools.Gh=$tools['gh.exe']
     if($Settings.GradleUserHome){$env:GRADLE_USER_HOME=$Settings.GradleUserHome}

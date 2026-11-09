@@ -29,7 +29,8 @@ fim do teste. O publicador exige a aprovação dos dois percursos antes do commi
 
 Em Windows x64, o publicador reaproveita as ferramentas compatíveis que encontra.
 Quando necessário, usa o WinGet para instalar Git, GitHub CLI, Node.js LTS,
-JDK 17, Visual Studio Build Tools com C++ x64 e NSIS. Também prepara Rust e Cargo,
+JDK 17, Visual Studio Build Tools com C++ x64, CMake, Ninja e NSIS. O publicador
+aproveita o CMake e o Ninja incluídos no Visual Studio quando disponíveis. Também prepara Rust e Cargo,
 rustfmt, Clippy, `cargo-ndk 4.1.2`, os destinos Rust para Android, a distribuição do
 Gradle e os componentes do Android SDK. O SDK usa API 35, build-tools 35.0.0,
 NDK 28.2.13676358 e um emulador com a imagem

@@ -1,4 +1,6 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'release-local-core.ps1')
+. (Join-Path $PSScriptRoot 'release-setup.ps1')
 
 $project = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $project 'target'
@@ -28,6 +30,9 @@ function Find-Cargo {
 
 function Build-Native {
     $cargo = Find-Cargo
+    $null = New-Item -ItemType Directory -Path $buildTarget -Force
+    Initialize-ReleaseCompiler $buildTarget
+    Initialize-ReleaseCMake -Install
     if (!$env:CARGO_BUILD_BUILD_DIR) {
         $env:CARGO_BUILD_BUILD_DIR = Join-Path $target 'native-prototype'
     }

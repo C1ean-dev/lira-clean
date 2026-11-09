@@ -11,6 +11,9 @@ $sandbox = Join-Path $testRoot ('lira-launcher-e2e-' + [Guid]::NewGuid().ToStrin
 $savedPath = $env:Path
 $savedLocal = $env:LOCALAPPDATA
 $savedNative = $env:LIRA_TEST_NATIVE
+$savedVs = $env:VSINSTALLDIR
+$savedSdk = $env:WindowsSdkDir
+$savedRedist = $env:VCToolsRedistDir
 $mika = 'Lira Clean Nativo — Mika [--muted]'
 $nara = 'Lira Clean Nativo — Nara [--muted]'
 $bat = Join-Path $sandbox 'abrir-lira-nativo.bat'
@@ -69,7 +72,9 @@ try {
         $null = New-Item -ItemType Directory -Path (Join-Path $sandbox $directory) -Force
     }
     Copy-Item -LiteralPath (Join-Path $root 'abrir-lira-nativo.bat') -Destination $bat
-    Copy-Item -LiteralPath (Join-Path $root 'scripts\Abrir-Lira-Nativo.ps1') -Destination (Join-Path $sandbox 'scripts')
+    foreach ($script in 'Abrir-Lira-Nativo.ps1', 'release-local-core.ps1', 'release-setup.ps1') {
+        Copy-Item -LiteralPath (Join-Path $root "scripts\$script") -Destination (Join-Path $sandbox 'scripts')
+    }
     Copy-Item -LiteralPath (Join-Path $root 'src\native-prototype\Cargo.toml') -Destination (Join-Path $sandbox 'src\native-prototype')
     Copy-Item -LiteralPath (Join-Path $root 'src\native-prototype\assets') -Destination (Join-Path $sandbox 'src\native-prototype') -Recurse
     Set-Content -LiteralPath $stdin -Value ' ' -Encoding Ascii
@@ -77,13 +82,33 @@ try {
     $env:LOCALAPPDATA = Join-Path $sandbox 'Local'
     $env:Path = "$sandbox;$savedPath"
     $env:LIRA_TEST_NATIVE = $Executable
+    $env:VSINSTALLDIR = Join-Path $sandbox 'Visual Studio'
+    $env:WindowsSdkDir = $sandbox
+    $env:VCToolsRedistDir = $sandbox
+    $cmakeRoot = Join-Path $env:VSINSTALLDIR 'Common7\IDE\CommonExtensions\Microsoft\CMake'
+    $null = New-Item -ItemType Directory -Path (Join-Path $cmakeRoot 'CMake\bin'), (Join-Path $cmakeRoot 'Ninja') -Force
+    Add-Type -OutputAssembly (Join-Path $sandbox 'cl.exe') -OutputType ConsoleApplication -TypeDefinition @'
+public static class BuildToolFixture {
+    public static int Main(string[] args) { return args.Length == 1 && args[0] == "--version" ? 0 : 2; }
+}
+'@
+    Copy-Item -LiteralPath (Join-Path $sandbox 'cl.exe') -Destination (Join-Path $cmakeRoot 'CMake\bin\cmake.exe')
+    Copy-Item -LiteralPath (Join-Path $sandbox 'cl.exe') -Destination (Join-Path $cmakeRoot 'Ninja\ninja.exe')
     Add-Type -OutputAssembly (Join-Path $sandbox 'cargo.exe') -OutputType ConsoleApplication -TypeDefinition @'
 using System;
 using System.IO;
+using System.Linq;
 
 public static class CargoFixture {
     public static int Main(string[] args) {
         var root = AppDomain.CurrentDomain.BaseDirectory;
+        var paths = Environment.GetEnvironmentVariable("PATH").Split(Path.PathSeparator);
+        var cmakeRoot = Path.Combine(root, "Visual Studio", "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake");
+        if (!paths.Contains(Path.Combine(cmakeRoot, "CMake", "bin"), StringComparer.OrdinalIgnoreCase) ||
+            !paths.Contains(Path.Combine(cmakeRoot, "Ninja"), StringComparer.OrdinalIgnoreCase)) {
+            Console.Error.WriteLine("O Cargo nao recebeu o CMake e o Ninja do Visual Studio.");
+            return 2;
+        }
         var manifest = Path.Combine(root, "src", "native-prototype", "Cargo.toml");
         var target = Path.Combine(root, "target", "native-launcher");
         var expected = new[] {
@@ -180,6 +205,9 @@ public static class CargoFixture {
     $env:Path = $savedPath
     $env:LOCALAPPDATA = $savedLocal
     $env:LIRA_TEST_NATIVE = $savedNative
+    $env:VSINSTALLDIR = $savedVs
+    $env:WindowsSdkDir = $savedSdk
+    $env:VCToolsRedistDir = $savedRedist
     if (Test-Path -LiteralPath $sandbox) {
         $resolved = (Resolve-Path -LiteralPath $sandbox).Path
         if ($resolved.StartsWith($testRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {

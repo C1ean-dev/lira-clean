@@ -66,23 +66,54 @@ struct ActiveCall {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Snapshot { group: Option<String> },
-    Create { name: String },
-    Join { invite: String },
-    Send { group: String, text: String },
-    Invite { group: String },
-    Leave { group: String },
+    Snapshot {
+        group: Option<String>,
+        channel: Option<String>,
+    },
+    Create {
+        name: String,
+    },
+    Join {
+        invite: String,
+    },
+    AddChannel {
+        group: String,
+        name: String,
+    },
+    Send {
+        group: String,
+        channel: Option<String>,
+        text: String,
+    },
+    Invite {
+        group: String,
+    },
+    Leave {
+        group: String,
+    },
     Profile,
-    SaveName { name: String },
+    SaveName {
+        name: String,
+    },
     Catalogs,
     CallAlerts,
-    StartCall { group: String },
-    EndCall { group: String },
+    StartCall {
+        group: String,
+    },
+    EndCall {
+        group: String,
+    },
     StopAudioCall,
     CallState,
-    Microphone { enabled: bool },
-    OutputMuted { muted: bool },
-    Configure { config: directory::Config },
+    Microphone {
+        enabled: bool,
+    },
+    OutputMuted {
+        muted: bool,
+    },
+    Configure {
+        config: directory::Config,
+    },
     Sync,
 }
 
@@ -322,17 +353,9 @@ impl MobileCore {
 
     async fn execute(&self, request: Request) -> Result<Value> {
         match request {
-            Request::Snapshot { group } => serde_json::to_value(
-                self.ask(|reply| {
-                    Command::Snapshot(
-                        Conversation {
-                            group,
-                            channel: None,
-                        },
-                        reply,
-                    )
-                })
-                .await?,
+            Request::Snapshot { group, channel } => serde_json::to_value(
+                self.ask(|reply| Command::Snapshot(Conversation { group, channel }, reply))
+                    .await?,
             )
             .map_err(|_| "Resposta inválida.".into()),
             Request::Create { name } => {
@@ -351,13 +374,24 @@ impl MobileCore {
                     .map_err(room_error)?;
                 Ok(json!({"group":group}))
             }
-            Request::Send { group, text } => {
+            Request::AddChannel { group, name } => {
+                let channel = wire::channel_code(name.trim()).map_err(str::to_owned)?;
+                self.ask(|reply| Command::AddChannel(group, channel, reply))
+                    .await?
+                    .map_err(room_error)?;
+                Ok(Value::Null)
+            }
+            Request::Send {
+                group,
+                channel,
+                text,
+            } => {
                 let text = wire::chat_text(&text).map_err(str::to_owned)?;
                 self.ask(|reply| {
                     Command::Send(
                         Conversation {
                             group: Some(group),
-                            channel: None,
+                            channel,
                         },
                         wire::Content::text(text),
                         reply,

@@ -9,11 +9,14 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.graphics.Rect;
+import android.graphics.Bitmap;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import org.json.*;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,9 +32,10 @@ public final class LiraJourney extends Instrumentation {
         try {
             waitNetwork();
             if ("true".equals(arguments.getString("restore"))) {
-                launch(); waitText("Ainda sem mensagens"); tap("Configurações");
-                waitText("Mika Android"); tap("Voltar ao chat"); tap("Salas");
-                waitText("Minha sala Android"); waitText("Sala Android E2E");
+                launch(); waitText("Abrir sala geral"); tap("Configurações");
+                waitText("Mika Android"); tap("Voltar aos grupos");
+                waitText("Grupo Minha sala Android"); waitText("Grupo Sala Android E2E");
+                tap("Grupo Minha sala Android"); tap("Abrir sala geral"); waitText("Ainda sem mensagens");
                 report.putString("stream", "Android: perfil e salas restaurados após reiniciar o processo.\n");
                 finish(ActivityResult.OK, report); return;
             }
@@ -54,18 +58,25 @@ public final class LiraJourney extends Instrumentation {
             set("Seu nome", "   "); tap("Continuar"); SystemClock.sleep(400);
             waitText("Como você quer ser chamado?");
             set("Seu nome", "Mika Android"); tap("Continuar");
-            waitText("Ainda sem mensagens");
+            waitText("Abrir sala geral");
             tap("Configurações"); waitText("Mika Android");
             tap("Natureza"); waitText("Aparência");
             if(getTargetContext().getSharedPreferences("appearance",0).getInt("theme",0)!=2)throw new AssertionError("O tema Natureza não persistiu.");
             tap("Noite"); waitText("Aparência");
             waitText("Nós no catálogo local: 1"); waitText("A sincronização é automática quando o catálogo muda.");
-            tap("Voltar ao chat"); tap("Criar sala"); set("Nome da sala", "Minha sala Android"); tap("Criar");
-            waitGone("Nome da sala"); waitText("Minha sala Android"); tap("Compartilhar convite"); tap("Copiar convite");
+            tap("Voltar aos grupos"); tap("Criar grupo"); set("Nome do grupo", "Minha sala Android"); tap("Criar");
+            waitGone("Nome do grupo"); waitText("Minha sala Android"); waitText("Abrir sala geral");
+            tap("Criar sala"); set("Nome da sala", "ideias"); tap("Criar"); waitGone("Nome da sala");
+            tap("Abrir sala ideias"); waitText("# ideias"); waitText("Ainda sem mensagens");
+            set("Mensagem", "Mensagem só em ideias"); tap("Enviar mensagem"); waitText("Mensagem só em ideias");
+            tap("Voltar às salas"); tap("Compartilhar convite"); tap("Copiar convite");
             tap("Entrar com convite"); set("Link de convite", invite); tap("Entrar");
             waitGone("Link de convite"); waitText("Sala Android E2E"); waitText("Conectado via relay");
+            waitGone("Abrir sala ideias");
+            tap("Participantes");
             waitText("Mika Android (você)");
             waitText("Computador E2E");
+            tap("Fechar"); tap("Abrir sala geral"); waitText("# geral"); waitText("Ainda sem mensagens");
             long membersDeadline = SystemClock.uptimeMillis() + 20000;
             boolean memberVisible = false;
             do {
@@ -87,6 +98,35 @@ public final class LiraJourney extends Instrumentation {
             if (!received) throw new AssertionError("O participante Rust não recebeu a mensagem Android.");
             peer(new JSONObject().put("action", "send").put("group", group).put("text", "Resposta do Rust no computador"));
             waitText("Resposta do Rust no computador");
+            tap("Voltar às salas"); tap("Criar sala"); set("Nome da sala", "projetos"); tap("Criar");
+            waitGone("Nome da sala"); waitText("Abrir sala projetos"); capture("grupos");
+            tap("Abrir sala projetos"); waitText("# projetos"); waitText("Ainda sem mensagens");
+            deadline = SystemClock.uptimeMillis() + 20000;
+            boolean channelAnnounced = false;
+            while (SystemClock.uptimeMillis() < deadline) {
+                JSONObject view = peer(new JSONObject().put("action", "snapshot").put("group", group).put("channel", "projetos"));
+                if ("projetos".equals(view.optString("channel"))) { channelAnnounced = true; break; }
+                SystemClock.sleep(200);
+            }
+            if (!channelAnnounced) throw new AssertionError("A sala criada no Android não apareceu no participante Rust.");
+            peer(new JSONObject().put("action", "send").put("group", group).put("channel", "projetos").put("text", "Mensagem do Rust em projetos"));
+            waitText("Mensagem do Rust em projetos");
+            set("Mensagem", "Resposta Android em projetos"); tap("Enviar mensagem"); waitText("Resposta Android em projetos");
+            deadline = SystemClock.uptimeMillis() + 20000;
+            boolean receivedInChannel = false;
+            while (SystemClock.uptimeMillis() < deadline) {
+                JSONObject view = peer(new JSONObject().put("action", "snapshot").put("group", group).put("channel", "projetos"));
+                if (view.getJSONArray("messages").toString().contains("Resposta Android em projetos")) { receivedInChannel = true; break; }
+                SystemClock.sleep(200);
+            }
+            if (!receivedInChannel) throw new AssertionError("O participante Rust não recebeu a mensagem na sala projetos.");
+            waitGone("Resposta do Rust no computador"); capture("conversa");
+            getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            waitText("Abrir sala projetos");
+            tap("Abrir sala geral"); waitText("Resposta do Rust no computador"); waitGone("Mensagem do Rust em projetos");
+            tap("Voltar às salas"); tap("Grupo Minha sala Android");
+            waitText("Abrir sala ideias"); waitGone("Abrir sala projetos");
+            tap("Abrir sala ideias"); waitText("Mensagem só em ideias"); waitGone("Resposta Android em projetos");
             stage("Fechar a tela e remover dos recentes");
             runOnMainSync(() -> activity.finishAndRemoveTask());
             SystemClock.sleep(1000);
@@ -125,12 +165,19 @@ public final class LiraJourney extends Instrumentation {
             peer(new JSONObject().put("action", "end_call").put("group", group));
             SystemClock.sleep(2500);
             if (callCount() != 0) throw new AssertionError("O aviso de chamada encerrada permaneceu ativo.");
-            report.putString("stream", "Android [--muted]: perfil, salas, chat por relay, aviso com tela fechada, entrada e saída da chamada, voz nos dois sentidos antes da saída silenciada e controles de microfone passaram.\n");
+            report.putString("stream", "Android [--muted]: perfil, navegação entre grupos, mensagens isoladas por sala, chat por relay, aviso com tela fechada, chamadas e voz nos dois sentidos antes da saída silenciada passaram.\n");
             finish(ActivityResult.OK, report);
         } catch (Throwable failure) {
             report.putString("stream", "FAIL: " + failure + "\nUI: " + dump() + "\n");
             finish(ActivityResult.FAIL, report);
         }
+    }
+    private void capture(String name) throws Exception {
+        Bitmap screenshot = getUiAutomation().takeScreenshot();
+        if (screenshot == null) return;
+        try (FileOutputStream output = new FileOutputStream(new File(getTargetContext().getCacheDir(), name + ".png"))) {
+            screenshot.compress(Bitmap.CompressFormat.PNG, 100, output);
+        } finally { screenshot.recycle(); }
     }
     private void waitNetwork() {
         stage("Aguardar rede e DNS do emulador");

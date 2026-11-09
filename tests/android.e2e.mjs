@@ -51,6 +51,10 @@ try {
     const result=android('shell','am','instrument','-w','-r','-e','peer_api',`http://127.0.0.1:${apiPort}/api`,'-e','catalog',catalog,'-e','restore',String(restore),'dev.lira.clean.test/dev.lira.clean.LiraJourney')
     writeFileSync(join(data,restore?'restore.txt':'journey.txt'),result)
     if(!result.includes('INSTRUMENTATION_CODE: -1') || result.includes('FAIL:'))throw new Error(result)
+    if(!restore)for(const name of ['grupos','conversa']){
+      const capture=spawnSync(adb,['-s',device,'exec-out','run-as','dev.lira.clean','cat',`cache/${name}.png`],{windowsHide:true,timeout:10000,maxBuffer:4*1024*1024})
+      if(capture.status===0 && capture.stdout.subarray(0,4).toString('hex')==='89504e47')writeFileSync(join(data,`${name}.png`),capture.stdout)
+    }
     console.log(result.trim())
   }
   const log=readFileSync(join(data,'requests.jsonl'),'utf8')

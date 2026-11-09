@@ -65,7 +65,7 @@ test('Publicar Atualizacao installs missing tools and reuses them on the next ru
   appendFileSync(join(directory,'scripts/release-setup.ps1'),'\n'+readFileSync(join(root,'tests/fixtures/release-setup-tools.ps1'),'utf8'))
   const env={...process.env}
   for(const key of Object.keys(env)){
-    if(['PATH','WINDOWSSDKDIR','VCTOOLSREDISTDIR','JAVA_HOME','ANDROID_HOME','ANDROID_SDK_ROOT','RUSTUP_TOOLCHAIN'].includes(key.toUpperCase()))delete env[key]
+    if(['PATH','WINDOWSSDKDIR','VCTOOLSREDISTDIR','VSINSTALLDIR','JAVA_HOME','ANDROID_HOME','ANDROID_SDK_ROOT','RUSTUP_TOOLCHAIN'].includes(key.toUpperCase()))delete env[key]
   }
   const system=join(process.env.SystemRoot,'System32')
   Object.assign(env,{
@@ -90,7 +90,7 @@ test('Publicar Atualizacao installs missing tools and reuses them on the next ru
   assert.equal(prepare.status,0,`${prepare.stdout}\n${prepare.stderr}`)
   assert.match(prepare.stdout,/Ferramentas de publicacao prontas/)
   const steps=readFileSync(log,'utf8')
-  for(const name of ['OpenJS.NodeJS.LTS','Git.Git','GitHub.cli','NSIS.NSIS','EclipseAdoptium.Temurin.17.JDK','Microsoft.VisualStudio.2022.BuildTools','Rust e Cargo','rustfmt','clippy','cargo-ndk','destinos Rust para Android','pacotes do Android SDK']){
+  for(const name of ['OpenJS.NodeJS.LTS','Git.Git','GitHub.cli','NSIS.NSIS','EclipseAdoptium.Temurin.17.JDK','Microsoft.VisualStudio.2022.BuildTools','Kitware.CMake','Ninja-build.Ninja','Rust e Cargo','rustfmt','clippy','cargo-ndk','destinos Rust para Android','pacotes do Android SDK']){
     assert.ok(steps.split(/\r?\n/).includes(`Instalar ${name}`),name)
   }
   assert.ok(existsSync(join(env.CARGO_HOME,'bin/cargo.exe')))
