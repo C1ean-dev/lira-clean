@@ -84,7 +84,13 @@ pub fn show<R>(
             None
         })
         .at_position(position)
-        .show(content);
+        .show(|ui| {
+            ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                node.set_role(egui::accesskit::Role::Menu);
+                node.set_label("Menu de contexto");
+            });
+            content(ui)
+        });
 }
 
 pub fn menu<R>(ui: &egui::Ui, response: &egui::Response, content: impl FnOnce(&mut egui::Ui) -> R) {
@@ -154,6 +160,17 @@ pub fn edit(
     value: &mut String,
     multiline: bool,
     configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+) -> egui::Response {
+    edit_with_clipboard(ui, name, value, multiline, configure, clipboard_text)
+}
+
+fn edit_with_clipboard(
+    ui: &mut egui::Ui,
+    name: &str,
+    value: &mut String,
+    multiline: bool,
+    configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
+    read_clipboard: impl FnOnce() -> Option<String>,
 ) -> egui::Response {
     use egui::accesskit::{Action, ActionData};
     let id = ui.make_persistent_id(name);
@@ -332,7 +349,7 @@ pub fn edit(
                 .copy_text(spelling::slice(value, selected.clone()).to_owned());
             close(ui);
         }
-        let clipboard = clipboard_text();
+        let clipboard = read_clipboard();
         if ui
             .add_enabled(clipboard.is_some(), egui::Button::new("Colar"))
             .clicked()
@@ -411,6 +428,91 @@ pub fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_context_can_reopen_after_paste_select_unicode_and_cut_without_os_clipboard() {
+        use egui::accesskit::{Action, ActionRequest, NodeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut value = String::new();
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        edit_with_clipboard(
+                            ui,
+                            "Texto",
+                            &mut value,
+                            false,
+                            |edit| edit.desired_width(500.0),
+                            || Some("Olá, você".into()),
+                        );
+                    });
+                },
+            )
+        };
+        let node = |output: &egui::FullOutput, label: &str| -> NodeId {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) && !node.is_disabled())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Enabled control absent: {label}; tree: {:?}",
+                        output
+                            .platform_output
+                            .accesskit_update
+                            .as_ref()
+                            .unwrap()
+                            .nodes
+                            .iter()
+                            .map(|(_, node)| (node.label(), node.is_disabled()))
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .0
+        };
+        let invoke = |target, action| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: target,
+                data: None,
+            })
+        };
+        let output = frame(vec![]);
+        let editor = node(&output, "Texto");
+        let _ = frame(vec![invoke(editor, Action::ShowContextMenu)]);
+        let output = frame(vec![]);
+        let _ = node(&output, "Menu de contexto");
+        let paste = node(&output, "Colar");
+        let _ = frame(vec![invoke(paste, Action::Click)]);
+        let _ = frame(vec![invoke(editor, Action::ShowContextMenu)]);
+        let output = frame(vec![]);
+        let select = node(&output, "Selecionar tudo");
+        let _ = frame(vec![invoke(select, Action::Click)]);
+        let _ = frame(vec![invoke(editor, Action::ShowContextMenu)]);
+        let output = frame(vec![]);
+        let cut = node(&output, "Recortar");
+        let output = frame(vec![invoke(cut, Action::Click)]);
+        assert!(output.platform_output.commands.iter().any(
+            |command| matches!(command, egui::OutputCommand::CopyText(text) if text == "Olá, você")
+        ));
+        drop(frame);
+        assert!(value.is_empty());
+    }
     #[test]
     fn focused_components_open_context_actions_with_f10() {
         let ctx = egui::Context::default();

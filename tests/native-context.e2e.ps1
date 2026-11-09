@@ -13,17 +13,24 @@ public static class ContextInput {
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref Point point);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     // Target only the test window. Never move the cursor or inject global input.
     public static void RightClick(IntPtr window, int x, int y) {
-        var point = new Point { X = x, Y = y };
-        ScreenToClient(window, ref point);
-        var position = new IntPtr((point.Y << 16) | (point.X & 0xffff));
-        // winit ignores identical move coordinates after WM_MOUSELEAVE. Use two
-        // window-local positions to refresh its cached pointer, without OS input.
-        PostMessage(window, 0x200, IntPtr.Zero, new IntPtr((point.Y << 16) | ((point.X - 1) & 0xffff)));
-        PostMessage(window, 0x200, IntPtr.Zero, position);
-        PostMessage(window, 0x204, new IntPtr(2), position);
-        PostMessage(window, 0x205, IntPtr.Zero, position);
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            var point = new Point { X = x, Y = y };
+            if (!ScreenToClient(window, ref point)) throw new InvalidOperationException("Target window unavailable");
+            var position = new IntPtr((point.Y << 16) | (point.X & 0xffff));
+            // Refresh winit's pointer after WM_MOUSELEAVE, without OS input.
+            if (!PostMessage(window, 0x200, IntPtr.Zero, new IntPtr((point.Y << 16) | ((point.X - 1) & 0xffff)))
+                || !PostMessage(window, 0x200, IntPtr.Zero, position)
+                || !PostMessage(window, 0x204, new IntPtr(2), position)
+                || !PostMessage(window, 0x205, IntPtr.Zero, position)) {
+                throw new InvalidOperationException("Context-menu input was not delivered");
+            }
+        } finally {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
     }
 }
 '@
@@ -49,10 +56,16 @@ function Editor([string]$Name) {
     $condition = [Windows.Automation.AndCondition]::new(
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name),
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit))
-    $window = Find-Named $desktop $children $title
-    $element = $window.FindFirst($descendants, $condition)
-    if (!$element) { throw "[--muted] Campo '$Name' ausente." }
-    return $element
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        $window = Find-Named $desktop $children $title
+        if ($window) {
+            $element = $window.FindFirst($descendants, $condition)
+            if ($element) { return $element }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "[--muted] Campo '$Name' ausente."
 }
 function Set-Field([string]$Name, [string]$Text) {
     $element = Editor $Name
@@ -71,25 +84,46 @@ function Assert-Text([string]$Name, [string]$Text) {
 }
 function Open-Context([string]$Name, [switch]$Field) {
     Write-Output "[--muted] Abrindo contexto: $Name."
-    $element = if ($Field) { Editor $Name } else { Wait-Control $title $Name }
-    $window = Find-Named $desktop $children $title
-    $handle = [IntPtr]$window.Current.NativeWindowHandle
-    $rect = $element.Current.BoundingRectangle
-    [ContextInput]::RightClick($handle, [int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
-    Start-Sleep -Milliseconds 180
+    $script:contextTarget = [pscustomobject]@{ Name = $Name; Field = [bool]$Field }
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $element = if ($Field) { Editor $Name } else { Wait-Control $title $Name }
+        $window = Find-Named $desktop $children $title
+        if (!$window) { Start-Sleep -Milliseconds 100; continue }
+        $handle = [IntPtr]$window.Current.NativeWindowHandle
+        $rect = $element.Current.BoundingRectangle
+        [ContextInput]::RightClick($handle, [int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+        $deadline = [DateTime]::UtcNow.AddSeconds(1)
+        do {
+            if (Find-Named (Find-Named $desktop $children $title) $descendants 'Menu de contexto') { return }
+            Start-Sleep -Milliseconds 80
+        } while ([DateTime]::UtcNow -lt $deadline)
+    }
+    throw "[--muted] O menu de contexto de '$Name' não abriu após o clique direito."
 }
-function Menu-Click([string]$Name) {
+function Menu-Click([string]$Name, [double]$TimeoutSeconds = 6) {
     Write-Output "[--muted] Menu > $Name"
-    $deadline = [DateTime]::UtcNow.AddSeconds(6)
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $missingSince = $null
     do {
         $window = Find-Named $desktop $children $title
+        if (!$window) { Start-Sleep -Milliseconds 100; continue }
+        if (!(Find-Named $window $descendants 'Menu de contexto')) {
+            if (!$missingSince) { $missingSince = [DateTime]::UtcNow }
+            if (([DateTime]::UtcNow - $missingSince).TotalMilliseconds -ge 300 -and $script:contextTarget) {
+                Open-Context $script:contextTarget.Name -Field:$script:contextTarget.Field
+                $missingSince = $null
+            }
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        $missingSince = $null
         $items = $window.FindAll($descendants, [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name))
         for ($index = $items.Count - 1; $index -ge 0; $index--) {
             $item = $items.Item($index)
             $invoke = $null
             if ($item.Current.IsEnabled -and $item.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
                 $invoke.Invoke()
-                Start-Sleep -Milliseconds 180
+                Wait-Absent $title 'Menu de contexto'
                 return
             }
         }
