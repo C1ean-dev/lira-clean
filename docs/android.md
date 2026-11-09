@@ -47,8 +47,14 @@ para transmitir. O áudio pode continuar com a tela fechada enquanto a chamada
 estiver ativa. Sair da chamada libera os dispositivos e restaura o modo de áudio.
 O Android aplica as restrições de permissão e foco de áudio do sistema. A saída
 inicial usa o modo de comunicação do aparelho, incluindo fones conectados.
-Arquivos, câmera, transmissão de tela e chamadas privadas Android ficam fora
-desta versão. Ao entrar em um grupo, o Android recebe o histórico que os outros
+O Android pode assistir às telas compartilhadas pelos participantes da chamada,
+com vídeo JPEG e áudio da fonte recebidos pelo mesmo núcleo Rust do desktop.
+O botão **i** no canto superior esquerdo mostra a resolução decodificada, FPS e
+bitrate de vídeo recebidos no último segundo, codec e estado de reconexão.
+Parar a transmissão, trocar a fonte ou sair da chamada limpa a imagem e as
+estatísticas; quadros de uma decodificação anterior são descartados.
+Arquivos, câmera, iniciar uma transmissão de tela e chamadas privadas Android
+ficam fora desta versão. Ao entrar em um grupo, o Android recebe o histórico que os outros
 participantes atualizados ainda têm em memória, com até 100 mensagens por sala
 em cada nó.
 
@@ -106,8 +112,11 @@ processo e confirma o perfil e as salas restaurados. Fecha a tela e remove a
 tarefa dos recentes, inicia uma chamada real pelo participante Rust, verifica
 o aviso sem duplicação e abre a sala tocando na notificação. Entra na chamada,
 mede áudio sintético nos dois sentidos antes da saída física silenciada, testa
-mute e saída da chamada. O modo de teste não abre o microfone nem o alto-falante
-do emulador. Também troca e restaura o tema pela interface. Todos os serviços
+mute e saída da chamada. Recebe vídeo e áudio de uma fonte sintética no computador,
+verifica as dimensões e as taxas recebidas no painel **i**, para a transmissão,
+troca a fonte e sai e volta à chamada com o vídeo ainda ativo. O modo de teste
+não abre o microfone nem o alto-falante do emulador. Também troca e restaura o
+tema pela interface. Todos os serviços
 de teste são locais e só seus próprios processos são encerrados.
 
 `ADB`, `LIRA_P2P_NODE`, `LIRA_ANDROID_PEER` e `LIRA_ANDROID_APK` permitem escolher

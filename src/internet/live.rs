@@ -464,7 +464,7 @@ impl Hub {
                     let ticket: Option<Ticket> = tokio::time::timeout(Duration::from_secs(5), read_json(&mut socket)).await.map_err(|_| invalid())??;
                     let ticket = match ticket {
                         Some(ticket) => ticket,
-                        None => { failed = None; callback(Vec::new()); return Err::<(), io::Error>(invalid()); }
+                        None => { failed = None; return Err::<(), io::Error>(invalid()); }
                     };
                     let signed = ticket.hops.last().ok_or_else(invalid)?;
                     let hop: Hop = serde_json::from_slice(&signed.body).map_err(|_| invalid())?;
@@ -515,6 +515,9 @@ impl Hub {
                     }
                 };
                 tokio::select! { _ = run => {}, _ = cancel.changed() => break }
+                // Consumers must also see transport loss, not just a source
+                // refusing a route. A received frame clears this waiting state.
+                callback(Vec::new());
                 tokio::select! { _ = tokio::time::sleep(Duration::from_millis(500)) => {}, _ = cancel.changed() => break }
             }
         });
@@ -743,6 +746,44 @@ fn invalid() -> io::Error {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[tokio::test]
+    async fn transport_failure_notifies_the_viewer_and_cancellation_stops_retries() {
+        let behaviour = libp2p_stream::Behaviour::new();
+        let hub = Hub::new(
+            &tokio::runtime::Handle::current(),
+            Keypair::generate_ed25519(),
+            behaviour.new_control(),
+            false,
+        )
+        .unwrap();
+        // Without a stream provider the dial cannot complete. Once the normal
+        // transport deadline expires, the viewer must be told to reconnect.
+        drop(behaviour);
+        let (notice, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let stop = hub.subscribe(
+            &tokio::runtime::Handle::current(),
+            PeerId::random(),
+            "a".repeat(32),
+            3,
+            Invite::create("Reconexão da tela").unwrap(),
+            Arc::new(move |bytes| {
+                let _ = notice.send(bytes);
+            }),
+        );
+        let packet = tokio::time::timeout(STREAM_IDLE + Duration::from_secs(2), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(packet.is_empty());
+        stop.send_replace(true);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn slow_video_child_is_shed_without_closing_the_remaining_child() {

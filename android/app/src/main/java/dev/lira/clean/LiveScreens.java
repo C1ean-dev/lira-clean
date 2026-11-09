@@ -25,6 +25,7 @@ final class LiveScreens {
     private final Map<String, JSONObject> sources = new LinkedHashMap<>();
     private String selected;
     private int width, height;
+    private long generation;
 
     LiveScreens(Activity activity, LiraStyle style, LinearLayout parent) {
         this.activity = activity;
@@ -77,6 +78,7 @@ final class LiveScreens {
     }
 
     String selected() { return selected; }
+    long generation() { return generation; }
 
     void render(JSONArray peers) {
         sources.clear();
@@ -115,14 +117,22 @@ final class LiveScreens {
     }
 
     private void clearFrame() {
+        generation++;
         width = height = 0;
         image.setImageDrawable(null);
         image.setContentDescription(null);
         waiting.setVisibility(View.VISIBLE);
+        stats.setText("");
         stats.setVisibility(View.GONE);
     }
 
-    void show(Bitmap bitmap) {
+    void show(Bitmap bitmap, long requestedGeneration) {
+        // A decode may finish after stopping, switching source or leaving this
+        // view, including a stop/start from the same peer. Never revive it.
+        if (selected == null || requestedGeneration != generation) {
+            bitmap.recycle();
+            return;
+        }
         width = bitmap.getWidth();
         height = bitmap.getHeight();
         image.setImageBitmap(bitmap);
@@ -137,7 +147,8 @@ final class LiveScreens {
         String resolution = width == 0 ? "Aguardando imagem" : width + " × " + height;
         stats.setText(String.format(Locale.getDefault(), "JPEG · %s · %d FPS · %d kbps\n%s%s",
                 resolution, peer.optInt("fps"), peer.optInt("kbps"),
-                peer.optBoolean("connected") ? "Chamada conectada" : "Reconectando à chamada",
+                peer.optBoolean("reconnecting") ? "Reconectando à transmissão" :
+                        peer.optBoolean("connected") ? "Chamada conectada" : "Reconectando à chamada",
                 peer.optDouble("screen_level") > 0.02 ? " · Som da tela recebido" : ""));
     }
 

@@ -173,15 +173,39 @@ public final class LiraJourney extends Instrumentation {
             tap("Silenciar saída"); waitText("Ativar saída");
             if(!CallAudio.usesTestAudio())throw new AssertionError("Alternar a saída abriu dispositivos físicos no teste silenciado.");
             stage("Assistir à tela compartilhada pelo participante no computador");
-            peer(new JSONObject().put("action", "fixture_screen"));
+            peer(new JSONObject().put("action", "fixture_screen").put("duration_ms", 60000));
             waitText("Imagem da tela compartilhada");
+            assertInfoPosition();
             tap("Estatísticas da transmissão");
             waitText("JPEG · 96 × 64");
+            waitScreenRates();
             waitText("Som da tela recebido");
             capture("transmissao");
             tap("Estatísticas da transmissão");
             waitGone("JPEG · 96 × 64");
+            peer(new JSONObject().put("action", "fixture_stop_screen"));
             waitGone("Imagem da tela compartilhada");
+            waitGone("Tela de Computador E2E");
+            waitGone("Som da tela recebido");
+            stage("Trocar a fonte e confirmar novas dimensões, sem restaurar o quadro anterior");
+            peer(new JSONObject().put("action", "fixture_screen").put("width", 80).put("height", 48).put("duration_ms", 60000));
+            waitText("Imagem da tela compartilhada");
+            tap("Estatísticas da transmissão");
+            waitText("JPEG · 80 × 48");
+            waitScreenRates();
+            waitGone("JPEG · 96 × 64");
+            stage("Sair e voltar à chamada durante a transmissão");
+            tap("Sair da chamada"); waitText("Entrar na chamada");
+            waitGone("Imagem da tela compartilhada");
+            waitGone("Estatísticas da transmissão");
+            tap("Entrar na chamada"); waitText("Chamada conectada · 1 pares");
+            waitText("Imagem da tela compartilhada");
+            tap("Estatísticas da transmissão");
+            waitText("JPEG · 80 × 48");
+            waitScreenRates();
+            peer(new JSONObject().put("action", "fixture_stop_screen"));
+            waitGone("Imagem da tela compartilhada");
+            waitGone("Estatísticas da transmissão");
             tap("Sair da chamada"); waitText("Entrar na chamada");
             peer(new JSONObject().put("action", "end_call").put("group", group));
             SystemClock.sleep(2500);
@@ -192,6 +216,21 @@ public final class LiraJourney extends Instrumentation {
             report.putString("stream", "FAIL: " + failure + "\nUI: " + dump() + "\n");
             finish(ActivityResult.FAIL, report);
         }
+    }
+    private void assertInfoPosition() {
+        Rect video = new Rect(), info = new Rect();
+        find("Imagem da tela compartilhada", false).getBoundsInScreen(video);
+        find("Estatísticas da transmissão", false).getBoundsInScreen(info);
+        if (!video.contains(info) || info.centerX() >= video.centerX() || info.centerY() >= video.centerY())
+            throw new AssertionError("O botão i deve ficar no canto superior esquerdo do vídeo: " + info + "; vídeo=" + video);
+    }
+    private void waitScreenRates() {
+        long deadline = SystemClock.uptimeMillis() + 12000;
+        do {
+            if (java.util.regex.Pattern.compile("JPEG · [0-9]+ × [0-9]+ · [1-9][0-9]* FPS · [1-9][0-9]* kbps").matcher(dump()).find()) return;
+            SystemClock.sleep(150);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError("A transmissão não exibiu FPS e bitrate recebidos: " + dump());
     }
     private void capture(String name) throws Exception {
         Bitmap screenshot = getUiAutomation().takeScreenshot();

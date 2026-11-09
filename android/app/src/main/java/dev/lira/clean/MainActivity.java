@@ -33,6 +33,7 @@ public final class MainActivity extends Activity {
     static volatile boolean visible;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
+    private final ExecutorService frames = Executors.newSingleThreadExecutor();
     private LinearLayout page;
     private TextView status, groupTitle, profileName, profileAvatar, channelTitle, groupSubtitle;
     private LinearLayout groupTiles, channelRows, history;
@@ -152,7 +153,7 @@ public final class MainActivity extends Activity {
         if (selected == null || selected.isEmpty()) return false;
         group = selected; channel = "geral"; return true;
     }
-    @Override protected void onDestroy() { network.shutdown(); super.onDestroy(); }
+    @Override protected void onDestroy() { frames.shutdownNow(); network.shutdown(); super.onDestroy(); }
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putString("group", group);
         out.putString("channel", channel);
@@ -795,13 +796,14 @@ public final class MainActivity extends Activity {
         if (!active || target == null || loadingFrame) return;
         String id = target.selected();
         if (id == null) return;
+        long requestedGeneration = target.generation();
         loadingFrame = true;
-        network.execute(() -> {
+        frames.execute(() -> {
             Bitmap bitmap = LiveScreens.decode(NativeCore.picture(id));
             main.post(() -> {
                 loadingFrame = false;
                 if (bitmap != null) {
-                    if (active && liveScreens == target && id.equals(target.selected())) target.show(bitmap);
+                    if (active && liveScreens == target) target.show(bitmap, requestedGeneration);
                     else bitmap.recycle();
                 }
                 if (active && liveScreens != null) main.postDelayed(pollFrame, 80);

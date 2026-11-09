@@ -326,6 +326,7 @@ impl MobileCore {
                     "id": peer.person.id,
                     "name": peer.person.name,
                     "connected": peer.online.load(Relaxed),
+                    "reconnecting": peer.waiting_for_live.load(Relaxed),
                     "level": incoming.voice_level,
                     "sharing": incoming.sharing,
                     "screen_level": incoming.window_level,

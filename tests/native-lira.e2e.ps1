@@ -539,6 +539,21 @@ function Assert-NativeCaptureStarted([string]$Window) {
     throw "[--muted] A captura não iniciou em '$Window'."
 }
 
+function Assert-ReceivedVideoRates([string]$Window) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $rootWindow = Find-Named $desktop $children $Window
+        if ($rootWindow) {
+            $measured = $rootWindow.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
+                Where-Object { $_.Current.Name -match '^JPEG · [1-9][0-9]* × [1-9][0-9]* · [1-9][0-9]* FPS · [1-9][0-9]* kbps recebidos$' } |
+                Select-Object -First 1
+            if ($measured) { return }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "[--muted] FPS e bitrate recebidos não apareceram nas estatísticas de '$Window'."
+}
+
 function Test-InternetSession {
     $relayOne = $null
     $relayTwo = $null
@@ -926,13 +941,19 @@ try {
     $null = Wait-Control $nara 'Tela de Mika'
     Click-Control $nara 'i'
     $null = Wait-Control $nara 'Estatísticas da transmissão'
+    Assert-ReceivedVideoRates $nara
     Click-Control $nara 'i'
+    Wait-Absent $nara 'Estatísticas da transmissão'
     $null = Wait-Control $nara 'Som da janela recebido'
     $null = Wait-Control $nara 'Microfone de Mika silenciado'
     Click-Control $nara 'Ativar áudio'
     $null = Wait-Control $nara 'Desativar áudio'
+    Click-Control $nara 'i'
+    $null = Wait-Control $nara 'Estatísticas da transmissão'
     Click-Control $mika 'Parar compartilhamento'
     Wait-Absent $nara 'Tela de Mika'
+    Wait-Absent $nara 'Estatísticas da transmissão'
+    Wait-Absent $nara 'Som da janela recebido'
 
     $primary = [Windows.Forms.Screen]::PrimaryScreen
     $other = [Windows.Forms.Screen]::AllScreens | Where-Object { !$_.Primary } | Select-Object -Last 1

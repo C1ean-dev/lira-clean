@@ -44,6 +44,7 @@ pub struct Peer {
     wants_voice: AtomicBool,
     request_voice: watch::Sender<bool>,
     live: Mutex<BTreeMap<u8, watch::Sender<bool>>>,
+    live_generation: AtomicU64,
     pub waiting_for_live: AtomicBool,
     stop: watch::Sender<bool>,
 }
@@ -60,6 +61,7 @@ impl Peer {
             wants_voice: AtomicBool::new(true),
             request_voice: watch::channel(true).0,
             live: Mutex::new(BTreeMap::new()),
+            live_generation: AtomicU64::new(0),
             waiting_for_live: AtomicBool::new(false),
             stop: watch::channel(false).0,
         }
@@ -406,6 +408,7 @@ impl Media {
         {
             for peer in scope.peers.values() {
                 if let Ok(mut subscriptions) = peer.live.lock() {
+                    peer.live_generation.fetch_add(1, Relaxed);
                     for (_, stop) in std::mem::take(&mut *subscriptions) {
                         stop.send_replace(true);
                     }
@@ -424,6 +427,7 @@ impl Media {
         };
         let sharing = peer.incoming.lock().is_ok_and(|incoming| incoming.sharing);
         if !sharing {
+            peer.live_generation.fetch_add(1, Relaxed);
             for track in [2, 3] {
                 if let Some(stop) = subscriptions.remove(&track) {
                     stop.send_replace(true);
@@ -442,7 +446,20 @@ impl Media {
             let decoder = Mutex::new(decoder);
             let quiet = self.quiet;
             let session = peer.person.session.clone();
+            let generation = peer.live_generation.load(Relaxed);
             let callback = Arc::new(move |bytes: Vec<u8>| {
+                let Ok(mut incoming) = peer.incoming.lock() else {
+                    return;
+                };
+                // Cancellation can race an already received packet. A previous
+                // subscription must not repaint or refill audio after a restart.
+                if generation != peer.live_generation.load(Relaxed)
+                    || *peer.stop.borrow()
+                    || !incoming.joined
+                    || !incoming.sharing
+                {
+                    return;
+                }
                 if bytes.is_empty() {
                     if track == 3 {
                         peer.waiting_for_live.store(true, Relaxed);
@@ -472,9 +489,7 @@ impl Media {
                 if track == 3 {
                     peer.waiting_for_live.store(false, Relaxed);
                 }
-                if let Ok(mut incoming) = peer.incoming.lock() {
-                    incoming.receive(kind, bytes, true, quiet);
-                }
+                incoming.receive(kind, bytes, true, quiet);
             });
             subscriptions.insert(
                 track,
@@ -502,11 +517,16 @@ fn end(scope: Option<Scope>) {
 
 fn stop_peer(peer: &Peer) {
     peer.stop.send_replace(true);
+    peer.live_generation.fetch_add(1, Relaxed);
     if let Ok(mut subscriptions) = peer.live.lock() {
         for (_, stop) in std::mem::take(&mut *subscriptions) {
             stop.send_replace(true);
         }
     }
+    if let Ok(mut incoming) = peer.incoming.lock() {
+        *incoming = Incoming::default();
+    }
+    peer.waiting_for_live.store(false, Relaxed);
 }
 
 fn encoder(track: u8) -> io::Result<opus::Encoder> {
@@ -701,7 +721,9 @@ async fn read(
                 .flat_map(|sample| sample.to_le_bytes())
                 .collect();
         }
-        if let Ok(mut incoming) = peer.incoming.lock() {
+        if let Ok(mut incoming) = peer.incoming.lock()
+            && !*peer.stop.borrow()
+        {
             incoming.receive(kind, bytes, true, quiet);
         }
     }
@@ -1003,6 +1025,71 @@ mod tests {
                 "[--muted] O vídeo e as duas trilhas não chegaram independentemente pelo relay."
             );
             sleep(Duration::from_millis(30)).await;
+        }
+        let viewer = actors[1].0.peers().remove(0);
+        {
+            let incoming = viewer.incoming.lock().unwrap();
+            let (frames, bytes) = incoming.picture_rates();
+            assert!(frames > 0 && bytes >= jpeg.len());
+            // Signals were measured, but quiet mode never queued physical output.
+            assert!(incoming.window_level > 0.01);
+        }
+        outgoing.control(Kind::StopShare).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while viewer.incoming.lock().unwrap().sharing {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let mut incoming = viewer.incoming.lock().unwrap();
+            assert!(incoming.picture.is_none());
+            assert_eq!(incoming.picture_rates(), (0, 0));
+            assert_eq!(incoming.window_level, 0.0);
+            assert_eq!(incoming.next_sample(), 0.0);
+        }
+        // Drive subscription teardown, then start again with the same peer ID.
+        // Re-entering must establish media rather than retaining a stopped track.
+        for (media, _, _, session) in &actors {
+            let people = media
+                .peers()
+                .iter()
+                .map(|peer| peer.person.clone())
+                .collect();
+            media.sync(session, people, Some(invite.clone())).unwrap();
+        }
+        outgoing.control(Kind::Share).unwrap();
+        timeout(Duration::from_secs(15), async {
+            loop {
+                for (media, _, _, session) in &actors {
+                    let people = media
+                        .peers()
+                        .iter()
+                        .map(|peer| peer.person.clone())
+                        .collect();
+                    media.sync(session, people, Some(invite.clone())).unwrap();
+                }
+                outgoing.media(Kind::Picture, jpeg.clone());
+                outgoing.media(Kind::WindowSound, tone(0.23));
+                {
+                    let incoming = viewer.incoming.lock().unwrap();
+                    if incoming.picture.is_some() && incoming.window_level > 0.01 {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        actors[1].0.clear();
+        {
+            let mut incoming = viewer.incoming.lock().unwrap();
+            assert!(!incoming.sharing && !incoming.joined);
+            assert!(incoming.picture.is_none());
+            assert_eq!(incoming.picture_rates(), (0, 0));
+            assert_eq!(incoming.next_sample(), 0.0);
         }
         for (media, _, task, _) in actors {
             media.clear();
