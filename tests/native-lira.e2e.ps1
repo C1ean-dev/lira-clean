@@ -137,6 +137,39 @@ public static class NativeTestWindow {
     private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
+
+    public sealed class WindowLayout {
+        public Rectangle Bounds { get; set; }
+        public Rectangle WorkArea { get; set; }
+        public string Screen { get; set; }
+        public uint Dpi { get; set; }
+    }
+
+    public static WindowLayout ReadLayout(IntPtr window) {
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            WindowRect rect;
+            var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+            if (!GetWindowRect(window, out rect)
+                || !GetMonitorInfo(MonitorFromWindow(window, 2), ref info)) {
+                throw new InvalidOperationException("Não foi possível ler a geometria física da janela.");
+            }
+            return new WindowLayout {
+                Bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom),
+                WorkArea = Rectangle.FromLTRB(info.WorkArea.Left, info.WorkArea.Top, info.WorkArea.Right, info.WorkArea.Bottom),
+                Screen = info.Device,
+                Dpi = GetDpiForWindow(window)
+            };
+        } finally {
+            if (previous != IntPtr.Zero) { SetThreadDpiAwarenessContext(previous); }
+        }
+    }
+
+    [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr window);
 
     [DllImport("kernel32.dll")]
@@ -663,26 +696,36 @@ function Test-InternetSession {
 
 function Read-WindowLayout([string]$Window) {
     $element = Find-Named $desktop $children $Window
-    $handle = $element.Current.NativeWindowHandle
-    [pscustomobject]@{
-        Bounds = $element.Current.BoundingRectangle
-        Screen = [Windows.Forms.Screen]::FromHandle($handle).DeviceName
-    }
+    [NativeTestWindow]::ReadLayout($element.Current.NativeWindowHandle)
 }
 
 function Move-TestWindow([string]$Window, $Screen, [int]$Inset) {
     $element = Find-Named $desktop $children $Window
-    $before = $element.Current.BoundingRectangle
     if (![NativeTestWindow]::MoveAndResize($element.Current.NativeWindowHandle, $Screen.DeviceName, $Inset)) {
         throw "[--muted] Não foi possível mover e redimensionar '$Window'."
     }
-    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    $stableSince = $null
     do {
         $layout = Read-WindowLayout $Window
-        if ($layout.Screen -eq $Screen.DeviceName -and
-            $layout.Bounds.Location -ne $before.Location -and
-            $layout.Bounds.Size -ne $before.Size) { return $layout }
-        Start-Sleep -Milliseconds 80
+        $area = $layout.WorkArea
+        $matches = $layout.Screen -eq $Screen.DeviceName -and
+            [Math]::Abs($layout.Bounds.Left - ($area.Left + $Inset)) -le 2 -and
+            [Math]::Abs($layout.Bounds.Top - ($area.Top + $Inset)) -le 2 -and
+            [Math]::Abs($layout.Bounds.Width - ($area.Width - 2 * $Inset)) -le 2 -and
+            [Math]::Abs($layout.Bounds.Height - ($area.Height - 2 * $Inset)) -le 2
+        if ($matches) {
+            if (!$stableSince) { $stableSince = [DateTime]::UtcNow }
+            if (([DateTime]::UtcNow - $stableSince).TotalMilliseconds -ge 300) { return $layout }
+        } else {
+            $stableSince = $null
+            # A cross-monitor move can asynchronously apply WM_DPICHANGED and
+            # resize again. Reapply the physical target after that transition.
+            if (![NativeTestWindow]::MoveAndResize($element.Current.NativeWindowHandle, $Screen.DeviceName, $Inset)) {
+                throw "[--muted] Não foi possível estabilizar '$Window' no monitor de teste."
+            }
+        }
+        Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "[--muted] '$Window' não assumiu a posição e o tamanho de teste."
 }
@@ -698,7 +741,9 @@ function Assert-WindowLayout([string]$Window, $Expected) {
         if ($matches) { return }
         Start-Sleep -Milliseconds 80
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "[--muted] '$Window' reabriu em $($actual.Screen) $($actual.Bounds), esperado $($Expected.Screen) $($Expected.Bounds)."
+    @{ Window = $Window; Actual = $actual; Expected = $Expected } | ConvertTo-Json -Depth 5 |
+        Set-Content -LiteralPath (Join-Path $data 'window-layout-failure.json') -Encoding UTF8
+    throw "[--muted] '$Window' reabriu em $($actual.Screen) $($actual.Bounds) DPI=$($actual.Dpi), esperado $($Expected.Screen) $($Expected.Bounds) DPI=$($Expected.Dpi). Medidas em pixels físicos."
 }
 
 function Wait-WindowMaximized([string]$Window, [bool]$Expected) {
@@ -960,9 +1005,19 @@ try {
     if (!$other) { $other = $primary }
     $mikaLayout = Move-TestWindow $mika $other 42
     $naraLayout = Move-TestWindow $nara $primary 95
+    @($mikaLayout, $naraLayout) | ConvertTo-Json -Depth 4 |
+        Set-Content -LiteralPath (Join-Path $data 'window-layout-expected.json') -Encoding UTF8
     [NativeTestWindow]::Maximize((Find-Named $desktop $children $nara).Current.NativeWindowHandle, $true)
     Wait-WindowMaximized $nara $true
     Close-Prototype $app
+    $closedDeadline = [DateTime]::UtcNow.AddSeconds(5)
+    while (Find-Named $desktop $children $nara) {
+        if ([DateTime]::UtcNow -ge $closedDeadline) { throw '[--muted] A segunda conta não encerrou antes da reabertura.' }
+        Start-Sleep -Milliseconds 80
+    }
+    foreach ($name in 'Mika', 'Nara') {
+        Copy-Item -LiteralPath (Join-Path $data "teste/$name/window.ron") -Destination (Join-Path $data "$name-window-before-reopen.ron")
+    }
     Remove-Item -LiteralPath $avatarGif
     $app = Start-Process -FilePath $Executable -ArgumentList $appArguments -PassThru
     $null = Wait-Control $mika 'Avatar de Mika · GIF animado'
