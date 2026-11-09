@@ -545,11 +545,11 @@ function Test-InternetChat([string]$Window, [string]$Message) {
 }
 
 function Copy-GroupInvite([string]$Window) {
-    $previous = [Windows.Forms.Clipboard]::GetText()
+    $previous = (Get-TestClipboardText)
     $null = Click-Control $Window 'Copiar convite'
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     do {
-        $link = [Windows.Forms.Clipboard]::GetText()
+        $link = (Get-TestClipboardText)
         if ($link -match '^lira://join/v[123]/' -and $link -cne $previous) { return $link }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -591,7 +591,7 @@ function Test-InternetSession {
     $relayOne = $null
     $relayTwo = $null
     $second = $null
-    $previousClipboard = [Windows.Forms.Clipboard]::GetDataObject()
+    $previousClipboard = (Get-TestClipboardData)
     $invite = ''
     try {
         $relayOne = Start-TestRelay 'relay-um'
@@ -685,12 +685,7 @@ function Test-InternetSession {
         Close-Prototype $second
         if ($relayOne) { Close-Prototype $relayOne.Process }
         if ($relayTwo) { Close-Prototype $relayTwo.Process }
-        if ($invite -and [Windows.Forms.Clipboard]::GetText() -ceq $invite) {
-            try {
-                if ($previousClipboard) { [Windows.Forms.Clipboard]::SetDataObject($previousClipboard, $true, 10, 100) }
-                else { [Windows.Forms.Clipboard]::Clear() }
-            } catch { Write-Warning '[--muted] Não foi possível restaurar a área de transferência após o teste.' }
-        }
+        if ($invite) { Restore-TestClipboard $previousClipboard -IfText @($invite) }
     }
 }
 
@@ -767,7 +762,7 @@ $appArguments = @('--duas-contas', '--mute-audio', '--fixture-audio', '--dados',
 $avatarPng = Join-Path $data 'avatar.png'
 $avatarGif = Join-Path $data 'avatar.gif'
 $binary = Join-Path $data 'dados de teste.bin'
-$previousClipboard = [Windows.Forms.Clipboard]::GetDataObject()
+$previousClipboard = (Get-TestClipboardData)
 $sharedInvite = ''
 try {
     $null = New-Item -ItemType Directory -Path $data
@@ -1044,12 +1039,7 @@ try {
 } finally {
     Close-Prototype $app
     Close-Prototype $source
-    if ($sharedInvite -and [Windows.Forms.Clipboard]::GetText() -ceq $sharedInvite) {
-        try {
-            if ($previousClipboard) { [Windows.Forms.Clipboard]::SetDataObject($previousClipboard, $true, 10, 100) }
-            else { [Windows.Forms.Clipboard]::Clear() }
-        } catch { Write-Warning '[--muted] Não foi possível restaurar a área de transferência após o teste.' }
-    }
+    if ($sharedInvite) { Restore-TestClipboard $previousClipboard -IfText @($sharedInvite) }
     if (!$keepFailureArtifacts -and (Test-Path -LiteralPath $data)) {
         $resolved = (Resolve-Path -LiteralPath $data).Path
         if ($resolved.StartsWith($testRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {

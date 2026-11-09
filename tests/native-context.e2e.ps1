@@ -31,13 +31,14 @@ public static class ContextInput {
 $title = 'Lira Clean Nativo — Contexto [--muted]'
 $data = Join-Path $root ('target\context-e2e-' + [Guid]::NewGuid().ToString('N'))
 $app = $null
+$keepFailureArtifacts = $false
 $testClipboard = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($text in 'Olá, você', 'mensagem', 'https://example.com/teste', 'aguardando convite', 'Colado pelo fundo do chat', '#contexto', 'Contexto') {
     $null = $testClipboard.Add($text)
 }
 # Materialize clipboard formats while the original owner is alive.
 $clipboard = [Windows.Forms.DataObject]::new()
-$original = [Windows.Forms.Clipboard]::GetDataObject()
+$original = (Get-TestClipboardData)
 if ($original) {
     foreach ($format in $original.GetFormats($false)) {
         try { $clipboard.SetData($format, $false, $original.GetData($format, $false)) } catch { }
@@ -104,10 +105,10 @@ function Start-App {
 try {
     $null = New-Item -ItemType Directory -Path $data
     Start-App
+    Set-TestClipboardText 'Olá, você'
     Open-Context 'Mensagem' -Field
     $null = Wait-Control $title 'Colar'
     $null = Wait-Control $title 'Verificar ortografia'
-    [Windows.Forms.Clipboard]::SetText('Olá, você')
     Menu-Click 'Colar'
     Assert-Text 'Mensagem' 'Olá, você'
     Open-Context 'Mensagem' -Field
@@ -115,7 +116,7 @@ try {
     Open-Context 'Mensagem' -Field
     Menu-Click 'Recortar'
     Assert-Text 'Mensagem' ''
-    if ([Windows.Forms.Clipboard]::GetText() -cne 'Olá, você') { throw '[--muted] Recortar não copiou a seleção Unicode.' }
+    if ((Get-TestClipboardText) -cne 'Olá, você') { throw '[--muted] Recortar não copiou a seleção Unicode.' }
     Open-Context 'Mensagem' -Field
     Menu-Click 'Desfazer'
     Assert-Text 'Mensagem' 'Olá, você'
@@ -132,13 +133,13 @@ try {
     $null = Wait-Control $title 'Contexto: mensagem'
     Open-Context 'Contexto: mensagem'
     Menu-Click 'Copiar mensagem'
-    if ([Windows.Forms.Clipboard]::GetText() -cne 'mensagem') { throw '[--muted] Copiar mensagem falhou.' }
+    if ((Get-TestClipboardText) -cne 'mensagem') { throw '[--muted] Copiar mensagem falhou.' }
     Set-Field 'Mensagem' 'https://example.com/teste'
     Click-Control $title 'Enviar mensagem'
     $null = Wait-Control $title 'https://example.com/teste'
     Open-Context 'https://example.com/teste'
     Menu-Click 'Copiar endereço do link'
-    if ([Windows.Forms.Clipboard]::GetText() -cne 'https://example.com/teste') { throw '[--muted] Copiar endereço do link falhou.' }
+    if ((Get-TestClipboardText) -cne 'https://example.com/teste') { throw '[--muted] Copiar endereço do link falhou.' }
 
     foreach ($name in 'Grupo de contexto', 'Outro grupo') {
         Click-Control $title 'Criar grupo'
@@ -150,28 +151,28 @@ try {
     # Copy the clicked group's invite even while another group is selected.
     Open-Context 'Grupo de contexto'
     Menu-Click 'Copiar convite'
-    $firstInvite = [Windows.Forms.Clipboard]::GetText()
+    $firstInvite = (Get-TestClipboardText)
     $null = $testClipboard.Add($firstInvite)
     if ($firstInvite -notmatch '^lira://join/v[123]/') { throw '[--muted] Convite inválido no menu do grupo.' }
     Open-Context 'Grupo de contexto'
     Menu-Click 'Abrir grupo'
-    [Windows.Forms.Clipboard]::SetText('aguardando convite')
+    Set-TestClipboardText 'aguardando convite'
     Click-Control $title 'Copiar convite'
     Start-Sleep -Milliseconds 200
-    if ([Windows.Forms.Clipboard]::GetText() -cne $firstInvite) { throw '[--muted] O menu copiou o convite de outro grupo.' }
+    if ((Get-TestClipboardText) -cne $firstInvite) { throw '[--muted] O menu copiou o convite de outro grupo.' }
     Open-Context 'Grupo de contexto'
     Menu-Click 'Criar canal'
     $null = Wait-Control $title 'Código do canal'
     Set-Field 'Código do canal' 'contexto'
     Click-Control $title 'Confirmar canal'
     $null = Wait-Control $title '# contexto'
-    [Windows.Forms.Clipboard]::SetText('Colado pelo fundo do chat')
+    Set-TestClipboardText 'Colado pelo fundo do chat'
     Open-Context 'Dê um oi para começar a conversa.'
     Menu-Click 'Colar no campo de mensagem'
     Assert-Text 'Mensagem' 'Colado pelo fundo do chat'
     Open-Context '# contexto'
     Menu-Click 'Copiar nome do canal'
-    if ([Windows.Forms.Clipboard]::GetText() -cne '#contexto') { throw '[--muted] Nome do canal incorreto no menu.' }
+    if ((Get-TestClipboardText) -cne '#contexto') { throw '[--muted] Nome do canal incorreto no menu.' }
     Open-Context 'Grupo de contexto'
     Menu-Click 'Ver participantes'
     $null = Wait-Control $title 'Usuários'
@@ -189,24 +190,31 @@ try {
     $null = Wait-Control $title 'Outro grupo'
     Open-Context 'Contexto'
     Menu-Click 'Copiar meu nome'
-    if ([Windows.Forms.Clipboard]::GetText() -cne 'Contexto') { throw '[--muted] Copiar nome do perfil falhou.' }
+    if ((Get-TestClipboardText) -cne 'Contexto') { throw '[--muted] Copiar nome do perfil falhou.' }
     Write-Output '[--muted] Menus por botão direito: colar, selecionar, recortar, desfazer/refazer, correção pt-BR e copiar mensagem passaram.'
     Write-Output '[--muted] Grupo clicado: convite correto, abrir, criar canal, participantes e saída persistida passaram. Sem mover o mouse.'
 } catch {
-    $window = Find-Named $desktop $children $title
-    if ($window) {
-        $window.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object {
-            Write-Output ("UI: {0} [{1}] enabled={2}" -f $_.Current.Name, $_.Current.ControlType.ProgrammaticName, $_.Current.IsEnabled)
+    $failure = $_
+    $keepFailureArtifacts = $true
+    try {
+        $window = Find-Named $desktop $children $title
+        if ($window) {
+            $dump = @($window.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object {
+                "UI: {0} [{1}] enabled={2}" -f $_.Current.Name, $_.Current.ControlType.ProgrammaticName, $_.Current.IsEnabled
+            })
+            $dump | Set-Content -LiteralPath (Join-Path $data 'ui.txt') -Encoding UTF8
+            $dump | Write-Output
         }
-    }
-    throw
+    } catch { Write-Warning '[--muted] A árvore de acessibilidade mudou durante a coleta da falha.' }
+    Write-Warning "[--muted] Evidências da falha preservadas em $data"
+    throw $failure
 } finally {
     Close-Prototype $app
-    if ([Windows.Forms.Clipboard]::ContainsText() -and $testClipboard.Contains([Windows.Forms.Clipboard]::GetText())) {
-        if ($clipboard.GetFormats($false).Count) { [Windows.Forms.Clipboard]::SetDataObject($clipboard, $true) }
-        else { [Windows.Forms.Clipboard]::Clear() }
+    $savedClipboard = if ($clipboard.GetFormats($false).Count) { $clipboard } else { $null }
+    Restore-TestClipboard $savedClipboard -IfText @($testClipboard)
+    if (!$keepFailureArtifacts -and (Test-Path -LiteralPath $data)) {
+        $resolved = (Resolve-Path -LiteralPath $data).Path
+        $target = (Resolve-Path -LiteralPath (Join-Path $root 'target')).Path.TrimEnd('\') + '\'
+        if ($resolved.StartsWith($target, [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $resolved -Recurse -Force }
     }
-    $resolved = (Resolve-Path -LiteralPath $data).Path
-    $target = (Resolve-Path -LiteralPath (Join-Path $root 'target')).Path.TrimEnd('\') + '\'
-    if ($resolved.StartsWith($target, [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $resolved -Recurse -Force }
 }

@@ -1,4 +1,5 @@
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+. (Join-Path $PSScriptRoot 'native-clipboard.ps1')
 $desktop = [Windows.Automation.AutomationElement]::RootElement
 $children = [Windows.Automation.TreeScope]::Children
 $descendants = [Windows.Automation.TreeScope]::Descendants

@@ -10,7 +10,7 @@ $null = New-Item -ItemType Directory -Path $testRoot -Force
 $data = Join-Path $testRoot ('room-host-e2e-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $data
 $processes = @()
-$previousClipboard = [Windows.Forms.Clipboard]::GetDataObject()
+$previousClipboard = (Get-TestClipboardData)
 $lastInvite = ''
 
 function Set-TestField([string]$Window, [string]$Name, [string]$Value) {
@@ -47,11 +47,11 @@ function Start-RoomParticipant([string]$Name) {
 }
 
 function Copy-RoomInvite([string]$Window) {
-    $previous = [Windows.Forms.Clipboard]::GetText()
+    $previous = (Get-TestClipboardText)
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     do {
         $null = Click-Control $Window 'Copiar convite'
-        $link = [Windows.Forms.Clipboard]::GetText()
+        $link = (Get-TestClipboardText)
         if ($link -match '^lira://join/v[23]/' -and $link -cne $previous) { return $link }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -121,10 +121,5 @@ try {
     Write-Output '[--muted] Convite com rotas, chat sem bootstrap/mDNS, entrada por outro participante após a saída do criador e voz pela interface passaram.'
 } finally {
     foreach ($testProcess in $processes) { Close-Prototype $testProcess }
-    if ($lastInvite -and [Windows.Forms.Clipboard]::GetText() -ceq $lastInvite) {
-        try {
-            if ($previousClipboard) { [Windows.Forms.Clipboard]::SetDataObject($previousClipboard, $true, 10, 100) }
-            else { [Windows.Forms.Clipboard]::Clear() }
-        } catch { Write-Warning 'A área de transferência estava ocupada durante a restauração do teste.' }
-    }
+    if ($lastInvite) { Restore-TestClipboard $previousClipboard -IfText @($lastInvite) }
 }

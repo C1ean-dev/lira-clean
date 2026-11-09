@@ -6,7 +6,7 @@ $Executable=(Resolve-Path -LiteralPath $Executable).Path
 $root=Split-Path -Parent $PSScriptRoot
 $data=Join-Path $root ('target\catalogs-e2e-'+[Guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory -Path $data -Force
-$processes=@();$fixture=$null;$relay=$null;$previousClipboard=[Windows.Forms.Clipboard]::GetDataObject();$invite=''
+$processes=@();$fixture=$null;$relay=$null;$previousClipboard=(Get-TestClipboardData);$invite=''
 $mika='Lira Clean Nativo — Mika [--muted]';$nara='Lira Clean Nativo — Nara [--muted]'
 function Set-CatalogField([string]$Window,[string]$Name,[string]$Text) {
   $condition=[Windows.Automation.AndCondition]::new([Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name),[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit))
@@ -51,7 +51,7 @@ try{
   $null=Wait-CatalogControl $mika 'Relay público desativado';Close-CatalogSettings $mika
   Click-Control $mika 'Criar grupo';Set-CatalogField $mika 'Nome do grupo' 'Sala pelo catálogo';Click-Control $mika 'Confirmar grupo';$null=Wait-Control $mika 'Sala pelo catálogo'
   $deadline=[DateTime]::UtcNow.AddSeconds(10)
-  do{Click-Control $mika 'Copiar convite';$invite=[Windows.Forms.Clipboard]::GetText();if($invite.StartsWith('lira://join/v3/')){break};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $deadline)
+  do{Click-Control $mika 'Copiar convite';$invite=(Get-TestClipboardText);if($invite.StartsWith('lira://join/v3/')){break};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $deadline)
   if(!$invite.StartsWith('lira://join/v3/')){throw '[--muted] O convite não carrega os catálogos.'}
   # Publish to Nara's source only. Mika must forward the room update to the
   # first source automatically, without a manual sync or configuration change.
@@ -108,5 +108,5 @@ try{
 }finally{
   foreach($process in $processes){Close-Prototype $process}
   foreach($process in @($fixture,$relay)){if($process -and !$process.HasExited){$process.Kill();$process.WaitForExit()}}
-  if($invite -and [Windows.Forms.Clipboard]::GetText() -ceq $invite){try{if($previousClipboard){[Windows.Forms.Clipboard]::SetDataObject($previousClipboard,$true,10,100)}else{[Windows.Forms.Clipboard]::Clear()}}catch{Write-Warning '[--muted] Área de transferência ocupada durante restauração.'}}
+  if($invite){Restore-TestClipboard $previousClipboard -IfText @($invite)}
 }
