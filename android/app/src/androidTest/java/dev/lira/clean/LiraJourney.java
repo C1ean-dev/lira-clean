@@ -85,7 +85,10 @@ public final class LiraJourney extends Instrumentation {
             getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS);
             tap("Chamada na sala Sala Android E2E");
             waitText("Sala Android E2E"); waitText("Conectado via relay");
+            if(!BackgroundCallsService.fixtureCatalog(getTargetContext(),new Intent()).equals(arguments.getString("catalog")))
+                throw new AssertionError("A reabertura sem extras perdeu a configuração de teste do serviço.");
             tap("Entrar na chamada"); waitText("Chamada conectada · 1 pares");
+            if(!CallAudio.usesTestAudio())throw new AssertionError("A chamada reaberta precisa usar áudio sintético, sem abrir microfone nem alto-falante do emulador.");
             tap("Ativar microfone"); waitText("Silenciar microfone");
             deadline = SystemClock.uptimeMillis() + 20000;
             boolean voice = false;

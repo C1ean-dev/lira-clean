@@ -71,8 +71,7 @@ public final class MainActivity extends Activity {
     private void startNetwork() {
         if (starting) return;
         starting = true; ready = false;
-        final String fixture = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
-                ? getIntent().getStringExtra("fixture_catalog") : null;
+        final String fixture = BackgroundCallsService.fixtureCatalog(this, getIntent());
         network.execute(() -> {
             try {
                 JSONObject result = new JSONObject(NativeCore.start(getApplicationContext(),
@@ -349,7 +348,7 @@ public final class MainActivity extends Activity {
         });
         refresh();
     }
-    private boolean audioFixture() { return (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0 && getIntent().getStringExtra("fixture_catalog") != null; }
+    private boolean audioFixture() { return !BackgroundCallsService.fixtureCatalog(this, getIntent()).isEmpty(); }
     private void joinCall() {
         if(group == null)return;
         pendingCall = group;

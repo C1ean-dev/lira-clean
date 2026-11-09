@@ -25,6 +25,11 @@ public final class BackgroundCallsService extends Service {
 
     static android.content.SharedPreferences preferences(Context context) { return context.getSharedPreferences("background-calls", MODE_PRIVATE); }
     static boolean enabled(Context context) { return preferences(context).getBoolean("enabled", true); }
+    static String fixtureCatalog(Context context, Intent intent) {
+        if ((context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) return "";
+        String supplied = intent == null ? null : intent.getStringExtra("fixture_catalog");
+        return supplied != null ? supplied : preferences(context).getString("fixture", "");
+    }
     static void begin(Context context, String fixture) {
         if (!enabled(context)) return;
         if ((context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0 && fixture != null) preferences(context).edit().putString("fixture", fixture).apply();
@@ -36,7 +41,7 @@ public final class BackgroundCallsService extends Service {
         NotificationChannel connection = new NotificationChannel(CONNECTION, "Conexão em segundo plano", NotificationManager.IMPORTANCE_LOW);
         connection.setDescription("Mantém as salas P2P conectadas para receber chamadas com a tela fechada.");
         notifications.createNotificationChannel(connection);
-        boolean quiet = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0 && !preferences(this).getString("fixture", "").isEmpty();
+        boolean quiet = !fixtureCatalog(this, null).isEmpty();
         NotificationChannel calls = new NotificationChannel(CALLS, "Chamadas recebidas", NotificationManager.IMPORTANCE_HIGH);
         calls.setDescription("Avisos de chamadas nas suas salas e de contatos aceitos.");
         calls.enableVibration(!quiet);
@@ -87,7 +92,7 @@ public final class BackgroundCallsService extends Service {
     private void pollCalls() {
         if (!running) return;
         try {
-            String fixture = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0 ? preferences(this).getString("fixture", "") : "";
+            String fixture = fixtureCatalog(this, null);
             JSONObject started = new JSONObject(NativeCore.start(getApplicationContext(), new File(getFilesDir(), "profile").getAbsolutePath(), fixture));
             if (!started.optBoolean("ok")) return;
             JSONObject result = new JSONObject(NativeCore.request("{\"action\":\"call_alerts\"}"));
@@ -122,6 +127,8 @@ public final class BackgroundCallsService extends Service {
     private PendingIntent open(String group, boolean privateCall, int id) {
         Intent activity = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 .putExtra("call_group", privateCall ? "" : group);
+        String fixture = fixtureCatalog(this, null);
+        if (!fixture.isEmpty()) activity.putExtra("fixture_catalog", fixture);
         return PendingIntent.getActivity(this, id, activity, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
     @Override public void onDestroy() {

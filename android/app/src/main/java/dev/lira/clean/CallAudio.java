@@ -35,6 +35,7 @@ final class CallAudio {
     static synchronized void stop() { CallAudio old = current; current = null; if (old != null) old.close(); }
     static void microphone(boolean enabled) { CallAudio audio = current; if (audio != null) audio.microphone = enabled; }
     static boolean isRunning() { CallAudio audio = current; return audio != null && audio.running; }
+    static boolean usesTestAudio() { CallAudio audio = current; return audio != null && audio.fixture && audio.recorder == null && audio.player == null; }
     static String takeFailure() { String message = failure; failure = null; return message; }
 
     private CallAudio(Context context, String group, boolean fixture) {
