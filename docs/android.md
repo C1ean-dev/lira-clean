@@ -15,6 +15,10 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
 - Sincronizar automaticamente quando o catálogo local mudar, com agrupamento
   de eventos e consulta remota a cada minuto.
 - Guardar identidade, perfil, salas e cache no armazenamento privado do app.
+- Aparência do Lira: Pixelify Sans nos títulos, Martian Mono no texto, painéis
+  roxos e temas Noite, Dia e Natureza em Configurações.
+- Entrar e sair da chamada da sala, ativar/silenciar o microfone e silenciar a
+  saída. O áudio usa Opus a 48 kHz e o transporte criptografado do Windows.
 
 O relay público começa desativado no celular para poupar bateria e dados. A
 Render continua como catálogo inicial, sem ser um requisito quando há convites e
@@ -34,10 +38,14 @@ as conexões. **Forçar parada**, reiniciar o aparelho sem abrir o app e restri�
 de bateria do fabricante podem interromper a recepção. Esta implementação usa
 P2P com serviço persistente; não usa FCM/push para acordar um processo parado.
 
-Esta versão avisa sobre chamadas, mas ainda não captura nem reproduz áudio no
-Android. Arquivos, captura de tela e notificações de mensagens ficam fora deste
-escopo. O histórico de mensagens de grupo continua limitado à memória. Nenhuma
-permissão de microfone, câmera ou arquivos é solicitada.
+Ao tocar em **Entrar na chamada**, o app pede permissão de microfone e inicia o
+serviço de áudio. O microfone entra silenciado; toque em **Ativar microfone**
+para transmitir. O áudio pode continuar com a tela fechada enquanto a chamada
+estiver ativa. Sair da chamada libera os dispositivos e restaura o modo de áudio.
+O Android aplica as restrições de permissão e foco de áudio do sistema. A saída
+inicial usa o modo de comunicação do aparelho, incluindo fones conectados.
+Arquivos, câmera, transmissão de tela e chamadas privadas Android ficam fora
+desta versão. O histórico de mensagens de grupo continua limitado à memória.
 
 ## Compilar
 
@@ -91,8 +99,11 @@ interface para salvar nome, criar sala, copiar convite, entrar na sala de outro
 participante Rust e trocar mensagens nos dois sentidos por relay WS. Reinicia o
 processo e confirma o perfil e as salas restaurados. Fecha a tela e remove a
 tarefa dos recentes, inicia uma chamada real pelo participante Rust, verifica
-o aviso sem duplicação e abre a sala tocando na notificação. Todos os serviços de teste
-são locais e só seus próprios processos são encerrados. Nenhum áudio é iniciado.
+o aviso sem duplicação e abre a sala tocando na notificação. Entra na chamada,
+mede áudio sintético nos dois sentidos antes da saída física silenciada, testa
+mute e saída da chamada. O modo de teste não abre o microfone nem o alto-falante
+do emulador. Também troca e restaura o tema pela interface. Todos os serviços
+de teste são locais e só seus próprios processos são encerrados.
 
 `ADB`, `LIRA_P2P_NODE`, `LIRA_ANDROID_PEER` e `LIRA_ANDROID_APK` permitem escolher
 ferramentas e executáveis já compilados. O catálogo de teste é aceito por intent
@@ -111,6 +122,8 @@ com conexão direta desativada, descobrem o relay pelo catálogo, reservam uma
 rota WSS e confirmam chat nos dois sentidos. Os relatórios ficam em
 `target/render-relay-e2e-*`. O transporte conserva o domínio original durante
 TLS para enviar SNI e validar o certificado, mesmo quando TCP/QUIC usam DNS.
+`LIRA_TEST_RENDER_VOICE=1` acrescenta a medição de voz sintética nos dois
+sentidos pelo serviço público, sempre sem saída física de áudio.
 
 O workflow **Android** compila o APK ARM64 e a variante x86_64 de teste, executa
 o teste no emulador e guarda APKs e relatórios como artefatos. Após a aprovação

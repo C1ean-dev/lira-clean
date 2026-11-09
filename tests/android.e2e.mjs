@@ -44,6 +44,7 @@ try {
   const tests=join(root,'android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk')
   android('install','-r',apk);android('install','-r',tests);android('shell','pm','clear','dev.lira.clean')
   android('shell','pm','grant','dev.lira.clean','android.permission.POST_NOTIFICATIONS')
+  android('shell','pm','grant','dev.lira.clean','android.permission.RECORD_AUDIO')
   android('shell','input','keyevent','KEYCODE_WAKEUP');android('shell','wm','dismiss-keyguard')
   for(const restore of [false,true]){
     android('shell','am','force-stop','dev.lira.clean')

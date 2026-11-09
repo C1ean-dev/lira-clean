@@ -6,7 +6,7 @@ publish = false
 default-run = "lira-clean"
 
 [features]
-native-media = ["dep:libp2p-stream"]
+native-media = ["dep:libp2p-stream", "dep:opus"]
 
 [dependencies]
 axum = "0.8"
@@ -16,6 +16,7 @@ chacha20poly1305 = "0.10"
 futures = "0.3"
 libp2p = { version = "0.57", features = ["autonat", "dcutr", "dns", "ed25519", "gossipsub", "identify", "kad", "macros", "mdns", "noise", "quic", "relay", "tcp", "tokio", "upnp", "request-response", "json", "serde", "websocket", "yamux"] }
 libp2p-stream = { version = "=0.5.0-alpha", optional = true }
+opus = { version = "0.4", optional = true }
 ring = "0.17"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -24,6 +25,8 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 
 [dev-dependencies]
+jpeg-decoder = "0.3"
+jpeg-encoder = "0.6"
 rcgen = "0.13"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

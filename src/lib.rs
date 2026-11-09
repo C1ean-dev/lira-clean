@@ -2,6 +2,8 @@
 
 pub mod call;
 pub mod internet;
+#[cfg(feature = "native-media")]
+pub mod media;
 pub mod room;
 pub mod social;
 pub mod web;

@@ -54,7 +54,16 @@ try {
   await wait(async()=> (await bob({action:'snapshot',group})).messages.some(message=>message.text===outward && !message.local_only),'mensagem A para B',20000)
   await bob({action:'send',group,text:inward})
   await wait(async()=> (await alice({action:'snapshot',group})).messages.some(message=>message.text===inward && !message.local_only),'mensagem B para A',20000)
-  const result={catalogStatus:response.status,advertisedNodes:document.nodes.length,transport:'WSS Circuit Relay v2',route,bidirectionalChat:true}
+  if(process.env.LIRA_TEST_RENDER_VOICE==='1') {
+    await alice({action:'start_call',group});await bob({action:'start_call',group})
+    await wait(async()=> (await alice({action:'call_state'})).connected===1 && (await bob({action:'call_state'})).connected===1,'streams de voz',30000)
+    await alice({action:'fixture_tone'})
+    await wait(async()=> (await bob({action:'call_state'})).peers.some(peer=>peer.level>0.01),'áudio A para B antes da saída silenciada',10000)
+    await bob({action:'fixture_tone'})
+    await wait(async()=> (await alice({action:'call_state'})).peers.some(peer=>peer.level>0.01),'áudio B para A antes da saída silenciada',10000)
+    await alice({action:'end_call',group});await bob({action:'end_call',group})
+  }
+  const result={catalogStatus:response.status,advertisedNodes:document.nodes.length,transport:'WSS Circuit Relay v2',route,bidirectionalChat:true,bidirectionalVoice:process.env.LIRA_TEST_RENDER_VOICE==='1'}
   writeFileSync(join(data,'result.json'),JSON.stringify(result,null,2))
   console.log(JSON.stringify(result));console.log('Relatórios: '+data)
 } finally {

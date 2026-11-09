@@ -51,6 +51,9 @@ public final class LiraJourney extends Instrumentation {
             launch();
             waitText("Ainda sem mensagens");
             tap("Configurações"); set("Seu nome", "Mika Android"); tap("Salvar nome");
+            tap("Natureza"); waitText("Aparência");
+            if(getTargetContext().getSharedPreferences("appearance",0).getInt("theme",0)!=2)throw new AssertionError("O tema Natureza não persistiu.");
+            tap("Noite"); waitText("Aparência");
             waitText("Nós no catálogo local: 1"); waitText("A sincronização é automática quando o catálogo muda.");
             tap("Voltar ao chat"); tap("Criar sala"); set("Nome da sala", "Minha sala Android"); tap("Criar");
             waitGone("Nome da sala"); waitText("Minha sala Android"); tap("Compartilhar convite"); tap("Copiar convite");
@@ -82,10 +85,25 @@ public final class LiraJourney extends Instrumentation {
             getUiAutomation().performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS);
             tap("Chamada na sala Sala Android E2E");
             waitText("Sala Android E2E"); waitText("Conectado via relay");
+            tap("Entrar na chamada"); waitText("Chamada conectada · 1 pares");
+            tap("Ativar microfone"); waitText("Silenciar microfone");
+            deadline = SystemClock.uptimeMillis() + 20000;
+            boolean voice = false;
+            do {
+                JSONArray peers = peer(new JSONObject().put("action","call_state")).getJSONArray("peers");
+                for(int index=0;index<peers.length();index++) if(peers.getJSONObject(index).optDouble("level")>0.01)voice=true;
+                if(!voice)SystemClock.sleep(200);
+            } while(!voice && SystemClock.uptimeMillis()<deadline);
+            if(!voice)throw new AssertionError("Áudio Android não chegou ao participante Rust antes da saída silenciada.");
+            peer(new JSONObject().put("action","fixture_tone"));
+            waitText("voz recebida");
+            tap("Silenciar microfone"); waitText("Ativar microfone");
+            tap("Silenciar saída"); waitText("Ativar saída");
+            tap("Sair da chamada"); waitText("Entrar na chamada");
             peer(new JSONObject().put("action", "end_call").put("group", group));
             SystemClock.sleep(2500);
             if (callCount() != 0) throw new AssertionError("O aviso de chamada encerrada permaneceu ativo.");
-            report.putString("stream", "Android: perfil, salas, chat por relay, serviço com tela fechada, aviso de chamada sem duplicação e abertura pela notificação passaram.\n");
+            report.putString("stream", "Android [--muted]: perfil, salas, chat por relay, aviso com tela fechada, entrada e saída da chamada, voz nos dois sentidos antes da saída silenciada e controles de microfone passaram.\n");
             finish(ActivityResult.OK, report);
         } catch (Throwable failure) {
             report.putString("stream", "FAIL: " + failure + "\nUI: " + dump() + "\n");

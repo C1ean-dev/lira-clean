@@ -21,6 +21,7 @@ public final class BackgroundCallsService extends Service {
     private volatile boolean running;
     private int nextNotification = 1000;
     private NotificationManager notifications;
+    private boolean inCall;
 
     static android.content.SharedPreferences preferences(Context context) { return context.getSharedPreferences("background-calls", MODE_PRIVATE); }
     static boolean enabled(Context context) { return preferences(context).getBoolean("enabled", true); }
@@ -49,21 +50,33 @@ public final class BackgroundCallsService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if ((intent != null && "stop".equals(intent.getAction())) || !enabled(this)) {
+        if (intent != null && "call".equals(intent.getAction())) inCall = true;
+        if (intent != null && "end-call".equals(intent.getAction())) inCall = false;
+        if (intent != null && "stop-call".equals(intent.getAction())) {
+            CallAudio.stop(); worker.execute(()->NativeCore.request("{\"action\":\"stop_audio_call\"}")); inCall = false;
+        }
+        if ((intent != null && "stop".equals(intent.getAction())) || (!enabled(this) && !inCall)) {
+            if (inCall) { CallAudio.stop(); NativeCore.request("{\"action\":\"stop_audio_call\"}"); inCall = false; }
             preferences(this).edit().putBoolean("enabled", false).apply();
             if (!MainActivity.visible) worker.execute(NativeCore::stop);
             stopSelf(); return START_NOT_STICKY;
         }
         Notification connected = new Notification.Builder(this, CONNECTION)
                 .setSmallIcon(dev.lira.clean.R.drawable.lira_icon).setContentTitle("Lira Clean conectado")
-                .setContentText("Recebendo chamadas e mensagens em segundo plano")
+                .setContentText(inCall ? "Chamada de voz ativa · toque para abrir" : "Recebendo chamadas e mensagens em segundo plano")
                 .setOngoing(true).setCategory(Notification.CATEGORY_SERVICE)
                 .setContentIntent(open("", false, CONNECTION_ID))
-                .addAction(new Notification.Action.Builder(null, "Desativar segundo plano",
-                        PendingIntent.getService(this, 1, new Intent(this, BackgroundCallsService.class).setAction("stop"), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build())
+                .addAction(new Notification.Action.Builder(null, inCall ? "Encerrar chamada" : "Desativar segundo plano",
+                        PendingIntent.getService(this, inCall ? 2 : 1, new Intent(this, BackgroundCallsService.class).setAction(inCall ? "stop-call" : "stop"), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build())
                 .build();
-        if (Build.VERSION.SDK_INT >= 34) startForeground(CONNECTION_ID, connected, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
-        else startForeground(CONNECTION_ID, connected);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) startForeground(CONNECTION_ID, connected, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING | (inCall ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE : 0));
+            else startForeground(CONNECTION_ID, connected);
+        } catch(SecurityException denied) {
+            inCall=false;CallAudio.stop();worker.execute(()->NativeCore.request("{\"action\":\"stop_audio_call\"}"));
+            android.util.Log.w("LiraAndroid","O Android não permitiu iniciar a chamada em segundo plano.");
+            stopSelf();return START_NOT_STICKY;
+        }
         if (!running) {
             running = true;
             worker.scheduleWithFixedDelay(this::pollCalls, 0, 1, TimeUnit.SECONDS);
@@ -112,6 +125,8 @@ public final class BackgroundCallsService extends Service {
         return PendingIntent.getActivity(this, id, activity, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
     @Override public void onDestroy() {
+        CallAudio.stop();
+        if(inCall)worker.execute(()->NativeCore.request("{\"action\":\"stop_audio_call\"}"));
         running = false;
         worker.execute(() -> { for (int id : announced.values()) notifications.cancel(id); announced.clear(); });
         worker.shutdown();

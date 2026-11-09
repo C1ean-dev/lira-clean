@@ -1,7 +1,7 @@
 use super::{MobileCore, TestNetwork};
 use jni::{
     Env, native_method,
-    objects::{Global, JObject, JString},
+    objects::{Global, JObject, JShortArray, JString},
 };
 use serde_json::json;
 use std::{
@@ -12,6 +12,48 @@ use std::{
 static CORE: Mutex<Option<MobileCore>> = Mutex::new(None);
 // Holds the application context for the process lifetime, never an Activity.
 static CONTEXT: OnceLock<Global<JObject<'static>>> = OnceLock::new();
+
+#[allow(deprecated)]
+const _: jni::NativeMethod = native_method! {
+    java_type = "dev.lira.clean.NativeCore",
+    static extern fn capture(samples: [short]),
+};
+#[allow(deprecated)]
+const _: jni::NativeMethod = native_method! {
+    java_type = "dev.lira.clean.NativeCore",
+    static extern fn playback() -> [short],
+};
+
+fn capture(
+    env: &mut Env<'_>,
+    _class: jni::objects::JClass<'_>,
+    samples: JShortArray<'_>,
+) -> jni::errors::Result<()> {
+    if samples.len(env)? != 480 {
+        return Ok(());
+    }
+    let mut pcm = [0_i16; 480];
+    samples.get_region(env, 0, &mut pcm)?;
+    if let Ok(core) = CORE.lock()
+        && let Some(core) = core.as_ref()
+    {
+        core.capture(&pcm);
+    }
+    Ok(())
+}
+fn playback<'local>(
+    env: &mut Env<'local>,
+    _class: jni::objects::JClass<'local>,
+) -> jni::errors::Result<JShortArray<'local>> {
+    let pcm = CORE
+        .lock()
+        .ok()
+        .and_then(|core| core.as_ref().map(MobileCore::playback))
+        .unwrap_or_else(|| vec![0; 480]);
+    let array = env.new_short_array(480)?;
+    array.set_region(env, 0, &pcm)?;
+    Ok(array)
+}
 
 // jni 0.22's generated ABI check uses AtomicBool::fetch_update, renamed in
 // Rust 1.99. Keep this allowance restricted to the upstream macro expansion.

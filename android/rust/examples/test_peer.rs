@@ -41,6 +41,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 async fn request(State(core): State<Arc<Mutex<MobileCore>>>, body: String) -> Json<Value> {
     let result = tokio::task::spawn_blocking(move || {
+        if serde_json::from_str::<Value>(&body)
+            .ok()
+            .is_some_and(|request| request["action"] == "fixture_tone")
+        {
+            let Ok(core) = core.lock() else {
+                return serde_json::json!({"ok":false});
+            };
+            let result = core.request(r#"{"action":"microphone","enabled":true}"#);
+            if result["ok"] != true {
+                return result;
+            }
+            for frame in 0..200 {
+                let samples = (0..480)
+                    .map(|sample| {
+                        (((frame * 480 + sample) as f32 * std::f32::consts::TAU * 440.0 / 48000.0)
+                            .sin()
+                            * 4000.0) as i16
+                    })
+                    .collect::<Vec<_>>();
+                core.capture(&samples);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            return serde_json::json!({"ok":true});
+        }
         core.lock()
             .map(|core| core.request(&body))
             .unwrap_or_else(|_| serde_json::json!({"ok":false}))

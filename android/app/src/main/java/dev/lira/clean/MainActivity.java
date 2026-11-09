@@ -37,6 +37,11 @@ public final class MainActivity extends Activity {
     private JSONObject catalogConfig;
     private LinearLayout sourceList;
     private TextView catalogSummary;
+    private LiraStyle style;
+    private TextView callStatus;
+    private Button joinCall, micButton, muteButton, leaveCall;
+    private JSONObject callState;
+    private String pendingCall;
     private final Runnable poll = new Runnable() {
         @Override public void run() {
             if (!active || !ready || polling) return;
@@ -47,7 +52,7 @@ public final class MainActivity extends Activity {
                 polling = false;
                 if (screen == targetScreen) {
                     if (screen == 1) updateCatalogSummary(data);
-                    else if (java.util.Objects.equals(requestedGroup, group)) renderSnapshot(data);
+                    else if (java.util.Objects.equals(requestedGroup, group)) { renderSnapshot(data); refreshCall(); }
                 }
                 if (active) main.postDelayed(this, 900);
             }, () -> { polling = false; if (active) main.postDelayed(this, 2000); });
@@ -56,6 +61,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        style = new LiraStyle(this);
         if (saved != null) group = saved.getString("group");
         openCall(getIntent());
         showChat();
@@ -104,13 +110,14 @@ public final class MainActivity extends Activity {
         if (isDestroyed()) return;
         status.setText(message);
         Button retry = new Button(this); retry.setText("Tentar novamente"); page.addView(retry);
+        style.button(retry);
         retry.setOnClickListener(view -> { finish(); startActivity(new Intent(this, MainActivity.class)); });
     }
 
     @Override protected void onStart() { super.onStart(); active = true; visible = true; startNetwork(); }
     @Override protected void onStop() {
         active = false; visible = false; main.removeCallbacks(poll);
-        if (!BackgroundCallsService.enabled(this)) { ready = false; network.execute(NativeCore::stop); }
+        if (!BackgroundCallsService.enabled(this) && !CallAudio.isRunning()) { ready = false; network.execute(NativeCore::stop); }
         super.onStop();
     }
     @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); openCall(intent); showChat(); }
@@ -125,23 +132,28 @@ public final class MainActivity extends Activity {
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
     private TextView text(LinearLayout parent, String value, int size) {
         TextView view = new TextView(this); view.setText(value); view.setTextSize(size);
-        view.setTextColor(Color.rgb(235, 238, 243)); view.setPadding(0, dp(6), 0, dp(6));
+        style.text(view, size >= 18); view.setPadding(0, dp(5), 0, dp(5));
         parent.addView(view); return view;
     }
     private Button button(LinearLayout parent, String label, Runnable action) {
         Button view = new Button(this); view.setText(label); view.setAllCaps(false);
-        view.setOnClickListener(ignored -> { if (ready) action.run(); }); parent.addView(view); return view;
+        style.button(view); view.setContentDescription(label);
+        view.setOnClickListener(ignored -> { if (ready) action.run(); });
+        LinearLayout.LayoutParams params = parent.getOrientation() == LinearLayout.HORIZONTAL ? new LinearLayout.LayoutParams(0,-2,1) : new LinearLayout.LayoutParams(-1,-2);
+        params.setMargins(dp(2),dp(3),dp(2),dp(3)); parent.addView(view,params); return view;
     }
     private EditText input(LinearLayout parent, String label, int max, boolean multiline) {
         text(parent, label, 14);
         EditText editor = new EditText(this); editor.setContentDescription(label); editor.setHint(label);
-        editor.setTextColor(Color.WHITE); editor.setHintTextColor(Color.LTGRAY);
+        style.text(editor, false); editor.setTextSize(13); editor.setHintTextColor(style.muted);
+        editor.setBackground(style.surface(this,LiraStyle.GROUND)); editor.setPadding(dp(10),dp(8),dp(10),dp(8));
         editor.setSingleLine(!multiline); editor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(max)});
         parent.addView(editor, new LinearLayout.LayoutParams(-1, -2)); return editor;
     }
     private void layout(String title, boolean scroll) {
+        setTitle(audioFixture() ? title+" [--muted]" : title);
         LinearLayout shell = new LinearLayout(this); shell.setOrientation(LinearLayout.VERTICAL);
-        shell.setPadding(dp(16), dp(10), dp(16), dp(10)); shell.setBackgroundColor(Color.rgb(22, 26, 34));
+        shell.setPadding(dp(16), dp(10), dp(16), dp(10)); shell.setBackgroundColor(LiraStyle.PANEL);
         shell.setOnApplyWindowInsetsListener((view, insets) -> {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
@@ -152,7 +164,10 @@ public final class MainActivity extends Activity {
             }
             return insets;
         });
-        text(shell, title, 24);
+        LinearLayout brand = new LinearLayout(this); brand.setOrientation(LinearLayout.HORIZONTAL); brand.setGravity(android.view.Gravity.CENTER_VERTICAL); shell.addView(brand);
+        ImageView logo = new ImageView(this); logo.setImageResource(R.drawable.lira_icon); logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO); brand.addView(logo,new LinearLayout.LayoutParams(dp(36),dp(36)));
+        TextView heading = text(brand, title, 28); heading.setPadding(dp(10),dp(4),0,dp(8));
+        heading.setContentDescription(title);
         page = new LinearLayout(this); page.setOrientation(LinearLayout.VERTICAL);
         if (scroll) { ScrollView scroller = new ScrollView(this); scroller.setFillViewport(true); scroller.addView(page); shell.addView(scroller, new LinearLayout.LayoutParams(-1, 0, 1)); }
         else shell.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -178,11 +193,21 @@ public final class MainActivity extends Activity {
         button(actions, "Entrar com convite", this::joinRoom);
         roomTitle = text(page, "Sua sala", 18);
         ScrollView messages = new ScrollView(this); history = new TextView(this);
-        history.setTextColor(Color.WHITE); history.setTextSize(16); history.setTextIsSelectable(true);
+        style.text(history,false); history.setTextSize(13); history.setTextIsSelectable(true);
+        history.setPadding(dp(10),dp(10),dp(10),dp(10)); messages.setBackground(style.surface(this,LiraStyle.GROUND));
         history.setContentDescription("Histórico de mensagens"); messages.addView(history);
         page.addView(messages, new LinearLayout.LayoutParams(-1, 0, 1));
-        draft = input(page, "Mensagem", 500, false);
-        button(page, "Enviar mensagem", () -> {
+        callStatus = text(page, "", 11); callStatus.setTextColor(style.muted);
+        LinearLayout callActions = new LinearLayout(this); callActions.setOrientation(LinearLayout.HORIZONTAL); page.addView(callActions);
+        joinCall = button(callActions, "Entrar na chamada", this::joinCall);
+        leaveCall = button(callActions, "Sair da chamada", this::leaveCall); leaveCall.setVisibility(View.GONE); leaveCall.setTextColor(LiraStyle.ERROR);
+        LinearLayout soundActions = new LinearLayout(this); soundActions.setOrientation(LinearLayout.HORIZONTAL); page.addView(soundActions);
+        micButton = button(soundActions,"Ativar microfone",this::toggleMicrophone); micButton.setVisibility(View.GONE);
+        muteButton = button(soundActions,"Silenciar saída",()-> { if(callState!=null) call(object("action","output_muted","muted",!callState.optBoolean("output_muted")),this::renderCall); }); muteButton.setVisibility(View.GONE);
+        LinearLayout composer = new LinearLayout(this); composer.setOrientation(LinearLayout.HORIZONTAL); page.addView(composer);
+        draft = new EditText(this); style.text(draft,false); draft.setTextSize(13); draft.setSingleLine(true); draft.setHint("Mensagem"); draft.setContentDescription("Mensagem"); draft.setHintTextColor(style.muted); draft.setFilters(new InputFilter[]{new InputFilter.LengthFilter(500)});
+        draft.setBackground(style.surface(this,LiraStyle.GROUND)); draft.setPadding(dp(8),dp(8),dp(8),dp(8)); composer.addView(draft,new LinearLayout.LayoutParams(0,-2,3));
+        Button send = button(composer, "Enviar mensagem", () -> {
             final String message = draft.getText().toString();
             call(object("action", "send", "group", group, "text", message), ignored -> {
                 if (draft.getText().toString().equals(message)) draft.setText("");
@@ -190,6 +215,7 @@ public final class MainActivity extends Activity {
                 refresh();
             });
         });
+        send.setText("Enviar");
         LinearLayout footer = new LinearLayout(this); footer.setOrientation(LinearLayout.HORIZONTAL); page.addView(footer);
         button(footer, "Compartilhar convite", () -> call(object("action", "invite", "group", group), data -> {
             final String invite = data.optString("invite");
@@ -203,6 +229,7 @@ public final class MainActivity extends Activity {
         }));
         button(footer, "Configurações", this::showSettings);
         refresh();
+        refreshCall();
     }
 
     private void renderSnapshot(JSONObject data) {
@@ -216,7 +243,11 @@ public final class MainActivity extends Activity {
                 names[index] = list.optJSONObject(index).optString("name");
                 if (list.optJSONObject(index).optString("code").equals(group)) chosen = index;
             }
-            rooms.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+            rooms.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, names) {
+                private View themed(View view) { if(view instanceof TextView){style.text((TextView)view,false);((TextView)view).setTextSize(12);view.setBackgroundColor(LiraStyle.SURFACE);}return view; }
+                @Override public View getView(int position, View recycled, android.view.ViewGroup parent){return themed(super.getView(position,recycled,parent));}
+                @Override public View getDropDownView(int position, View recycled, android.view.ViewGroup parent){return themed(super.getDropDownView(position,recycled,parent));}
+            });
             rooms.setSelection(chosen, false);
             rooms.post(() -> selecting = false);
         }
@@ -258,11 +289,16 @@ public final class MainActivity extends Activity {
     private void showSettings() {
         screen = 1; layout("Configurações", true);
         button(page, "Voltar ao chat", this::showChat);
+        text(page,"Aparência",20);
+        LinearLayout themes = new LinearLayout(this); themes.setOrientation(LinearLayout.HORIZONTAL); page.addView(themes);
+        String[] themeNames = {"Noite","Dia","Natureza"};
+        for(int index=0;index<themeNames.length;index++) { final int chosen=index; Button theme=button(themes,themeNames[index],()-> {getSharedPreferences("appearance",MODE_PRIVATE).edit().putInt("theme",chosen).apply();style=new LiraStyle(this);showSettings();});if(index==style.index)theme.setText("✓ "+themeNames[index]); }
         identity = text(page, "Perfil", 18);
         EditText name = input(page, "Seu nome", 24, false);
         call(object("action", "profile"), data -> { if (screen == 1) name.setText(data.optString("name")); });
         button(page, "Salvar nome", () -> call(object("action", "save_name", "name", name.getText().toString()), ignored -> notice("Nome salvo.")));
         CheckBox background = new CheckBox(this); background.setText("Receber chamadas com o app fechado"); background.setTextColor(Color.WHITE);
+        background.setTypeface(style.body); background.setTextColor(style.ink); background.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
         background.setChecked(BackgroundCallsService.enabled(this)); page.addView(background);
         background.setOnCheckedChangeListener((view, checked) -> {
             BackgroundCallsService.preferences(this).edit().putBoolean("enabled", checked).apply();
@@ -293,6 +329,7 @@ public final class MainActivity extends Activity {
                 new AlertDialog.Builder(this).setTitle("Nós conhecidos").setMessage(description.toString()).setPositiveButton("Fechar", null).show();
             }));
             CheckBox relay = new CheckBox(this); relay.setText("Oferecer relay público quando acessível"); relay.setTextColor(Color.WHITE);
+            relay.setTypeface(style.body); relay.setTextColor(style.ink); relay.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
             relay.setChecked(catalogConfig.optBoolean("offer_relay")); page.addView(relay);
             relay.setOnCheckedChangeListener((view, checked) -> { put(catalogConfig, "offer_relay", checked); saveCatalogs(); });
             text(page, "Oferecer relay usa bateria e dados enquanto o aplicativo estiver em execução.", 13);
@@ -312,11 +349,74 @@ public final class MainActivity extends Activity {
         });
         refresh();
     }
+    private boolean audioFixture() { return (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0 && getIntent().getStringExtra("fixture_catalog") != null; }
+    private void joinCall() {
+        if(group == null)return;
+        pendingCall = group;
+        if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 3); return;
+        }
+        startAudioCall();
+    }
+    private void startAudioCall() {
+        final String requested = pendingCall; pendingCall = null;
+        if(requested == null || !active)return;
+        call(object("action","start_call","group",requested), data -> {
+            if(!active) {call(object("action","end_call","group",requested),ignored -> {});return;}
+            try {
+                startForegroundService(new Intent(this,BackgroundCallsService.class).setAction("call"));
+                CallAudio.start(this,requested,audioFixture()); renderCall(data);
+            } catch (RuntimeException unavailable) {
+                CallAudio.stop(); call(object("action","end_call","group",requested),ignored -> {});
+                startService(new Intent(this,BackgroundCallsService.class).setAction("end-call"));
+                notice("Não foi possível iniciar o áudio. Confira a permissão do microfone.");
+            }
+        });
+    }
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request,permissions,results);
+        if(request == 3) {
+            if(results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)startAudioCall();
+            else {pendingCall=null;notice("Permita o microfone para entrar na chamada. Você pode continuar usando o chat.");}
+        }
+    }
+    private void leaveCall() {
+        if(callState==null)return;
+        final String current=callState.optString("group");
+        CallAudio.stop();
+        call(object("action","end_call","group",current),data -> {renderCall(data);startService(new Intent(this,BackgroundCallsService.class).setAction("end-call"));});
+    }
+    private void toggleMicrophone() {
+        if(callState==null)return;
+        final boolean enabled=!callState.optBoolean("microphone");
+        if(!enabled)CallAudio.microphone(false);
+        call(object("action","microphone","enabled",enabled),data -> {CallAudio.microphone(enabled);renderCall(data);});
+    }
+    private void refreshCall() {
+        if(!ready || screen!=0)return;
+        String failure=CallAudio.takeFailure(); if(failure!=null)notice(failure);
+        call(object("action","call_state"),this::renderCall);
+    }
+    private void renderCall(JSONObject data) {
+        callState=data;
+        if(screen!=0 || data==null || callStatus==null)return;
+        boolean joined=data.optBoolean("active");
+        joinCall.setVisibility(joined ? View.GONE : View.VISIBLE);
+        leaveCall.setVisibility(joined ? View.VISIBLE : View.GONE);
+        micButton.setVisibility(joined ? View.VISIBLE : View.GONE);muteButton.setVisibility(joined ? View.VISIBLE : View.GONE);
+        micButton.setText(data.optBoolean("microphone") ? "Silenciar microfone" : "Ativar microfone");micButton.setContentDescription(micButton.getText());
+        muteButton.setText(data.optBoolean("output_muted") ? "Ativar saída" : "Silenciar saída");muteButton.setContentDescription(muteButton.getText());
+        StringBuilder description=new StringBuilder(joined ? "Chamada conectada · "+data.optInt("connected")+" pares" : "Chamada de voz · microfone desligado ao entrar");
+        JSONArray peers=data.optJSONArray("peers");
+        for(int index=0;peers!=null && index<peers.length();index++)description.append("\n").append(peers.optJSONObject(index).optString("name")).append(peers.optJSONObject(index).optDouble("level")>0.01 ? " · voz recebida" : "");
+        callStatus.setText(description);callStatus.setTextColor(joined ? LiraStyle.ONLINE : style.muted);
+    }
     private void renderSources() {
         sourceList.removeAllViews(); JSONArray sources = catalogConfig.optJSONArray("sources");
         for (int index = 0; index < sources.length(); index++) {
             final int position = index; final JSONObject source = sources.optJSONObject(index);
             CheckBox enabled = new CheckBox(this); enabled.setText("Ativar catálogo " + (index + 1)); enabled.setTextColor(Color.WHITE); enabled.setChecked(source.optBoolean("enabled")); sourceList.addView(enabled);
+            enabled.setTypeface(style.body); enabled.setTextColor(style.ink); enabled.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
             text(sourceList, source.optString("url"), 13).setTextIsSelectable(true);
             enabled.setOnCheckedChangeListener((view, checked) -> { put(source, "enabled", checked); saveCatalogs(); });
             button(sourceList, "Remover catálogo " + (index + 1), () -> {

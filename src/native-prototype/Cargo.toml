@@ -19,7 +19,6 @@ lira-clean = { path = "../..", features = ["native-media"] }
 jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = "0.6"
 nnnoiseless = { version = "0.5.2", default-features = false }
-opus = "0.4"
 rfd = { version = "0.17.2", default-features = false }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

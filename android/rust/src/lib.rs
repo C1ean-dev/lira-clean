@@ -2,18 +2,27 @@
 use futures::{FutureExt as _, StreamExt as _};
 use lira_clean::{
     internet::{Invite, directory, routing::Settings},
+    media::{Media, link::Kind},
     room::{Command, Conversation, Handle, Node},
     wire,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 use tokio::{runtime::Runtime, sync::oneshot};
 
 #[cfg(target_os = "android")]
 mod jni_bridge;
 
 type Result<T> = std::result::Result<T, String>;
+type AudioMixer = Box<dyn Fn(&mut [f32]) + Send>;
 
 fn room_error(error: lira_clean::room::RoomError) -> String {
     use lira_clean::room::RoomError;
@@ -37,11 +46,21 @@ pub struct TestNetwork {
 }
 
 pub struct MobileCore {
+    media: Arc<Media>,
+    active_call: Arc<Mutex<Option<ActiveCall>>>,
+    output_muted: Arc<AtomicBool>,
+    mixer: Mutex<AudioMixer>,
     runtime: Runtime,
     handle: Handle,
     wake: std::sync::Arc<tokio::sync::Notify>,
     failure: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    testing: bool,
+}
+
+#[derive(Clone)]
+struct ActiveCall {
+    group: String,
+    session: String,
+    microphone: bool,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +78,10 @@ enum Request {
     CallAlerts,
     StartCall { group: String },
     EndCall { group: String },
+    StopAudioCall,
+    CallState,
+    Microphone { enabled: bool },
+    OutputMuted { muted: bool },
     Configure { config: directory::Config },
     Sync,
 }
@@ -113,6 +136,22 @@ impl MobileCore {
             )
         };
         let wake = node.catalog_waker();
+        let media = Arc::new(
+            Media::new(
+                runtime.handle().clone(),
+                node.native_identity().public().to_peer_id(),
+                node.native_streams(),
+                false,
+                node.native_identity(),
+                vec![],
+            )
+            .map_err(|error| format!("Não foi possível iniciar o áudio: {error}"))?,
+        );
+        let active_call = Arc::new(Mutex::new(None::<ActiveCall>));
+        let output_muted = Arc::new(AtomicBool::new(test.loopback));
+        let mixer =
+            Mutex::new(Box::new(media.mixer(false, output_muted.clone()))
+                as Box<dyn Fn(&mut [f32]) + Send>);
         let failure = std::sync::Arc::new(std::sync::Mutex::new(None));
         let failed = failure.clone();
         runtime.spawn(async move {
@@ -122,6 +161,60 @@ impl MobileCore {
                 *message = Some(
                     "A rede foi interrompida. Feche e abra o aplicativo para reconectar.".into(),
                 );
+            }
+        });
+        runtime.spawn({
+            let media = media.clone();
+            let active = active_call.clone();
+            let handle = handle.clone();
+            async move {
+                loop {
+                    let current = active.lock().ok().and_then(|call| call.clone());
+                    if let Some(call) = current {
+                        let (reply, result) = oneshot::channel();
+                        if handle
+                            .send(Command::Call(
+                                lira_clean::call::Request {
+                                    group: call.group.clone(),
+                                    session: call.session.clone(),
+                                    channel: None,
+                                    action: lira_clean::call::Action::Sync {
+                                        sharing: false,
+                                        screen_audio: false,
+                                        after: 0,
+                                    },
+                                },
+                                reply,
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if let Ok(Ok(view)) = result.await {
+                            let (reply, result) = oneshot::channel();
+                            if handle
+                                .send(Command::GroupInvite(call.group.clone(), reply))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if let Ok(invite) = result.await {
+                                // Serialize sync and leaving so a late network response
+                                // cannot recreate an ended audio session.
+                                if let Ok(current) = active.lock()
+                                    && current
+                                        .as_ref()
+                                        .is_some_and(|value| value.session == call.session)
+                                {
+                                    let _ = media.sync(&call.session, view.peers, invite);
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
             }
         });
         let worker = handle.clone();
@@ -149,12 +242,47 @@ impl MobileCore {
             }
         });
         Ok(Self {
+            media,
+            active_call,
+            output_muted,
+            mixer,
             runtime,
             handle,
             wake,
             failure,
-            testing: test.loopback,
         })
+    }
+
+    pub fn capture(&self, samples: &[i16]) {
+        if samples.len() != 480 {
+            return;
+        }
+        if let Ok(active) = self.active_call.lock()
+            && active.as_ref().is_some_and(|call| call.microphone)
+        {
+            self.media.outgoing().media(
+                Kind::Mic,
+                samples
+                    .iter()
+                    .flat_map(|sample| sample.to_le_bytes())
+                    .collect(),
+            );
+        }
+    }
+    pub fn playback(&self) -> Vec<i16> {
+        let mut samples = [0.0_f32; 480];
+        if let Ok(mixer) = self.mixer.lock() {
+            mixer(&mut samples);
+        }
+        samples
+            .iter()
+            .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
+            .collect()
+    }
+    fn call_state(&self) -> Value {
+        let active = self.active_call.lock().ok().and_then(|value| value.clone());
+        let peers = self.media.peers();
+        json!({"active":active.is_some(),"group":active.as_ref().map(|value|&value.group),"microphone":active.as_ref().is_some_and(|value|value.microphone),"output_muted":self.output_muted.load(Relaxed),"connected":peers.iter().filter(|peer|peer.online.load(Relaxed)).count(),"peers":peers.iter().map(|peer|json!({"name":peer.person.name,"connected":peer.online.load(Relaxed),"level":peer.incoming.lock().map(|incoming|incoming.voice_level).unwrap_or_default()})).collect::<Vec<_>>()})
     }
 
     async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T> {
@@ -243,6 +371,18 @@ impl MobileCore {
                 json!({"invite":self.ask(|reply|Command::CopyInvite(group,reply)).await?.ok_or("Sala não encontrada.")?}),
             ),
             Request::Leave { group } => {
+                let in_call = self
+                    .active_call
+                    .lock()
+                    .map_err(|_| "Chamada indisponível.")?
+                    .as_ref()
+                    .is_some_and(|call| call.group == group);
+                if in_call {
+                    Box::pin(self.execute(Request::EndCall {
+                        group: group.clone(),
+                    }))
+                    .await?;
+                }
                 self.ask(|reply| Command::LeaveGroup(group, reply))
                     .await?
                     .map_err(room_error)?;
@@ -271,16 +411,31 @@ impl MobileCore {
             Request::CallAlerts => serde_json::to_value(self.ask(Command::IncomingCalls).await?)
                 .map_err(|_| "Resposta inválida.".into()),
             Request::StartCall { group } => {
-                if !self.testing {
-                    return Err("Comando disponível apenas no participante de teste.".into());
+                let current = self
+                    .active_call
+                    .lock()
+                    .map_err(|_| "Chamada indisponível.")?
+                    .clone();
+                if let Some(current) = current {
+                    if current.group == group {
+                        return Ok(self.call_state());
+                    }
+                    return Err("Saia da chamada atual antes de entrar em outra sala.".into());
                 }
-                // Signaling-only, used by the local peer fixture. Android UI
-                // never claims to capture audio until its audio backend exists.
+                use ring::rand::{SecureRandom as _, SystemRandom};
+                let mut bytes = [0_u8; 16];
+                SystemRandom::new()
+                    .fill(&mut bytes)
+                    .map_err(|_| "Não foi possível criar a sessão.")?;
+                let session = bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
                 self.ask(|reply| {
                     Command::Call(
                         lira_clean::call::Request {
-                            group,
-                            session: "aabbccddeeff00112233445566778899".into(),
+                            group: group.clone(),
+                            session: session.clone(),
                             channel: None,
                             action: lira_clean::call::Action::JoinNative,
                         },
@@ -289,17 +444,39 @@ impl MobileCore {
                 })
                 .await?
                 .map_err(room_error)?;
-                Ok(Value::Null)
+                let invite = self
+                    .ask(|reply| Command::GroupInvite(group.clone(), reply))
+                    .await?;
+                self.media
+                    .sync(&session, vec![], invite)
+                    .map_err(|error| error.to_string())?;
+                *self
+                    .active_call
+                    .lock()
+                    .map_err(|_| "Chamada indisponível.")? = Some(ActiveCall {
+                    group,
+                    session,
+                    microphone: false,
+                });
+                Ok(self.call_state())
             }
             Request::EndCall { group } => {
-                if !self.testing {
-                    return Err("Comando disponível apenas no participante de teste.".into());
+                let current = self
+                    .active_call
+                    .lock()
+                    .map_err(|_| "Chamada indisponível.")?
+                    .clone();
+                let Some(current) = current else {
+                    return Ok(self.call_state());
+                };
+                if current.group != group {
+                    return Err("A chamada está em outra sala.".into());
                 }
                 self.ask(|reply| {
                     Command::Call(
                         lira_clean::call::Request {
                             group,
-                            session: "aabbccddeeff00112233445566778899".into(),
+                            session: current.session,
                             channel: None,
                             action: lira_clean::call::Action::Leave,
                         },
@@ -308,7 +485,47 @@ impl MobileCore {
                 })
                 .await?
                 .map_err(room_error)?;
-                Ok(Value::Null)
+                *self
+                    .active_call
+                    .lock()
+                    .map_err(|_| "Chamada indisponível.")? = None;
+                self.media.clear();
+                Ok(self.call_state())
+            }
+            Request::CallState => Ok(self.call_state()),
+            Request::StopAudioCall => {
+                let current = self
+                    .active_call
+                    .lock()
+                    .map_err(|_| "Chamada indisponível.")?
+                    .clone();
+                if let Some(call) = current {
+                    Box::pin(self.execute(Request::EndCall { group: call.group })).await
+                } else {
+                    Ok(self.call_state())
+                }
+            }
+            Request::Microphone { enabled } => {
+                let mut active = self
+                    .active_call
+                    .lock()
+                    .map_err(|_| "Chamada indisponível.")?;
+                let call = active.as_mut().ok_or("Entre na chamada primeiro.")?;
+                self.media
+                    .outgoing()
+                    .control(if enabled {
+                        Kind::OpenMic
+                    } else {
+                        Kind::MuteMic
+                    })
+                    .map_err(|error| error.to_string())?;
+                call.microphone = enabled;
+                drop(active);
+                Ok(self.call_state())
+            }
+            Request::OutputMuted { muted } => {
+                self.output_muted.store(muted, Relaxed);
+                Ok(self.call_state())
             }
             Request::Configure { config } => {
                 self.ask(|reply| Command::ConfigureDirectory(config, reply))
@@ -371,6 +588,24 @@ mod tests {
             false
         );
         let peer = core.request(r#"{"action":"snapshot"}"#)["data"]["local"]["id"].clone();
+        let joined = core.request(&json!({"action":"start_call","group":group}).to_string());
+        assert_eq!(joined["ok"], true);
+        assert_eq!(joined["data"]["active"], true);
+        assert_eq!(joined["data"]["microphone"], false);
+        assert_eq!(
+            core.request(r#"{"action":"microphone","enabled":true}"#)["data"]["microphone"],
+            true
+        );
+        core.capture(&[0; 480]);
+        assert_eq!(core.playback(), vec![0; 480]); // isolated tests never reach physical output
+        assert_eq!(
+            core.request(r#"{"action":"stop_audio_call"}"#)["data"]["active"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"microphone","enabled":true}"#)["ok"],
+            false
+        );
         drop(core);
         let restored = MobileCore::start(
             profile.path(),

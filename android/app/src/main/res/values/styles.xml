@@ -1,0 +1,11 @@
+<resources>
+    <style name="LiraTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:colorAccent">#d1b5ff</item>
+        <item name="android:windowBackground">#151020</item>
+        <item name="android:colorBackground">#151020</item>
+        <item name="android:statusBarColor">#100c18</item>
+        <item name="android:navigationBarColor">#100c18</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

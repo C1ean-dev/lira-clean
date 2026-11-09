@@ -6,11 +6,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <application android:label="Lira Clean" android:theme="@android:style/Theme.Material.NoActionBar"
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <application android:label="Lira Clean" android:theme="@style/LiraTheme"
         android:icon="@drawable/lira_icon" android:allowBackup="false" android:dataExtractionRules="@xml/backup_rules"
         android:supportsRtl="true" android:usesCleartextTraffic="false">
         <service android:name=".BackgroundCallsService" android:exported="false"
-            android:foregroundServiceType="remoteMessaging" android:stopWithTask="false" />
+            android:foregroundServiceType="remoteMessaging|microphone" android:stopWithTask="false" />
         <activity android:name=".MainActivity" android:launchMode="singleTop" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
