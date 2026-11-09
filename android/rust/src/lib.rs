@@ -557,6 +557,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
+            core.request(r#"{"action":"profile"}"#)["data"]["name_selected"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"save_name","name":"   "}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"profile"}"#)["data"]["name_selected"],
+            false
+        );
+        assert_eq!(
             core.request(r#"{"action":"save_name","name":"Mika Android"}"#)["ok"],
             true
         );
@@ -615,6 +627,10 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(
+            restored.request(r#"{"action":"profile"}"#)["data"]["name_selected"],
+            true
+        );
         assert_eq!(
             restored.request(r#"{"action":"profile"}"#)["data"]["name"],
             "Mika Android"

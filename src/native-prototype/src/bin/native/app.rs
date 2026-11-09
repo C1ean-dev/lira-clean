@@ -111,6 +111,7 @@ pub struct App {
     media: Media,
     snapshot: Snapshot,
     social: Option<social::View>,
+    first_name: String,
     group: String,
     channel: String,
     friends: bool,
@@ -177,6 +178,7 @@ impl App {
             media,
             snapshot,
             social: None,
+            first_name: String::new(),
             friends: false,
             friend: None,
             message: String::new(),
@@ -227,6 +229,39 @@ impl App {
             .as_ref()
             .map(|view| view.profile.audio.clone())
             .unwrap_or_default()
+    }
+
+    fn choose_first_name(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Como você quer ser chamado?");
+        ui.label("Escolha o nome que as pessoas verão nas salas e chamadas.");
+        let label = ui.label("Seu nome");
+        let edit = ui
+            .add(egui::TextEdit::singleline(&mut self.first_name).char_limit(24))
+            .labelled_by(label.id);
+        let valid = wire::nickname(&self.first_name).is_ok();
+        let save = ui
+            .add_enabled(valid, egui::Button::new("Continuar"))
+            .clicked()
+            || (valid
+                && edit.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+        if save && let Some(view) = &self.social {
+            let mut profile = view.profile.clone();
+            profile.card.name = self.first_name.clone();
+            profile.name_selected = true;
+            let result = self
+                .core
+                .action(|reply| Command::SaveProfile(profile.clone(), reply));
+            if self.report(result) {
+                if let Some(view) = &mut self.social {
+                    view.profile = profile;
+                }
+                self.next_refresh = Instant::now();
+            }
+        }
+        if !self.notice.is_empty() {
+            ui.label(&self.notice);
+        }
     }
 
     fn diagnostic_state(&self) -> String {
@@ -1212,6 +1247,7 @@ impl App {
 
     fn people(&mut self, ui: &mut egui::Ui) {
         ui.heading("Usuários");
+        ui.small("A chamada da sala dispensa amizade.");
         ui.label(format!("{} (você)", self.snapshot.local.name));
         let mut conversation = None;
         for member in &self.snapshot.members {
@@ -1229,7 +1265,8 @@ impl App {
             );
             let mut invite = !contact
                 && ui
-                    .small_button(format!("Convidar {}", member.name))
+                    .small_button(format!("Adicionar {}", member.name))
+                    .on_hover_text("Enviar solicitação de amizade")
                     .clicked();
             context::menu(ui, &response, |ui| {
                 if ui.button("Copiar nome").clicked() {
@@ -2131,6 +2168,21 @@ impl eframe::App for App {
         self.check_media();
         self.refresh();
         self.record_diagnostics();
+        if self
+            .social
+            .as_ref()
+            .is_none_or(|view| !view.profile.name_selected)
+        {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                if self.social.is_some() {
+                    self.choose_first_name(ui);
+                } else {
+                    ui.label("Abrindo seu perfil…");
+                }
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         let ctx = ui.ctx().clone();
         let theme = &THEMES[self.theme];
         const RAIL_WIDTH: f32 = 66.0;

@@ -64,10 +64,12 @@ try{
   if(([DateTime]::UtcNow-$log.LastWriteTimeUtc).TotalSeconds -lt 2){throw '[--muted] Os catálogos não estabilizaram antes da atualização.'}
   $update=Get-Content (Join-Path $data 'update.json') -Raw
   $null=Invoke-RestMethod -Uri $second -Method Post -ContentType 'application/json' -Body $update
+  Click-Control $mika 'Entrar na chamada'
   $guest=Start-CatalogParticipant 'Nara' $second;$processes+=$guest;$null=Wait-Control $nara 'Ainda sem mensagens'
   Open-CatalogSettings $nara;$null=Wait-CatalogControl $nara 'Nós no catálogo local: 2';Close-CatalogSettings $nara
   Click-Control $nara 'Entrar com convite';Set-CatalogField $nara 'Link de convite' $invite;Click-Control $nara 'Confirmar grupo'
   Click-Control $mika 'Conexão P2P';Click-Control $nara 'Conexão P2P';$null=Wait-CatalogControl $mika 'Conectado via relay';$null=Wait-CatalogControl $nara 'Conectado via relay'
+  Click-Control $mika 'Usuários do grupo';$null=Wait-CatalogControl $mika 'Nara';Click-Control $mika 'Usuários do grupo'
   Open-CatalogSettings $mika;$null=Wait-CatalogControl $mika 'Nós no catálogo local: 2';Close-CatalogSettings $mika
   $payload=($update|ConvertFrom-Json).nodes[0].payload
   $deadline=[DateTime]::UtcNow.AddSeconds(15)
@@ -81,8 +83,13 @@ try{
   if($forwarded.Count -ne 1){throw '[--muted] O anúncio ficou em um ciclo de reenvio entre os catálogos.'}
   [IO.File]::WriteAllText((Join-Path $data 'stop-catalogs'),'offline')
   Send-CatalogChat $mika $nara 'Mika' 'Entramos com o catálogo fora do ar'
-  Click-Control $mika 'Entrar na chamada';Click-Control $nara 'Entrar na chamada';$null=Wait-CatalogControl $mika 'Chamada conectada · 1 pares'
+  foreach($name in @('Mika','Nara')) {
+    $profile=Get-Content (Join-Path $data "$name\profile\profile.json") -Raw|ConvertFrom-Json
+    if(@($profile.contacts.PSObject.Properties).Count){throw '[--muted] A sala não deve depender de solicitações de amizade.'}
+  }
+  Click-Control $nara 'Entrar na chamada';$null=Wait-CatalogControl $mika 'Chamada conectada · 1 pares'
   Click-Control $mika 'Ativar microfone';$null=Wait-CatalogControl $nara 'Voz de Mika recebida';Click-Control $mika 'Silenciar microfone';$null=Wait-CatalogControl $nara 'Microfone de Mika silenciado'
+  Click-Control $nara 'Ativar microfone';$null=Wait-CatalogControl $mika 'Voz de Nara recebida';Click-Control $nara 'Silenciar microfone'
   Close-Prototype $creator;$creator=Start-CatalogParticipant 'Mika' $first;$processes+=$creator
   $null=Wait-Control $mika 'Sala pelo catálogo';Click-Control $mika 'Sala pelo catálogo';Click-Control $mika 'Conexão P2P';$null=Wait-CatalogControl $mika 'Conectado via relay'
   Send-CatalogChat $mika $nara 'Mika' 'O cache sobreviveu ao reinício'

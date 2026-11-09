@@ -1048,6 +1048,7 @@ impl Node {
                 }
                 _ = call_heartbeat.tick() => {
                     self.direct_heartbeat();
+                    self.sync_room_members();
                     for group in self.groups.values_mut() {
                         if let Some(event) = group.call.heartbeat(&self.local.name) {
                             let _ = Self::publish(&mut self.swarm, group, &Packet::Media { event });
@@ -1270,14 +1271,17 @@ impl Node {
             }
             SwarmEvent::Behaviour(BehaviourEvent::Gossip(gossipsub::Event::Subscribed {
                 topic,
-                ..
+                peer_id,
             })) => {
                 let catalog = self.directory.document(4);
-                if let Some(group) = self
+                let code = self
                     .groups
                     .values()
                     .find(|group| group.topic.hash() == topic)
-                {
+                    .map(|group| group.info.code.clone());
+                if let Some(code) = code {
+                    self.send_room_state(peer_id, &code);
+                    let group = &self.groups[&code];
                     Self::announce(&mut self.swarm, group, &self.local.name);
                     if group.invite.is_some() {
                         let _ = Self::publish(
@@ -1393,8 +1397,15 @@ impl Node {
             .map_err(RoomError::Call)?;
         if let Some(event) = event {
             let signaling = matches!(event, call::Event::Signal { .. });
-            let sent = Self::publish(&mut self.swarm, group, &Packet::Media { event });
-            if signaling && !matches!(sent, Ok(true)) {
+            let packet = Packet::Media { event };
+            let sent = Self::publish(&mut self.swarm, group, &packet);
+            let code = group.info.code.clone();
+            let peers: Vec<_> = group.presence.keys().take(128).copied().collect();
+            let mut direct = false;
+            for peer in peers {
+                direct |= self.send_room_packet(peer, &code, &packet);
+            }
+            if signaling && !matches!(sent, Ok(true)) && !direct {
                 return Err(RoomError::Unavailable);
             }
         }

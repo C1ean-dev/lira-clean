@@ -271,6 +271,7 @@ impl Node {
 
     fn receive_private(&mut self, peer: PeerId, packet: Packet) -> Result<(), &'static str> {
         match packet {
+            Packet::Room { group, sealed } => self.receive_room_state(peer, &group, &sealed),
             Packet::Invite { card } => self.social.invite(peer, card, true),
             Packet::Accept { card }
                 if self
@@ -303,6 +304,107 @@ impl Node {
             .behaviour_mut()
             .social
             .send_request(&peer, packet)
+    }
+
+    pub(super) fn send_room_state(&mut self, peer: PeerId, code: &str) {
+        let presence = wire::Packet::Presence {
+            name: self.local.name.clone(),
+        };
+        self.send_room_packet(peer, code, &presence);
+        let event = self
+            .groups
+            .get(code)
+            .and_then(|group| group.call.presence(&self.local.name));
+        if let Some(event) = event {
+            self.send_room_packet(peer, code, &wire::Packet::Media { event });
+        }
+    }
+
+    pub(super) fn send_room_packet(
+        &mut self,
+        peer: PeerId,
+        code: &str,
+        packet: &wire::Packet,
+    ) -> bool {
+        if peer == *self.swarm.local_peer_id() || !self.swarm.is_connected(&peer) {
+            return false;
+        }
+        let sealed = self.groups.get(code).and_then(|group| {
+            let invite = group.invite.as_ref()?;
+            invite
+                .seal(
+                    self.swarm.local_peer_id(),
+                    &serde_json::to_vec(packet).ok()?,
+                )
+                .ok()
+        });
+        if let Some(sealed) = sealed {
+            self.send_private(
+                peer,
+                Packet::Room {
+                    group: code.to_owned(),
+                    sealed,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    fn receive_room_state(
+        &mut self,
+        peer: PeerId,
+        code: &str,
+        sealed: &[u8],
+    ) -> Result<(), &'static str> {
+        if sealed.len() > wire::MAX_PACKET + 64 {
+            return Err("Estado da sala muito grande.");
+        }
+        let group = self.groups.get_mut(code).ok_or("Sala não encontrada.")?;
+        let invite = group
+            .invite
+            .as_ref()
+            .ok_or("Convite da sala obrigatório.")?;
+        let clear = invite
+            .open(&peer, sealed)
+            .ok_or("Convite da sala inválido.")?;
+        let packet: wire::Packet =
+            serde_json::from_slice(&clear).map_err(|_| "Estado da sala inválido.")?;
+        let reply = match packet {
+            wire::Packet::Presence { name } => {
+                wire::nickname(&name)?;
+                group.expire_presence();
+                let unknown = !group.presence.contains_key(&peer);
+                Self::receive(group, peer, wire::Packet::Presence { name });
+                unknown
+            }
+            wire::Packet::Media { event } => {
+                group.call.receive(self.swarm.local_peer_id(), peer, event)
+            }
+            _ => return Err("Este canal aceita apenas presença e chamada da sala."),
+        };
+        if reply {
+            self.send_room_state(peer, code);
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_room_members(&mut self) {
+        let targets: Vec<_> = self
+            .groups
+            .iter()
+            .filter(|(_, group)| group.invite.is_some())
+            .flat_map(|(code, group)| {
+                group
+                    .presence
+                    .keys()
+                    .take(128)
+                    .map(move |peer| (*peer, code.clone()))
+            })
+            .collect();
+        for (peer, code) in targets {
+            self.send_room_state(peer, &code);
+        }
     }
 
     pub(super) fn direct_call(
@@ -348,5 +450,239 @@ impl Node {
                     .send_request(peer, Packet::Media { event });
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::internet::{Invite, routing::Settings};
+
+    #[tokio::test]
+    async fn invitation_authenticates_room_presence_and_call_without_friendship() {
+        let (mut node, _) = Node::with_internet(
+            "local".into(),
+            "Mika".into(),
+            false,
+            "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+            vec![],
+            None,
+            Some(Settings::default().without_port_mapping()),
+        )
+        .unwrap();
+        let invite = Invite::create("Sala compartilhada").unwrap();
+        let code = invite.group_id();
+        node.join_internet(invite.clone()).unwrap();
+        let remote = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let presence = wire::Packet::Presence {
+            name: "Nara".into(),
+        };
+        let sealed = invite
+            .seal(&remote, &serde_json::to_vec(&presence).unwrap())
+            .unwrap();
+        assert!(node.receive_room_state(remote, &code, &sealed).is_ok());
+        assert_eq!(node.groups[&code].presence[&remote].member.name, "Nara");
+        assert!(node.social.contacts().is_empty());
+        let event = call::Event::Presence {
+            session: "a".repeat(32),
+            name: "Nara".into(),
+            active: true,
+            channel: wire::GENERAL_CHANNEL.into(),
+            sharing: false,
+            screen_audio: false,
+            native: true,
+        };
+        let sealed = invite
+            .seal(
+                &remote,
+                &serde_json::to_vec(&wire::Packet::Media { event }).unwrap(),
+            )
+            .unwrap();
+        assert!(node.receive_room_state(remote, &code, &sealed).is_ok());
+        let local = *node.swarm.local_peer_id();
+        assert_eq!(
+            node.groups
+                .get_mut(&code)
+                .unwrap()
+                .call
+                .roster(&local.to_string(), "Mika")[0]
+                .name,
+            "Nara"
+        );
+        assert!(node.social.contacts().is_empty());
+
+        let forged = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        assert!(node.receive_room_state(forged, &code, &sealed).is_err());
+        let other = Invite::create("Outra sala").unwrap();
+        let sealed = other
+            .seal(&remote, &serde_json::to_vec(&presence).unwrap())
+            .unwrap();
+        assert!(node.receive_room_state(remote, &code, &sealed).is_err());
+        assert!(
+            node.receive_room_state(remote, &other.group_id(), &sealed)
+                .is_err()
+        );
+        assert!(
+            node.receive_room_state(remote, &code, &vec![0; wire::MAX_PACKET + 65])
+                .is_err()
+        );
+        let private = call::Event::Presence {
+            session: "b".repeat(32),
+            name: "Nara".into(),
+            active: true,
+            channel: wire::GENERAL_CHANNEL.into(),
+            sharing: false,
+            screen_audio: false,
+            native: true,
+        };
+        assert!(
+            node.receive_private(remote, Packet::Media { event: private })
+                .is_err()
+        );
+        assert!(node.direct_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn room_state_converges_over_direct_transport_without_gossip_or_friendship() {
+        use futures::StreamExt as _;
+        let make = |name: &str| {
+            Node::with_internet(
+                "local".into(),
+                name.into(),
+                false,
+                "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+                vec![],
+                None,
+                Some(Settings::default().without_port_mapping()),
+            )
+            .unwrap()
+            .0
+        };
+        let mut alice = make("Alice");
+        let mut bob = make("Bob");
+        let invite = Invite::create("Sala sem amizade").unwrap();
+        let code = invite.group_id();
+        for node in [&mut alice, &mut bob] {
+            node.join_internet(invite.clone()).unwrap();
+            let topic = node.groups[&code].topic.clone();
+            node.swarm.behaviour_mut().gossip.unsubscribe(&topic);
+            node.call(call::Request {
+                group: code.clone(),
+                session: if node.local.name == "Alice" { "a" } else { "b" }.repeat(32),
+                channel: None,
+                action: call::Action::JoinNative,
+            })
+            .unwrap();
+        }
+        let alice_id = *alice.swarm.local_peer_id();
+        let bob_id = *bob.swarm.local_peer_id();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut dialing = false;
+            let mut announced = false;
+            loop {
+                tokio::select! {
+                    event = alice.swarm.select_next_some() => alice.on_event(event).unwrap(),
+                    event = bob.swarm.select_next_some() => bob.on_event(event).unwrap(),
+                }
+                if !dialing && let Some(address) = alice.addresses.first() {
+                    bob.swarm.dial(address.clone()).unwrap();
+                    dialing = true;
+                }
+                if !announced
+                    && alice.swarm.is_connected(&bob_id)
+                    && bob.swarm.is_connected(&alice_id)
+                {
+                    alice.send_room_state(bob_id, &code);
+                    announced = true;
+                }
+                if alice.groups[&code].presence.contains_key(&bob_id)
+                    && bob.groups[&code].presence.contains_key(&alice_id)
+                    && alice
+                        .groups
+                        .get_mut(&code)
+                        .unwrap()
+                        .call
+                        .roster(&alice_id.to_string(), "Alice")
+                        .len()
+                        == 2
+                    && bob
+                        .groups
+                        .get_mut(&code)
+                        .unwrap()
+                        .call
+                        .roster(&bob_id.to_string(), "Bob")
+                        .len()
+                        == 2
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(alice.social.contacts().is_empty());
+        assert!(bob.social.contacts().is_empty());
+        bob.call(call::Request {
+            group: code.clone(),
+            session: "b".repeat(32),
+            channel: None,
+            action: call::Action::Leave,
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    event = alice.swarm.select_next_some() => alice.on_event(event).unwrap(),
+                    event = bob.swarm.select_next_some() => bob.on_event(event).unwrap(),
+                }
+                if alice
+                    .groups
+                    .get_mut(&code)
+                    .unwrap()
+                    .call
+                    .roster(&alice_id.to_string(), "Alice")
+                    .len()
+                    == 1
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn choosing_default_name_is_persistent_and_legacy_custom_names_are_preserved() {
+        let path = tempfile::tempdir().unwrap();
+        let (mut store, _) = social::Store::open(Some(path.path()), "Visitante".into()).unwrap();
+        assert!(!store.profile().name_selected);
+        let mut invalid = store.profile().clone();
+        invalid.card.name = " ".into();
+        assert!(store.set_profile(invalid).is_err());
+        assert!(!store.profile().name_selected);
+        store.set_profile(store.profile().clone()).unwrap();
+        drop(store);
+        let (store, _) = social::Store::open(Some(path.path()), "Visitante".into()).unwrap();
+        assert!(store.profile().name_selected);
+        assert_eq!(store.profile().card.name, "Visitante");
+        drop(store);
+        let file = path.path().join("profile.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        data["profile"]
+            .as_object_mut()
+            .unwrap()
+            .remove("name_selected");
+        data["profile"]["name"] = "Nome existente".into();
+        std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+        let (store, _) = social::Store::open(Some(path.path()), "Visitante".into()).unwrap();
+        assert!(store.profile().name_selected);
+        assert_eq!(store.profile().card.name, "Nome existente");
     }
 }

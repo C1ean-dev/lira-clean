@@ -15,6 +15,14 @@ Códigos antigos de grupos locais são rejeitados. O modo **Duas contas** també
 usa um grupo de internet: o lançador compartilha o convite entre os processos
 pelo canal de entrada, sem colocá-lo na linha de comando.
 
+Na primeira abertura, escolha seu nome antes de usar as salas. A escolha fica
+salva; perfis existentes com nome personalizado continuam sem repetir essa tela.
+Entrar pelo link anuncia o participante automaticamente. A presença e o estado
+da chamada também usam uma troca direta autenticada pelo segredo do convite,
+além do GossipSub. Clique em **Entrar na chamada** e ative o microfone para falar.
+**Adicionar** na lista de usuários envia uma solicitação de amizade, que é
+opcional para participar da chamada do grupo.
+
 **Conexão P2P** informa a descoberta, a conexão direta, o relay ou a reconexão.
 O chat e a presença são criptografados antes do GossipSub. A presença usa pulsos
 de 15 segundos e expira após 45 segundos sem atualização. O histórico offline,

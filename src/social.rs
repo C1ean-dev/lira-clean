@@ -106,6 +106,8 @@ pub struct Profile {
     #[serde(flatten)]
     pub card: Card,
     #[serde(default)]
+    pub name_selected: bool,
+    #[serde(default)]
     pub audio: Audio,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<Avatar>,
@@ -241,7 +243,7 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let (data, key) = if let Some(data) = data {
+        let (mut data, key) = if let Some(data) = data {
             let key = Keypair::from_protobuf_encoding(&data.key)?;
             (data, key)
         } else {
@@ -250,6 +252,7 @@ impl Store {
                 Data {
                     key: key.to_protobuf_encoding()?,
                     profile: Profile {
+                        name_selected: name != "Visitante",
                         card: Card {
                             name,
                             bio: String::new(),
@@ -264,6 +267,9 @@ impl Store {
                 key,
             )
         };
+        // Existing named profiles and explicit CLI identities already chose a name.
+        // Legacy default profiles are prompted once, including when keeping Visitante.
+        data.profile.name_selected |= data.profile.card.name != "Visitante";
         let store = Self {
             data,
             path,
@@ -320,6 +326,7 @@ impl Store {
 
     pub fn set_profile(&mut self, mut profile: Profile) -> Result<(), &'static str> {
         profile.card = profile.card.validate()?;
+        profile.name_selected = true;
         if profile.avatar != self.data.profile.avatar {
             validate_avatar(&profile.avatar)?;
         }
@@ -510,6 +517,11 @@ pub enum Packet {
     },
     Media {
         event: call::Event,
+    },
+    /// Room presence/call state authenticated with the invitation's shared secret.
+    Room {
+        group: String,
+        sealed: Vec<u8>,
     },
 }
 

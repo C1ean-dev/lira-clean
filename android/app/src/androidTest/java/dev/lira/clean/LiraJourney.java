@@ -36,6 +36,7 @@ public final class LiraJourney extends Instrumentation {
                 finish(ActivityResult.OK, report); return;
             }
             api = arguments.getString("peer_api");
+            peer(new JSONObject().put("action", "save_name").put("name", "Computador E2E"));
             JSONObject created = peer(new JSONObject().put("action", "create").put("name", "Sala Android E2E"));
             String group = created.getString("group");
             // Wait for the host's relay reservation before copying its entry routes.
@@ -49,8 +50,12 @@ public final class LiraJourney extends Instrumentation {
             }
             if (invite.isEmpty()) throw new AssertionError("O participante Rust não reservou o relay.");
             launch();
+            waitText("Como você quer ser chamado?");
+            set("Seu nome", "   "); tap("Continuar"); SystemClock.sleep(400);
+            waitText("Como você quer ser chamado?");
+            set("Seu nome", "Mika Android"); tap("Continuar");
             waitText("Ainda sem mensagens");
-            tap("Configurações"); set("Seu nome", "Mika Android"); tap("Salvar nome");
+            tap("Configurações"); waitText("Mika Android");
             tap("Natureza"); waitText("Aparência");
             if(getTargetContext().getSharedPreferences("appearance",0).getInt("theme",0)!=2)throw new AssertionError("O tema Natureza não persistiu.");
             tap("Noite"); waitText("Aparência");
@@ -59,6 +64,16 @@ public final class LiraJourney extends Instrumentation {
             waitGone("Nome da sala"); waitText("Minha sala Android"); tap("Compartilhar convite"); tap("Copiar convite");
             tap("Entrar com convite"); set("Link de convite", invite); tap("Entrar");
             waitGone("Link de convite"); waitText("Sala Android E2E"); waitText("Conectado via relay");
+            waitText("Mika Android (você)");
+            waitText("Computador E2E");
+            long membersDeadline = SystemClock.uptimeMillis() + 20000;
+            boolean memberVisible = false;
+            do {
+                JSONArray members = peer(new JSONObject().put("action", "snapshot").put("group", group)).getJSONArray("members");
+                for (int index = 0; index < members.length(); index++) if ("Mika Android".equals(members.getJSONObject(index).optString("name"))) memberVisible = true;
+                if (!memberVisible) SystemClock.sleep(200);
+            } while (!memberVisible && SystemClock.uptimeMillis() < membersDeadline);
+            if (!memberVisible) throw new AssertionError("Entrar pelo link não anunciou o participante automaticamente.");
             // Let GossipSub's mesh heartbeat finish after the reservation.
             SystemClock.sleep(1500);
             set("Mensagem", "Olá do Android pelo relay"); tap("Enviar mensagem");

@@ -9,7 +9,8 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
 
 - Criar uma sala, entrar por convite e alternar entre salas.
 - Enviar e receber mensagens de texto de participantes do computador e Android.
-- Compartilhar ou copiar convites e editar o nome do perfil.
+- Escolher e salvar o nome na primeira abertura; editar depois nas configurações.
+- Compartilhar ou copiar convites e ver os participantes da sala automaticamente.
 - Consultar os nós conhecidos, adicionar/remover/ativar catálogos e oferecer relay
   público quando houver um endereço externo alcançável.
 - Sincronizar automaticamente quando o catálogo local mudar, com agrupamento

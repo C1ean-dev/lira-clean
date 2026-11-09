@@ -27,12 +27,12 @@ public final class MainActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private LinearLayout page;
-    private TextView status, history, roomTitle, identity;
+    private TextView status, history, roomTitle, identity, participants;
     private EditText draft;
     private Spinner rooms;
     private String group, renderedMessages = "", renderedRooms = "";
     private JSONArray currentRooms = new JSONArray();
-    private boolean active, ready, polling, selecting, starting;
+    private boolean active, ready, polling, selecting, starting, profileChecked, needsName;
     private int screen;
     private JSONObject catalogConfig;
     private LinearLayout sourceList;
@@ -44,7 +44,7 @@ public final class MainActivity extends Activity {
     private String pendingCall;
     private final Runnable poll = new Runnable() {
         @Override public void run() {
-            if (!active || !ready || polling) return;
+            if (!active || !ready || !profileChecked || polling) return;
             polling = true;
             final int targetScreen = screen;
             final String requestedGroup = group;
@@ -70,7 +70,7 @@ public final class MainActivity extends Activity {
 
     private void startNetwork() {
         if (starting) return;
-        starting = true; ready = false;
+        starting = true; ready = false; profileChecked = false;
         final String fixture = BackgroundCallsService.fixtureCatalog(this, getIntent());
         network.execute(() -> {
             try {
@@ -91,7 +91,7 @@ public final class MainActivity extends Activity {
                                 requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 2);
                             }
                         }
-                        refresh();
+                        checkFirstName();
                     }
                     else {
                         android.util.Log.e("LiraAndroid", result.optString("diagnostic", result.optString("error")));
@@ -137,7 +137,7 @@ public final class MainActivity extends Activity {
     private Button button(LinearLayout parent, String label, Runnable action) {
         Button view = new Button(this); view.setText(label); view.setAllCaps(false);
         style.button(view); view.setContentDescription(label);
-        view.setOnClickListener(ignored -> { if (ready) action.run(); });
+        view.setOnClickListener(ignored -> { if (ready && (profileChecked || screen == 2)) action.run(); });
         LinearLayout.LayoutParams params = parent.getOrientation() == LinearLayout.HORIZONTAL ? new LinearLayout.LayoutParams(0,-2,1) : new LinearLayout.LayoutParams(-1,-2);
         params.setMargins(dp(2),dp(3),dp(2),dp(3)); parent.addView(view,params); return view;
     }
@@ -174,6 +174,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showChat() {
+        if (needsName) { showFirstName(); return; }
         screen = 0; renderedMessages = ""; renderedRooms = "";
         layout("Lira Clean", false);
         status = text(page, "Conectando…", 13);
@@ -191,6 +192,7 @@ public final class MainActivity extends Activity {
         button(actions, "Criar sala", this::createRoom);
         button(actions, "Entrar com convite", this::joinRoom);
         roomTitle = text(page, "Sua sala", 18);
+        participants = text(page, "Usuários da sala", 12);
         ScrollView messages = new ScrollView(this); history = new TextView(this);
         style.text(history,false); history.setTextSize(13); history.setTextIsSelectable(true);
         history.setPadding(dp(10),dp(10),dp(10),dp(10)); messages.setBackground(style.surface(this,LiraStyle.GROUND));
@@ -231,6 +233,34 @@ public final class MainActivity extends Activity {
         refreshCall();
     }
 
+    private void checkFirstName() {
+        call(object("action", "profile"), data -> {
+            needsName = !data.optBoolean("name_selected");
+            profileChecked = !needsName;
+            if (needsName) {
+                if (screen != 2) showFirstName();
+            } else {
+                if (screen == 2) showChat();
+                refresh();
+            }
+        }, () -> {
+            if (active) main.postDelayed(this::checkFirstName, 2000);
+        });
+    }
+
+    private void showFirstName() {
+        screen = 2; main.removeCallbacks(poll);
+        layout("Seu nome no Lira", true);
+        text(page, "Como você quer ser chamado?", 24);
+        text(page, "Escolha o nome que as pessoas verão nas salas e chamadas.", 14);
+        EditText name = input(page, "Seu nome", 24, false);
+        button(page, "Continuar", () -> call(object("action", "save_name", "name", name.getText().toString()), ignored -> {
+            needsName = false; profileChecked = true;
+            ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(name.getWindowToken(), 0);
+            showChat(); refresh();
+        }));
+    }
+
     private void renderSnapshot(JSONObject data) {
         if (data == null) return;
         group = data.optString("room", group);
@@ -254,7 +284,17 @@ public final class MainActivity extends Activity {
             roomTitle.setText(currentRooms.optJSONObject(index).optString("name"));
             if (rooms.getSelectedItemPosition() != index) { selecting = true; rooms.setSelection(index, false); rooms.post(() -> selecting = false); }
         }
-        status.setText(data.optString("internet_status", "Buscando participantes") + " · " + data.optJSONArray("members").length() + " participantes");
+        status.setText(data.optString("internet_status", "Buscando participantes") + " · " + (1 + data.optJSONArray("members").length()) + " participantes");
+        JSONArray members = data.optJSONArray("members");
+        String localId = data.optJSONObject("local").optString("id");
+        StringBuilder names = new StringBuilder("Usuários: ").append(data.optJSONObject("local").optString("name")).append(" (você)");
+        for (int index = 0; members != null && index < members.length(); index++) {
+            JSONObject member = members.optJSONObject(index);
+            if (localId.equals(member.optString("id"))) continue;
+            names.append(" · ");
+            names.append(member.optString("name"));
+        }
+        participants.setText(names.toString());
         JSONArray messages = data.optJSONArray("messages"); StringBuilder content = new StringBuilder();
         for (int index = 0; messages != null && index < messages.length(); index++) {
             JSONObject message = messages.optJSONObject(index);

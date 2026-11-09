@@ -148,6 +148,7 @@ jobs:
         run: |
           ./tests/native-reports.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
           ./tests/native-updates.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
+          ./tests/native-onboarding.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
           ./tests/native-catalogs.e2e.ps1 -Executable target/native-prototype/release/lira-native.exe
       - uses: actions/upload-artifact@v7
         if: failure()
