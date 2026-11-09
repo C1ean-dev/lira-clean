@@ -116,7 +116,11 @@ public final class LiraJourney extends Instrumentation {
             peer(new JSONObject().put("action","fixture_tone"));
             waitText("voz recebida");
             tap("Silenciar microfone"); waitText("Ativar microfone");
+            // The isolated fixture starts with output muted. Exercise both states;
+            // its audio driver must never open physical input/output devices.
+            tap("Ativar saída"); waitText("Silenciar saída");
             tap("Silenciar saída"); waitText("Ativar saída");
+            if(!CallAudio.usesTestAudio())throw new AssertionError("Alternar a saída abriu dispositivos físicos no teste silenciado.");
             tap("Sair da chamada"); waitText("Entrar na chamada");
             peer(new JSONObject().put("action", "end_call").put("group", group));
             SystemClock.sleep(2500);
