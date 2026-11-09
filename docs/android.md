@@ -126,44 +126,23 @@ TLS para enviar SNI e validar o certificado, mesmo quando TCP/QUIC usam DNS.
 `LIRA_TEST_RENDER_VOICE=1` acrescenta a medição de voz sintética nos dois
 sentidos pelo serviço público, sempre sem saída física de áudio.
 
-O workflow **Android** compila o APK ARM64 e a variante x86_64 de teste, executa
-o teste no emulador e guarda APKs e relatórios como artefatos. Após a aprovação
-do job `apk`, pushes e execuções manuais na `main` também publicam uma prévia em
-**Releases**, com o APK e `SHA256SUMS.txt`. Pull requests só geram artefatos.
-A tag `android-preview-<run-id>-<attempt>` aponta para o commit testado. A prévia
-não altera a release estável mais recente do Windows. Não há publicação em loja
-nem chave privada de distribuição no repositório.
+A publicação é feita localmente por **Publicar-Atualizacao.cmd**, na raiz.
+Ele compila ARM64, executa testes Rust e Node, Clippy e lint, empacota o APK,
+confere assinatura e alinhamento de 16 KiB e publica uma prévia
+`android-vX.Y.Z` em **Releases**. Baixe o APK e `SHA256SUMS.txt` nessa página.
+O publicador baixa os arquivos enviados e verifica novamente o checksum antes
+de tornar a release pública. Os workflows do GitHub Actions foram removidos.
 
-As verificações Rust/participantes locais, ARM64 e x86_64 compilam em três jobs
-paralelos, cada um com seu cache. Os binários de teste reutilizam o mesmo diretório
-de build, perfil release e conjunto de funcionalidades do núcleo mobile. Os
-caches são salvos quando esses jobs terminam; uma falha posterior no emulador não
-descarta as compilações já aprovadas. O job `apk` recebe os binários e bibliotecas
-como artefatos, verifica seus checksums e executa o mesmo percurso completo de
-interface, chat e voz. A publicação continua dependendo da aprovação desse teste.
-Alterações exclusivas de `src/native-prototype/` não recompilam o Android.
-Os artefatos `android-host-build-timings` e `android-build-timings-*` mostram o
-tempo de cada compilação. A primeira execução de uma nova chave de cache ainda
-precisa compilar as dependências; filas dos runners também afetam a duração.
+A versão Android é injetada por `liraVersionName` e `liraVersionCode`, sem editar
+os fontes entre build e commit. Os caches locais são reutilizados. O teste
+completo no emulador permanece opcional e não é iniciado pelo publicador,
+respeitando a configuração de não controlar a interface do computador.
+`tests/android-release.e2e.mjs` continua disponível para conferir uma prévia
+publicada. Veja [Publicação local](releases.md) para os pré-requisitos e logs.
 
-O emulador do CI usa a imagem API 35 `google_apis`, quatro núcleos e renderização
-por software em 720×1600, preservando o tamanho lógico da interface do Pixel 6.
-O teste espera o Android e o gerenciador de pacotes
-terminarem a inicialização e confirma uma rede ativa com servidores DNS antes
-de abrir o app. O log `app.log` preserva as causas de falhas do núcleo Rust sem
-depender do buffer geral de logcat. Em falhas, guarda logcat, o último ANR, atividades,
-janelas e a árvore da interface junto dos relatórios do percurso.
-
-Após uma execução aprovada na `main`, baixe o APK na prévia Android em **Releases**.
-Também é possível baixar **lira-android-arm64-preview** em **Actions →
-Android → Artifacts**. O arquivo contém o APK instalável e `SHA256SUMS.txt`;
-os relatórios ficam no artefato separado **android-test-diagnostics**.
-O job `publish` confere o checksum antes de publicar e executa
-`tests/android-release.e2e.mjs` para baixar os arquivos publicados, verificar a
-tag, o estado de prévia e o checksum novamente.
-O APK de CI é uma versão de testes assinada com a chave de depuração do runner.
-Para atualizar instalações sem reinstalar entre ambientes ou execuções, configure
-uma chave de assinatura persistente antes de distribuir uma versão definitiva.
+As prévias usam a chave de depuração persistente da máquina local. Preserve a
+chave para atualizar instalações sem troca de assinatura. Para distribuição
+definitiva, configure uma chave de assinatura própria.
 
 O empacotamento inclui os avisos de licença das dependências e o fonte original
 de `attohttpc 0.30.1`, usado pelo UPnP sob MPL-2.0. Os avisos podem ser consultados

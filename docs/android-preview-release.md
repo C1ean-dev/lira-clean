@@ -9,11 +9,11 @@ notificações; forçar a parada do app interrompe a recepção até abri-lo nov
 
 Baixe `Lira-Clean-Android-ARM64-preview.apk` nos arquivos desta release.
 `SHA256SUMS.txt` permite verificar a integridade do download. O APK passou pelos
-testes do workflow Android, incluindo o percurso no emulador com um participante
-Rust real por relay, com medição de voz nos dois sentidos antes da saída
-silenciada. Ao entrar na chamada, autorize o microfone; ele começa silenciado.
+testes locais indicados nas notas desta publicação. O percurso no emulador com um
+participante Rust real por relay permanece disponível para validação manual.
+Ao entrar na chamada, autorize o microfone; ele começa silenciado.
 
-Esta prévia usa a chave de depuração do runner do CI. A assinatura pode mudar
-entre execuções; nesse caso, uma instalação existente não aceita atualização
-direta. Desinstalar apagando os dados remove a identidade e os convites salvos.
-Uma versão definitiva precisa de uma chave de assinatura persistente.
+Esta prévia usa a chave de depuração da máquina de compilação local. Preserve
+essa chave entre as execuções. Trocar a assinatura impede a atualização direta
+de uma instalação existente. Uma versão definitiva precisa de uma chave de
+assinatura de distribuição própria.

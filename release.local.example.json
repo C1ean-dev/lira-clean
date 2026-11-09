@@ -1,0 +1,14 @@
+{
+  "AndroidSdk": "C:\\Android\\Sdk",
+  "JavaHome": "C:\\Program Files\\Eclipse Adoptium\\jdk-17",
+  "Gradle": "",
+  "Nsis": "",
+  "CargoHome": "",
+  "RustupHome": "",
+  "RustToolchain": "stable",
+  "GradleUserHome": "",
+  "AndroidUserHome": "",
+  "HostTarget": "",
+  "WindowsTarget": "",
+  "AndroidTarget": ""
+}

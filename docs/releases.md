@@ -1,38 +1,81 @@
-# CI/CD e atualizações do Nativo
+# Publicação local e atualizações
 
-## Aprovar, testar, integrar e publicar
+Dê um duplo clique em **Publicar-Atualizacao.cmd**, na raiz do projeto.
+O processo não depende de GitHub Actions. Os três workflows foram removidos.
 
-`Native releases` inicia quando um mantenedor aprova um PR ou o integra manualmente. O merge manual de um mantenedor humano conta como aprovação, inclusive em PR próprio, permitindo o uso por quem mantém o repositório sozinho. O workflow também pode ser reexecutado em Actions, informando o número do PR.
+## O que o clique faz
 
-1. Confere uma aprovação de usuário com permissão `write`, `maintain` ou `admin`, para o head atual. Aprovação do autor, aprovação antiga, revisão dispensada e pedido de mudanças não autorizam a integração automática. Em um PR já integrado manualmente, confere a permissão do mantenedor humano que fez o merge; esse ato é sua aprovação explícita para testar e publicar. Um merge de bot não substitui uma revisão válida.
-2. Confere os pais do candidato de merge e executa `Quality gates` no commit exato: Rust em Windows/Linux, navegador, dependências e testes nativos de interface em modo silencioso.
-3. Confere novamente head, base e aprovação. Se o PR ainda está aberto, integra com squash somente após os testes passarem. Se você já fez o merge manual, testa o commit integrado antes de publicar. O conteúdo do merge precisa ter a mesma árvore Git testada; uma mudança concorrente interrompe a publicação e exige nova execução.
-4. Calcula a próxima versão estável, compila o Nativo com essa versão, gera o instalador NSIS e `SHA256SUMS.txt`.
-5. Confere a aprovação mais uma vez. Cria a release como rascunho, envia todos os arquivos e só então a publica. Reexecutar o mesmo merge não cria uma segunda release.
+1. Confere as ferramentas, autenticação do `gh`, permissão no repositório e a base da branch `main`.
+2. Calcula a próxima versão, reservando também números usados por rascunhos. Windows recebe `vX.Y.Z`; Android recebe `android-vX.Y.Z` como prévia.
+3. Executa formatação em modo de verificação, Clippy, testes Rust do núcleo/rede/mobile/desktop, testes Node e lint Android. Inclui o teste de distribuição para 32 espectadores.
+4. Compila o instalador Windows x64 e o APK Android ARM64. Gera licenças e checksums, verifica assinatura e alinhamento do APK.
+5. Confere que os fontes não mudaram durante os testes. Cria o commit dos arquivos rastreados e de novos fontes nas pastas do projeto. Envia o commit para `main` e reserva as duas tags em um único push.
+6. Envia os pacotes como dois rascunhos, baixa os arquivos e verifica SHA-256. Só depois publica a prévia Android e a atualização estável Windows.
 
-As credenciais de escrita ficam nos jobs de integração/publicação. Os jobs que compilam e executam código do PR recebem apenas leitura. Não há aprovação automática de PR nem publicação em resposta a um push direto na main.
+Qualquer falha interrompe as etapas seguintes. Releases publicadas não são
+sobrescritas; rascunhos de uma tentativa interrompida ficam disponíveis para
+inspeção. A próxima execução usa uma versão nova se a anterior já reservou as tags. O script não usa o avatar
+pessoal não rastreado da raiz nem adiciona `release.local.json`. Recusa arquivos
+de credenciais e chaves encontrados no conjunto de fontes. Arquivos pessoais e
+segredos também devem estar no `.gitignore`.
 
-No plano atual deste repositório privado, o GitHub não disponibiliza proteção de branches. O workflow impõe as condições para suas próprias integrações e releases; ele não impede um administrador de fazer um push ou merge manual fora desse fluxo. Um pedido de mudanças ou uma nova versão do PR bloqueia a integração automática até uma aprovação válida. O merge manual de um mantenedor continua sendo uma decisão explícita de integrar e publicar, sempre sujeita aos testes.
+O script não abre apps, emuladores ou instaladores, não move o mouse e não
+reproduz áudio. Os E2Es de interface continuam em `tests/` para execução manual.
+A publicação local cobre os testes sem interface e registra essa condição nas
+notas da release. Não executa os testes Linux nesta máquina Windows.
 
-PRs de forks são integrados por um mantenedor; o evento de fechamento executa os mesmos testes e a publicação. Sem revisão válida ou merge manual de mantenedor, o workflow encerra sem publicar.
+## Preparação da máquina
 
-## Tempo de compilação e cache
+É necessário Windows x64 com Git, GitHub CLI autenticado (`gh auth login`),
+Node.js 22.12+, Rust com rustfmt e Clippy, Visual Studio Build Tools com C++ x64,
+Java 17+, NSIS e Android SDK com API 35, build-tools 35.0.0 e NDK 28.2.13676358.
+Prepare também `cargo-ndk 4.1.2` e o destino Android:
 
-Os caches Rust usam o prefixo `v1-rust-complete` e só são gravados quando o job termina com sucesso. Isso substitui os caches antigos incompletos: uma entrada exata do `rust-cache` é imutável e não recebe as dependências que faltavam, mesmo após uma compilação posterior bem-sucedida. A primeira execução com o novo prefixo precisa aquecer o cache; as seguintes podem reaproveitar as dependências compiladas.
+```powershell
+rustup component add rustfmt clippy
+rustup target add aarch64-linux-android
+cargo install cargo-ndk --version 4.1.2 --locked
+```
 
-Clippy, testes e build do Nativo usam o perfil release. O Clippy continua verificando todos os targets; o build para os testes de interface gera apenas `lira-native`, sem compilar também o protótipo. A validação mantém os testes Rust debug/release em Windows e Linux, os testes de navegador, a auditoria e os testes de interface nativa.
+As ferramentas são procuradas no PATH e nos locais usuais. Se necessário, copie
+`release.local.example.json` para **release.local.json** e ajuste os caminhos.
+Esse arquivo é local e ignorado pelo Git. A máquina deste projeto já pode usar os
+caches existentes por meio dessa configuração. O Gradle wrapper continua
+servindo como alternativa quando não há Gradle configurado.
 
-Os jobs nativos de validação e empacotamento compartilham a mesma configuração de cache. A versão da release ainda exige recompilar o aplicativo, mas não deveria exigir recompilar todas as dependências com um cache completo compatível. O escopo do evento do GitHub pode impedir a gravação do cache nos testes chamados pela release; uma execução bem-sucedida de `Quality gates` na `main` aquece o cache de referência.
+Para conferir a configuração sem compilar ou publicar:
 
-Cada job de compilação publica relatórios HTML `*-build-timings`, mantidos por sete dias, para comparar os tempos por crate e o paralelismo. Pushes e revisões de PR substituídos são cancelados automaticamente; a validação chamada pelo workflow de release não usa esse cancelamento.
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Publicar-Atualizacao.ps1 -CheckOnly
+```
 
-## Versões e instalador
+Para compilar e testar sem commit, push ou release:
 
-A primeira versão estável automatizada é `0.1.1`, acima da base atual `0.1.0`. As seguintes incrementam o patch da última release estável. Aumentar a versão base em `src/native-prototype/Cargo.toml` permite planejar uma versão minor/major. Rascunhos e prévias não participam do cálculo.
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Publicar-Atualizacao.ps1 -BuildOnly
+```
 
-O CI define `LIRA_RELEASE_VERSION` durante a compilação. O mesmo valor vai no aplicativo, nos diagnósticos, no registro do Windows e no instalador. Assim não é necessário criar um commit automático de versão para cada publicação.
+`-Version 0.2.0` permite escolher uma versão futura; o padrão incrementa o patch.
+`-Branch` permite escolher outra branch de destino. O `origin` precisa ser um
+repositório github.com por HTTPS ou SSH. A branch remota precisa ser ancestral
+do código local; se avançou durante a compilação, o push falha em vez de forçar
+a atualização. Não há merge automático nem descarte de alterações locais.
 
-O asset esperado é `Lira-Clean-Nativo-Windows-x64-Setup.exe`. O instalador aguarda o PID do aplicativo encerrar antes de substituir os arquivos e oferece reabrir o Lira ao concluir. Grupos e configurações em APPDATA não são removidos.
+## Caches, versões e arquivos
+
+Os logs ficam em `target/local-release/logs/`. Os pacotes e os downloads conferidos
+ficam em `dist/releases/<versão>/<execução>/`, com diretórios separados para
+Windows e Android. Builds reutilizam os diretórios de cache, o perfil release e
+as dependências existentes. Não há limitação de threads imposta pelo script.
+
+`LIRA_RELEASE_VERSION` informa a versão ao app Windows. O instalador recebe o
+mesmo valor. O Gradle recebe `liraVersionName` e `liraVersionCode` sem alterar os
+fontes rastreados. O código Android cresce com a versão; minor e patch usam até
+999. A chave de depuração permanece na máquina para as próximas prévias Android;
+configure um `AndroidUserHome` persistente se quiser definir seu local. Não
+publique nem apague essa chave: trocar a assinatura pode impedir atualizar um
+APK instalado. A assinatura definitiva de distribuição continua sendo uma
+configuração separada.
 
 ## Botão de atualização
 
@@ -48,16 +91,3 @@ Como o repositório é privado, os clientes não acessam sua API com um token. O
 O token fica no servidor: `GITHUB_RELEASES_TOKEN`, com fallback para `GITHUB_REPORT_TOKEN` ou `GITHUB_TOKEN`. Ele precisa de `Contents: read` em `C1ean-dev/lira-clean`. A credencial não é enviada ao cliente nem ao host de download para o qual o GitHub redireciona. O serviço guarda o resultado da consulta por um minuto.
 
 `services/native-updates.mjs` é a implementação do proxy; ela também deve ser publicada no serviço Render junto das duas rotas.
-
-## Validar
-
-```powershell
-npm run test:release-policy
-npm run test:native-updates
-```
-
-O E2E abre perfis temporários com `--mute-audio --fixture-audio` e `[--muted]` no título. Verifica versão igual/antiga/prévia/offline, botão condicional, download, hash inválido e acionamento da instalação. O instalador do teste é uma fixture inofensiva e não é executado; a automação não move o mouse.
-
-Os testes e releases automatizadas do instalador não substituem as condições de liberação pública da rede P2P descritas em `native-internet.md`, incluindo operadores independentes e validação entre redes distintas.
-
-O runner Windows usa Mesa/llvmpipe fixado por versão e SHA-256 para renderizar os testes sem GPU. Essas DLLs ficam ao lado do executável de teste e não entram no instalador. O E2E legado de menus por eventos de ponteiro permanece disponível separadamente; o CI usa os testes de relatórios e atualização por UIA, sem depender do cursor.

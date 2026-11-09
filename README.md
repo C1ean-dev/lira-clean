@@ -101,7 +101,9 @@ As mensagens e a sinalização privadas passam pela conexão QUIC direta entre o
 A versão inicial Android ARM64, seus recursos, compilação e testes estão em
 [Lira Clean para Android](docs/android.md).
 
-O fluxo de aprovação de PR, testes, publicação de releases e atualização do Nativo está em [CI/CD e atualizações](docs/releases.md).
+Para compilar, testar e publicar Windows e Android, dê um duplo clique em
+**Publicar-Atualizacao.cmd**. O script cria o commit e envia o código automaticamente
+depois dos testes. Consulte [Publicação local e atualizações](docs/releases.md).
 
 A implementação de internet do **Lira Clean Nativo**, incluindo configuração dos
 nós públicos, convites e testes, está em [Grupos de internet no Nativo](docs/native-internet.md).
@@ -125,5 +127,9 @@ cargo deny --locked check advisories licenses
 
 Os testes Rust cobrem validação de mensagens, isolamento entre salas, troca assinada por QUIC e proteção da interface local. Os testes no Chromium usam o executável Rust e verificam o chat, a navegação por teclado, os três temas, a recuperação de conexão, a largura móvel, o fluxo de chamada com dois nós e regras automatizadas de acessibilidade. O comando `cargo deny --locked check advisories licenses` verifica as licenças e usa a base de alertas do [RustSec](https://rustsec.org/).
 
-O workflow **Quality gates** executa Rust em Windows e Linux, testa a interface no Chromium e verifica dependências em cada PR. O teste de carga de mídia usa a compilação otimizada distribuída no instalador. O job `native` também executa os testes unitários e verifica relatórios e atualizações pela interface do Windows, em modo silencioso e sem mover o mouse. Todos esses jobs precisam passar antes de o workflow de releases integrar e publicar um PR aprovado.
+Os workflows do GitHub Actions foram removidos. A publicação usa os testes locais
+do núcleo, rede, mobile, desktop e Node, Clippy e lint Android. Os testes que abrem
+janelas ou emuladores permanecem disponíveis para execução manual; o publicador
+não controla a interface nem reproduz áudio. Logs e caches ficam em `target/`;
+os pacotes e checksums ficam em `dist/releases/`.
 

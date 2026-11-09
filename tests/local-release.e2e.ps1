@@ -1,0 +1,90 @@
+param([Parameter(Mandatory=$true)][string]$Repository,[Parameter(Mandatory=$true)][string]$Sandbox)
+$ErrorActionPreference='Stop'
+. (Join-Path $Repository 'scripts/release-local-core.ps1')
+$results=@()
+function Put([string]$Path,[string]$Value){$null=New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force;[IO.File]::WriteAllText($Path,$Value,[Text.UTF8Encoding]::new($false))}
+foreach($scenario in @('success','test-failure','source-change','corrupt-download','build-only','secret')){
+    $root=Join-Path $Sandbox $scenario
+    $null=New-Item -ItemType Directory -Path $root -Force
+    Push-Location -LiteralPath $root
+    try {
+        Put (Join-Path $root '.gitignore') "/target/`n/dist/`n/android/app/build/`n"
+        foreach($path in @('README.md','Cargo.toml','android/rust/Cargo.toml','src/native-prototype/Cargo.toml','src/native-prototype/installer.nsi','src/native-prototype/assets/spelling/pt-BR/license','desktop/lira.ico','ui/assets/Martian-OFL.txt','ui/assets/Pixelify-OFL.txt','tests/sample.test.mjs')){Put (Join-Path $root $path) 'fixture'}
+        foreach($path in @('scripts/local-release.mjs','scripts/release-policy.mjs')){$destination=Join-Path $root $path;$null=New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force;Copy-Item -LiteralPath (Join-Path $Repository $path) -Destination $destination}
+        & git init -q
+        & git config commit.gpgsign false
+        & git add -- .
+        & git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm initial
+        if($LASTEXITCODE -ne 0){throw 'Falha ao criar repositorio temporario.'}
+        $initial=(& git rev-parse HEAD) -join ''
+        $remote=Join-Path $Sandbox "$scenario-remote.git"
+        & git init --bare -q $remote
+        & git remote add origin $remote
+        if($LASTEXITCODE -ne 0){throw 'Falha ao configurar remoto temporario.'}
+        Put (Join-Path $root 'README.md') 'new release'
+        Put (Join-Path $root 'scripts/new-source.mjs') 'export {}'
+        Put (Join-Path $root 'avatar.png') 'personal file must stay untracked'
+        if($scenario -eq 'secret'){Put (Join-Path $root 'scripts/private.pem') 'secret fixture'}
+        $plan=@{Root=$root;RunId='fixture';Version='1.2.3';Code=1002003;Repository='fixture/repo';Branch='main';Author='Fixture';Email='fixture@example.invalid';Cargo='fake-cargo';Node=(Get-Command node.exe).Source;Gh='fake-gh';Gradle='fake-gradle';Nsis='fake-nsis';ApkSigner='fake-signer';ZipAlign='fake-align';HostTarget=(Join-Path $root 'target/host');WindowsTarget=(Join-Path $root 'target/windows');AndroidTarget=(Join-Path $root 'target/android')}
+        $output=Join-Path $root 'dist/releases/1.2.3/fixture'
+        $script:calls=[Collections.Generic.List[string]]::new()
+        $runner={
+            param($Name,$File,$Arguments,$Capture)
+            $script:calls.Add($Name)
+            if($scenario -eq 'test-failure' -and $Name -eq 'CoreTests'){throw 'fixture test failure'}
+            if($Name -eq 'NodeTests' -and $scenario -eq 'source-change'){Put (Join-Path $root 'README.md') 'concurrent edit'}
+            if($Name -in @('SourceHead','CheckHead','StageSources','CheckUnstaged','StagedSources','CommitSources','ReleaseCommit','PushSources')){
+                $value=@(& git @Arguments);if($LASTEXITCODE -ne 0){throw "fixture git failed: $Name"};if($Capture){return ($value -join "`n")};return
+            }
+            if($Name -eq 'BuildWindows'){Put (Join-Path $plan.WindowsTarget 'release/lira-native.exe') 'MZ-app'}
+            if($Name -eq 'PackageWindows'){
+                $package=$Arguments[0].Substring('/DROOT='.Length)
+                Put (Join-Path $package 'dist/Lira-Clean-Nativo-Windows-x64-Setup.exe') 'MZ-installer'
+            }
+            if($Name -eq 'PackageAndroid'){
+                if('-PliraVersionName=1.2.3-preview' -notin $Arguments -or '-PliraVersionCode=1002003' -notin $Arguments){throw 'Versao Android nao foi aplicada ao pacote.'}
+                $path=Join-Path $root 'android/app/build/outputs/apk/debug/app-debug.apk'
+                $null=New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
+                [IO.File]::WriteAllBytes($path,[byte[]]@(80,75,3,4,0,0,0,0))
+            }
+            if($Name -in @('WindowsChecksum','AndroidChecksum','VerifyDownload')){
+                Invoke-ReleaseCommand $Name $File $Arguments $false;return
+            }
+            if($Name -eq 'VerifyRemoteCommit'){
+                $tag=$Arguments[1].Split('/')[-1]
+                $value=@(& git "--git-dir=$remote" rev-parse "refs/tags/$tag")
+                if($LASTEXITCODE -ne 0){throw 'Tag de publicacao ausente.'}
+                return ($value -join '')
+            }
+            if($Name -eq 'DownloadDraft'){
+                $tag=$Arguments[2]
+                $directory=$Arguments[[Array]::IndexOf($Arguments,'--dir')+1]
+                $source=Join-Path $output $(if($tag -like 'android-*'){'android'}else{'windows'})
+                Copy-Item -LiteralPath (Join-Path $source 'SHA256SUMS.txt') -Destination $directory
+                $file=if($tag -like 'android-*'){'Lira-Clean-Android-ARM64-preview.apk'}else{'Lira-Clean-Nativo-Windows-x64-Setup.exe'}
+                Copy-Item -LiteralPath (Join-Path $source $file) -Destination $directory
+                if($scenario -eq 'corrupt-download'){[IO.File]::AppendAllText((Join-Path $directory $file),'tampered')}
+            }
+        }
+        $failure=$null
+        try{Invoke-LocalReleasePipeline $plan $runner -BuildOnly:($scenario -eq 'build-only')}catch{$failure=$_.Exception.Message}
+        $published=@($script:calls | Where-Object {$_ -like 'Publish*'}).Count
+        if($scenario -eq 'success'){
+            if($failure -or $published -ne 2){throw "Success path failed: $failure"}
+            if($script:calls.IndexOf('PublishAndroid') -lt $script:calls.LastIndexOf('VerifyDownload')){throw 'Published before download verification.'}
+            if(((& git rev-parse HEAD) -join '') -eq $initial){throw 'Automatic source commit missing.'}
+            if(((& git "--git-dir=$remote" rev-parse refs/heads/main) -join '') -ne ((& git rev-parse HEAD) -join '')){throw 'O push nao enviou o commit testado.'}
+            if(((& git ls-files scripts/new-source.mjs) -join '') -ne 'scripts/new-source.mjs'){throw 'New source file missing from commit.'}
+        } elseif($scenario -eq 'build-only'){
+            if($failure -or $published -ne 0 -or $script:calls.Contains('PushSources') -or ((& git rev-parse HEAD) -join '') -ne $initial){throw 'BuildOnly changed git or published.'}
+        } else {
+            if(!$failure -or $published -ne 0){throw "Failure did not stop publication: $scenario"}
+            if($scenario -in @('test-failure','source-change','secret') -and $script:calls.Contains('PushSources')){throw 'Invalid sources were pushed.'}
+            if($scenario -eq 'corrupt-download' -and !$script:calls.Contains('DraftAndroid')){throw 'Corruption fixture did not reach download verification.'}
+        }
+        if(((& git ls-files avatar.png) -join '') -ne ''){throw 'Personal untracked avatar was committed.'}
+        $results+=@{scenario=$scenario;passed=$true}
+    } finally {Pop-Location}
+}
+$results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Sandbox 'results.json') -Encoding utf8
+Write-Output 'Publicacao local E2E: sucesso, falhas, integridade, concorrencia e arquivos pessoais passaram.'
