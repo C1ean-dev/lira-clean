@@ -482,11 +482,9 @@ fn open_second(core: &Core, options: &Options) -> Result<Second, ErrorBox> {
         let snapshot = core
             .ask(|reply| Command::Snapshot(Conversation::default(), reply))
             .map_err(io::Error::other)?;
-        if let Some(address) = snapshot
-            .addresses
-            .iter()
-            .find(|address| address.starts_with("/ip4/127.0.0.1/"))
-        {
+        if let Some(address) = snapshot.addresses.iter().find(|address| {
+            address.starts_with("/ip4/127.0.0.1/") && wire::peer_address(address).is_ok()
+        }) {
             let mut command = Process::new(std::env::current_exe()?);
             command
                 .args(["--segunda-conta", "--nome", "Nara", "--peer", address])
@@ -513,7 +511,9 @@ fn open_second(core: &Core, options: &Options) -> Result<Second, ErrorBox> {
             return Ok(second);
         }
         if Instant::now() >= deadline {
-            return Err(io::Error::other("A conta Mika não publicou o endereço P2P.").into());
+            return Err(
+                io::Error::other("A conta Mika não publicou um endereço QUIC local.").into(),
+            );
         }
         thread::sleep(Duration::from_millis(40));
     }

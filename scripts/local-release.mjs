@@ -21,26 +21,26 @@ export function versionPlan(releases, baseline, requested) {
   if (comparison < 0) throw new Error('Escolha uma versão posterior às versões reservadas.')
   const code = major * 1000000 + minor * 1000 + patch
   if (minor > 999 || patch > 999 || code < 1 || code > 2100000000 || !Number.isSafeInteger(code)) throw new Error('Versão fora do intervalo Android.')
-  const windowsTag = `v${version}`, androidTag = `android-v${version}`
-  if (releases.some(release => [windowsTag, androidTag].includes(release.tag_name))) throw new Error('Esta versão já tem uma release ou rascunho. Escolha a próxima versão.')
-  return {version, code, windowsTag, androidTag}
+  if (releases.some(release => [`v${version}`, `android-v${version}`].includes(release.tag_name))) throw new Error('Esta versão já tem uma release ou rascunho. Escolha a próxima versão.')
+  return {version, code}
 }
 
-export function verifyArtifact(directory, filename, write = false) {
-  if (![installer, apk].includes(filename)) throw new Error('Nome de artefato inesperado.')
-  const bytes = readFileSync(join(directory, filename))
-  const magic = filename === apk ? '504b0304' : '4d5a'
-  if (bytes.length < 4 || bytes.subarray(0, magic.length / 2).toString('hex') !== magic) throw new Error('Artefato ausente, vazio ou de formato inválido.')
-  const checksum = `${createHash('sha256').update(bytes).digest('hex')}  ${filename}\n`
+export function verifyArtifacts(directory, write = false) {
+  const checksums = [installer, apk].map(filename => {
+    const bytes = readFileSync(join(directory, filename))
+    const magic = filename === apk ? '504b0304' : '4d5a'
+    if (bytes.length < 4 || bytes.subarray(0, magic.length / 2).toString('hex') !== magic) throw new Error(`Artefato vazio ou de formato inválido: ${filename}`)
+    return `${createHash('sha256').update(bytes).digest('hex')}  ${filename}\n`
+  }).join('')
   const path = join(directory, 'SHA256SUMS.txt')
-  if (write) writeFileSync(path, checksum)
-  else if (readFileSync(path, 'utf8') !== checksum) throw new Error(`Checksum inválido: ${filename}`)
-  return checksum.trim()
+  if (write) writeFileSync(path, checksums)
+  else if (readFileSync(path, 'utf8') !== checksums) throw new Error('Checksums inválidos para os artefatos da release.')
+  return checksums.trimEnd()
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [action, path, name, requested] = process.argv.slice(2)
   if (action === 'plan') console.log(JSON.stringify(versionPlan(JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')).flat(), name, requested)))
-  else if (action === 'checksum' || action === 'verify') console.log(verifyArtifact(path, name, action === 'checksum'))
+  else if (action === 'checksum' || action === 'verify') console.log(verifyArtifacts(path, action === 'checksum'))
   else throw new Error('Comando de publicação local inválido.')
 }

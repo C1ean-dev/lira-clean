@@ -128,10 +128,10 @@ sentidos pelo serviço público, sempre sem saída física de áudio.
 
 A publicação é feita localmente por **Publicar-Atualizacao.cmd**, na raiz.
 Ele compila ARM64, executa testes Rust e Node, Clippy e lint, empacota o APK,
-confere assinatura e alinhamento de 16 KiB e publica uma prévia
-`android-vX.Y.Z` em **Releases**. Baixe o APK e `SHA256SUMS.txt` nessa página.
-O publicador baixa os arquivos enviados e verifica novamente o checksum antes
-de tornar a release pública. Os workflows do GitHub Actions foram removidos.
+confere assinatura e alinhamento de 16 KiB e publica o APK de prévia na mesma
+release `vX.Y.Z` do instalador Windows. Baixe o APK e `SHA256SUMS.txt` nessa página.
+O publicador baixa os dois pacotes e verifica seus checksums antes de publicar
+a release.
 
 A versão Android é injetada por `liraVersionName` e `liraVersionCode`, sem editar
 os fontes entre build e commit. Os caches locais são reutilizados. O publicador
@@ -139,8 +139,8 @@ testa a interface em um emulador x86_64 criado para a execução. O roteiro abre
 app, cria o perfil, muda temas, usa salas e convites, troca mensagens e mede a
 voz nos dois sentidos. Também verifica a notificação em segundo plano e a
 restauração do perfil ao reabrir. O pacote para publicação contém apenas ARM64.
-`tests/android-release.e2e.mjs` continua disponível para conferir uma prévia
-publicada. Veja [Publicação local](releases.md) para os pré-requisitos e logs.
+`tests/android-release.e2e.mjs` confere os dois pacotes em uma release publicada.
+Veja [Publicação local](releases.md) para os pré-requisitos e logs.
 
 As prévias usam a chave de depuração persistente da máquina local. Preserve a
 chave para atualizar instalações sem troca de assinatura. Para distribuição

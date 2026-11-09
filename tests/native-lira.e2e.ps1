@@ -116,6 +116,23 @@ public static class NativeTestWindow {
         public int Bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct MonitorInfo {
+        public int Size;
+        public WindowRect Bounds;
+        public WindowRect WorkArea;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
+    }
+
+    private delegate bool MonitorCallback(IntPtr monitor, IntPtr dc, IntPtr bounds, IntPtr data);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorCallback callback, IntPtr data);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
 
@@ -229,10 +246,21 @@ public static class NativeTestWindow {
         }
     }
 
-    public static bool MoveAndResize(IntPtr window, int x, int y, int width, int height) {
+    public static bool MoveAndResize(IntPtr window, string device, int inset) {
         var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
-            return SetWindowPos(window, IntPtr.Zero, x, y, width, height, 0x0014);
+            // Read the work area and position the window in the same DPI context.
+            WindowRect? workArea = null;
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, dc, bounds, data) => {
+                var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+                if (!GetMonitorInfo(monitor, ref info) || info.Device != device) return true;
+                workArea = info.WorkArea;
+                return false;
+            }, IntPtr.Zero);
+            if (!workArea.HasValue) return false;
+            var area = workArea.Value;
+            return SetWindowPos(window, IntPtr.Zero, area.Left + inset, area.Top + inset,
+                area.Right - area.Left - 2 * inset, area.Bottom - area.Top - 2 * inset, 0x0014);
         } finally {
             if (previous != IntPtr.Zero) { SetThreadDpiAwarenessContext(previous); }
         }
@@ -627,13 +655,8 @@ function Read-WindowLayout([string]$Window) {
 
 function Move-TestWindow([string]$Window, $Screen, [int]$Inset) {
     $element = Find-Named $desktop $children $Window
-    $area = $Screen.WorkingArea
     $before = $element.Current.BoundingRectangle
-    if (![NativeTestWindow]::MoveAndResize(
-        $element.Current.NativeWindowHandle,
-        ($area.Left + $Inset), ($area.Top + $Inset),
-        ($area.Width - 2 * $Inset), ($area.Height - 2 * $Inset)
-    )) {
+    if (![NativeTestWindow]::MoveAndResize($element.Current.NativeWindowHandle, $Screen.DeviceName, $Inset)) {
         throw "[--muted] Não foi possível mover e redimensionar '$Window'."
     }
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
@@ -712,6 +735,14 @@ try {
     $app = Start-Process -FilePath $Executable -ArgumentList $appArguments -PassThru
     $null = Wait-Control $mika 'Ainda sem mensagens'
     $null = Wait-Control $nara 'Ainda sem mensagens'
+    Click-Control $mika 'Usuários do grupo'
+    Click-Control $nara 'Usuários do grupo'
+    $null = Wait-Control $mika 'Adicionar Nara'
+    $null = Wait-Control $nara 'Adicionar Mika'
+    Click-Control $mika 'Usuários do grupo'
+    Click-Control $nara 'Usuários do grupo'
+    Wait-Absent $mika 'Adicionar Nara'
+    Wait-Absent $nara 'Adicionar Mika'
     $null = Wait-Control $mika 'Convite do grupo'
     $null = Wait-Control $mika 'Copiar convite' -Enabled
     $null = Wait-Control $nara 'Copiar convite' -Enabled
@@ -740,10 +771,6 @@ try {
     $null = Wait-Control $mika 'Selecionado: Headset de teste'
     Click-Control $mika 'Selecionar saída de áudio'
 
-    Click-Control $mika 'Usuários do grupo'
-    $null = Wait-Control $mika 'Adicionar Nara'
-    Click-Control $mika 'Usuários do grupo'
-    Wait-Absent $mika 'Adicionar Nara'
     Click-Control $mika 'Tema · Noite'
     Click-Control $mika 'Tema · Dia'
     Click-Control $mika 'Tema · Natureza'

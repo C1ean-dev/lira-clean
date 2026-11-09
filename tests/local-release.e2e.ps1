@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $Repository 'scripts/release-local-core.ps1')
 $results=@()
 function Put([string]$Path,[string]$Value){$null=New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force;[IO.File]::WriteAllText($Path,$Value,[Text.UTF8Encoding]::new($false))}
-foreach($scenario in @('success','test-failure','windows-ui-failure','android-ui-failure','source-change','corrupt-download','build-only','secret')){
+foreach($scenario in @('success','test-failure','windows-ui-failure','android-ui-failure','source-change','corrupt-apk','corrupt-installer','build-only','secret')){
     $root=Join-Path $Sandbox $scenario
     $null=New-Item -ItemType Directory -Path $root -Force
     Push-Location -LiteralPath $root
@@ -27,6 +27,10 @@ foreach($scenario in @('success','test-failure','windows-ui-failure','android-ui
         if($scenario -eq 'secret'){Put (Join-Path $root 'scripts/private.pem') 'secret fixture'}
         $plan=@{Root=$root;RunId='fixture';Version='1.2.3';Code=1002003;Repository='fixture/repo';Branch='main';Author='Fixture';Email='fixture@example.invalid';Cargo='fake-cargo';Node=(Get-Command node.exe).Source;Gh='fake-gh';Gradle='fake-gradle';Nsis='fake-nsis';ApkSigner='fake-signer';ZipAlign='fake-align';HostTarget=(Join-Path $root 'target/host');WindowsTarget=(Join-Path $root 'target/windows');AndroidTarget=(Join-Path $root 'target/android')}
         $output=Join-Path $root 'dist/releases/1.2.3/fixture'
+        $installer='Lira-Clean-Nativo-Windows-x64-Setup.exe'
+        $apk='Lira-Clean-Android-ARM64-preview.apk'
+        $files=@($installer,$apk,'SHA256SUMS.txt')
+        $draft=Join-Path $Sandbox "$scenario-draft"
         $plan.Adb='fake-adb';$plan.Emulator='fake-emulator';$plan.AvdManager='fake-avdmanager'
         $script:calls=[Collections.Generic.List[string]]::new()
         $runner={
@@ -57,7 +61,7 @@ foreach($scenario in @('success','test-failure','windows-ui-failure','android-ui
                 $null=New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
                 [IO.File]::WriteAllBytes($path,[byte[]]@(80,75,3,4,0,0,0,0))
             }
-            if($Name -in @('WindowsChecksum','AndroidChecksum','VerifyDownload')){
+            if($Name -in @('ReleaseChecksums','VerifyDownload')){
                 Invoke-ReleaseCommand $Name $File $Arguments $false;return
             }
             if($Name -eq 'VerifyRemoteCommit'){
@@ -66,35 +70,47 @@ foreach($scenario in @('success','test-failure','windows-ui-failure','android-ui
                 if($LASTEXITCODE -ne 0){throw 'Tag de publicacao ausente.'}
                 return ($value -join '')
             }
+            if($Name -eq 'DraftRelease'){
+                if($Arguments[2] -cne 'v1.2.3' -or '--draft' -notin $Arguments -or '--prerelease' -in $Arguments){throw 'Rascunho precisa usar a tag estavel.'}
+                $assets=@($Arguments[3..5] | ForEach-Object {Split-Path -Leaf $_})
+                if(($assets -join '|') -cne ($files -join '|')){throw 'Os dois pacotes e os checksums precisam estar no mesmo rascunho.'}
+                $null=New-Item -ItemType Directory -Path $draft
+                Copy-Item -LiteralPath $Arguments[3..5] -Destination $draft
+            }
             if($Name -eq 'DownloadDraft'){
-                $tag=$Arguments[2]
+                if($Arguments[2] -cne 'v1.2.3'){throw 'Download precisa usar a tag do rascunho.'}
                 $directory=$Arguments[[Array]::IndexOf($Arguments,'--dir')+1]
-                $source=Join-Path $output $(if($tag -like 'android-*'){'android'}else{'windows'})
-                Copy-Item -LiteralPath (Join-Path $source 'SHA256SUMS.txt') -Destination $directory
-                $file=if($tag -like 'android-*'){'Lira-Clean-Android-ARM64-preview.apk'}else{'Lira-Clean-Nativo-Windows-x64-Setup.exe'}
-                Copy-Item -LiteralPath (Join-Path $source $file) -Destination $directory
-                if($scenario -eq 'corrupt-download'){[IO.File]::AppendAllText((Join-Path $directory $file),'tampered')}
+                for($i=0;$i -lt $Arguments.Count;$i++){
+                    if($Arguments[$i] -eq '--pattern'){Copy-Item -LiteralPath (Join-Path $draft $Arguments[$i+1]) -Destination $directory}
+                }
+                if($scenario -eq 'corrupt-apk'){[IO.File]::AppendAllText((Join-Path $directory $apk),'tampered')}
+                if($scenario -eq 'corrupt-installer'){[IO.File]::AppendAllText((Join-Path $directory $installer),'tampered')}
+            }
+            if($Name -eq 'PublishRelease'){
+                if($Arguments[2] -cne 'v1.2.3' -or '--draft=false' -notin $Arguments -or '--latest' -notin $Arguments -or '--prerelease' -in $Arguments){throw 'Publicacao precisa promover o mesmo rascunho a release estavel.'}
             }
         }
         $failure=$null
         try{Invoke-LocalReleasePipeline $plan $runner -BuildOnly:($scenario -eq 'build-only')}catch{$failure=$_.Exception.Message}
         $published=@($script:calls | Where-Object {$_ -like 'Publish*'}).Count
         if($scenario -eq 'success'){
-            if($failure -or $published -ne 2){throw "Success path failed: $failure"}
-            if($script:calls.IndexOf('PublishAndroid') -lt $script:calls.LastIndexOf('VerifyDownload')){throw 'Published before download verification.'}
+            if($failure -or $published -ne 1){throw "Success path failed: $failure"}
+            $releaseSteps=@($script:calls | Where-Object {$_ -in @('DraftRelease','DownloadDraft','VerifyDownload','PublishRelease')})
+            if(($releaseSteps -join '|') -cne 'DraftRelease|DownloadDraft|VerifyDownload|PublishRelease'){throw 'A release precisa ser criada e verificada uma vez antes de publicar.'}
             $journeys=@($script:calls | Where-Object {$_ -like 'WindowsUI:*'})
             if($journeys.Count -ne 8 -or !$script:calls.Contains('AndroidUI') -or $script:calls.IndexOf('AndroidUI') -gt $script:calls.IndexOf('PushSources')){throw 'Publicacao sem todos os testes de interface.'}
             if(((& git rev-parse HEAD) -join '') -eq $initial){throw 'Automatic source commit missing.'}
             if(((& git "--git-dir=$remote" rev-parse refs/heads/main) -join '') -ne ((& git rev-parse HEAD) -join '')){throw 'O push nao enviou o commit testado.'}
+            if(((& git "--git-dir=$remote" tag --list) -join '|') -cne 'v1.2.3'){throw 'O push precisa criar uma unica tag de release.'}
             if(((& git ls-files scripts/new-source.mjs) -join '') -ne 'scripts/new-source.mjs'){throw 'New source file missing from commit.'}
         } elseif($scenario -eq 'build-only'){
             if($failure -or $published -ne 0 -or $script:calls.Contains('PushSources') -or ((& git rev-parse HEAD) -join '') -ne $initial){throw 'BuildOnly changed git or published.'}
         } else {
             if(!$failure -or $published -ne 0){throw "Failure did not stop publication: $scenario"}
-            if($scenario -ne 'corrupt-download' -and ($script:calls.Contains('PushSources') -or $script:calls.Contains('CommitSources'))){throw 'A falha deveria impedir commit e push.'}
+            if($scenario -notlike 'corrupt-*' -and ($script:calls.Contains('PushSources') -or $script:calls.Contains('CommitSources'))){throw 'A falha deveria impedir commit e push.'}
             if($scenario -eq 'windows-ui-failure' -and $failure -cne 'fixture Windows UI failure'){throw $failure}
             if($scenario -eq 'android-ui-failure' -and $failure -cne 'fixture Android UI failure'){throw $failure}
-            if($scenario -eq 'corrupt-download' -and !$script:calls.Contains('DraftAndroid')){throw 'Corruption fixture did not reach download verification.'}
+            if($scenario -like 'corrupt-*' -and (!$script:calls.Contains('VerifyDownload') -or $failure -notmatch '^VerifyDownload falhou')){throw "Falha esperada ao verificar download: $failure"}
         }
         if(((& git ls-files avatar.png) -join '') -ne ''){throw 'Personal untracked avatar was committed.'}
         $results+=@{scenario=$scenario;passed=$true}

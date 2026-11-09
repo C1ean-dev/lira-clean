@@ -3,11 +3,16 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
+import { apk } from '../scripts/local-release.mjs'
 import { createNativeUpdates, releaseUpdate, INSTALLER } from '../services/native-updates.mjs'
 
 const binary = Buffer.from('MZ-installer-fixture')
-const release = () => ({ tag_name: 'v0.1.1', draft: false, prerelease: false, assets: [{ id: 42, state: 'uploaded', name: INSTALLER,
-  size: binary.length, digest: `sha256:${createHash('sha256').update(binary).digest('hex')}` }] })
+const release = () => ({ tag_name: 'v0.1.1', draft: false, prerelease: false, assets: [
+  { id: 42, state: 'uploaded', name: INSTALLER,
+    size: binary.length, digest: `sha256:${createHash('sha256').update(binary).digest('hex')}` },
+  { id: 43, state: 'uploaded', name: apk },
+  { id: 44, state: 'uploaded', name: 'SHA256SUMS.txt' },
+] })
 
 test('only complete stable releases with the native Windows installer are offered', () => {
   assert.equal(releaseUpdate(release(), 'https://updates.test').version, '0.1.1')

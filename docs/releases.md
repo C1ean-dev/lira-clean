@@ -5,17 +5,17 @@ O processo não depende de GitHub Actions. Os três workflows foram removidos.
 
 ## O que o clique faz
 
-1. Confere as ferramentas, autenticação do `gh`, permissão no repositório e a base da branch `main`.
-2. Calcula a próxima versão, reservando também números usados por rascunhos. Windows recebe `vX.Y.Z`; Android recebe `android-vX.Y.Z` como prévia.
+1. Confere e instala as ferramentas que faltam. Depois verifica a autenticação do `gh`, a permissão no repositório e a base da branch `main`.
+2. Calcula a próxima versão, reservando também os números usados por rascunhos e pelas tags Android antigas. A release usa a tag `vX.Y.Z`.
 3. Executa formatação em modo de verificação, Clippy, testes Rust do núcleo/rede/mobile/desktop, testes Node e lint Android. Inclui o teste de distribuição para 32 espectadores.
 4. Compila o instalador Windows x64 e abre o executável que será distribuído. Os testes percorrem primeiro acesso, perfil, salas, canais, chat, anexos, amizades, mensagens privadas, chamadas, compartilhamento, menus, relatórios, atualizações, catálogos, reconexão e bandeja.
 5. Cria um emulador exclusivo para a execução, instala a variante de teste do APK e percorre perfil, temas, convites, salas, mensagens, notificações, chamadas e restauração após reiniciar. Em seguida gera o APK ARM64 e confere assinatura, alinhamento e checksums.
-6. Confere que os fontes não mudaram durante os testes. Cria o commit dos arquivos rastreados e de novos fontes nas pastas do projeto. Envia o commit para `main` e reserva as duas tags em um único push.
-7. Envia os pacotes como dois rascunhos, baixa os arquivos e verifica SHA-256. Só depois publica a prévia Android e a atualização estável Windows.
+6. Confere que os fontes não mudaram durante os testes. Cria o commit dos arquivos rastreados e de novos fontes nas pastas do projeto. Envia o commit para `main` e reserva a tag em um único push.
+7. Envia o instalador Windows e o APK de prévia Android para o mesmo rascunho, junto de um `SHA256SUMS.txt` com os hashes dos dois arquivos. Baixa e verifica os arquivos antes de publicar a release estável.
 
 Qualquer falha interrompe as etapas seguintes. Releases publicadas não são
 sobrescritas; rascunhos de uma tentativa interrompida ficam disponíveis para
-inspeção. A próxima execução usa uma versão nova se a anterior já reservou as tags. O script não usa o avatar
+inspeção. A próxima execução usa uma versão nova se a anterior já reservou a tag. O script não usa o avatar
 pessoal não rastreado da raiz nem adiciona `release.local.json`. Recusa arquivos
 de credenciais e chaves encontrados no conjunto de fontes. Arquivos pessoais e
 segredos também devem estar no `.gitignore`.
@@ -27,17 +27,23 @@ fim do teste. O publicador exige a aprovação dos dois percursos antes do commi
 
 ## Preparação da máquina
 
-É necessário Windows x64 com Git, GitHub CLI autenticado (`gh auth login`),
-Node.js 22.12+, Rust com rustfmt e Clippy, Visual Studio Build Tools com C++ x64,
-Java 17+, NSIS e Android SDK com API 35, build-tools 35.0.0, NDK 28.2.13676358,
-platform-tools, command-line tools, Android Emulator e a imagem
-`system-images;android-35;google_apis;x86_64`. Prepare `cargo-ndk 4.1.2` e os dois
-destinos Android:
+Em Windows x64, o publicador reaproveita as ferramentas compatíveis que encontra.
+Quando necessário, usa o WinGet para instalar Git, GitHub CLI, Node.js LTS,
+JDK 17, Visual Studio Build Tools com C++ x64 e NSIS. Também prepara Rust e Cargo,
+rustfmt, Clippy, `cargo-ndk 4.1.2`, os destinos Rust para Android, a distribuição do
+Gradle e os componentes do Android SDK. O SDK usa API 35, build-tools 35.0.0,
+NDK 28.2.13676358 e um emulador com a imagem
+`system-images;android-35;google_apis;x86_64`.
+
+Na primeira execução, o Windows pode pedir permissão de administrador e o SDK
+pode pedir que você leia e aceite as licenças do Android. Para publicar, autentique
+o GitHub CLI com `gh auth login` se ele ainda estiver desconectado.
+
+Para instalar e verificar as ferramentas sem compilar, acessar o repositório no
+GitHub ou publicar, execute:
 
 ```powershell
-rustup component add rustfmt clippy
-rustup target add aarch64-linux-android x86_64-linux-android
-cargo install cargo-ndk --version 4.1.2 --locked
+.\Publicar-Atualizacao.cmd -SetupOnly
 ```
 
 As ferramentas são procuradas no PATH e nos locais usuais. Se necessário, copie
@@ -45,8 +51,11 @@ As ferramentas são procuradas no PATH e nos locais usuais. Se necessário, copi
 Esse arquivo é local e ignorado pelo Git. A máquina deste projeto já pode usar os
 caches existentes por meio dessa configuração. O Gradle wrapper continua
 servindo como alternativa quando não há Gradle configurado.
+Se a rede interromper os downloads do Cargo com HTTP/2, defina
+`"CargoHttpMultiplexing": false` nesse arquivo para usar HTTP/1.1 no publicador.
 
-Para conferir a configuração sem compilar ou publicar:
+Para conferir a configuração e o acesso ao GitHub sem instalar ferramentas,
+compilar ou publicar:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Publicar-Atualizacao.ps1 -CheckOnly
@@ -67,9 +76,9 @@ a atualização. Não há merge automático nem descarte de alterações locais.
 ## Caches, versões e arquivos
 
 O log principal fica em `target/local-release/logs/` e mostra cada etapa
-`WindowsUI:*` e `AndroidUI`. Os pacotes, diagnósticos do emulador em `android-ui/` e downloads conferidos
-ficam em `dist/releases/<versão>/<execução>/`, com diretórios separados para
-Windows e Android. Builds reutilizam os diretórios de cache, o perfil release e
+`WindowsUI:*` e `AndroidUI`. A pasta `dist/releases/<versão>/<execução>/` contém
+os pacotes e seus checksums em `artifacts/`, os diagnósticos do emulador em
+`android-ui/` e os downloads conferidos em `verified/`. Builds reutilizam os diretórios de cache, o perfil release e
 as dependências existentes. Não há limitação de threads imposta pelo script.
 
 `LIRA_RELEASE_VERSION` informa a versão ao app Windows. O instalador recebe o

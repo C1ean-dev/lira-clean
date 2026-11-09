@@ -55,12 +55,11 @@ function Invoke-LocalReleasePipeline {
     $version=$Plan.Version
     $runId=if($Plan.RunId){$Plan.RunId}else{[Guid]::NewGuid().ToString('N')}
     $output=Join-Path $root "dist/releases/$version/$runId"
-    $windows=Join-Path $output 'windows'
-    $android=Join-Path $output 'android'
+    $artifacts=Join-Path $output 'artifacts'
     $package=Join-Path $output 'package'
     $installer='Lira-Clean-Nativo-Windows-x64-Setup.exe'
     $apk='Lira-Clean-Android-ARM64-preview.apk'
-    foreach($directory in @($windows,$android,$package)){$null=New-Item -ItemType Directory -Path $directory -Force}
+    foreach($directory in @($artifacts,$package)){$null=New-Item -ItemType Directory -Path $directory -Force}
     Push-Location -LiteralPath $root
     try {
         $before=Get-ReleaseSnapshot $root
@@ -98,7 +97,7 @@ function Invoke-LocalReleasePipeline {
         Copy-Item -LiteralPath (Join-Path $root 'src/native-prototype/assets/spelling/pt-BR') -Destination $spelling -Recurse
         $null=New-Item -ItemType Directory -Path (Join-Path $package 'dist') -Force
         Step 'PackageWindows' $Plan.Nsis @("/DROOT=$package",'/DNATIVE_APP',"/DAPP_VERSION=$version",'src/native-prototype/installer.nsi')
-        Copy-Item -LiteralPath (Join-Path $package "dist/$installer") -Destination $windows
+        Copy-Item -LiteralPath (Join-Path $package "dist/$installer") -Destination $artifacts
         $relay=Join-Path $Plan.HostTarget 'release/lira-p2p-node.exe'
         Copy-Item -LiteralPath $relay -Destination (Join-Path $native 'release/lira-p2p-node.exe')
         $appHash=Get-ReleaseHash $nativeExe
@@ -114,11 +113,10 @@ function Invoke-LocalReleasePipeline {
         Step 'PackageAndroidTests' $Plan.Gradle ($gradleArgs+@('-PliraAbis=arm64-v8a,x86_64','assembleDebug','assembleAndroidTest','lintDebug'))
         Step 'AndroidUI' powershell.exe @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/Test-AndroidRelease.ps1','-Adb',$Plan.Adb,'-Emulator',$Plan.Emulator,'-AvdManager',$Plan.AvdManager,'-Node',$Plan.Node,'-Relay',$relay,'-Peer',(Join-Path $Plan.HostTarget 'release/examples/test_peer.exe'),'-ReportDirectory',(Join-Path $output 'android-ui'))
         Step 'PackageAndroid' $Plan.Gradle ($gradleArgs+@('-PliraAbis=arm64-v8a','assembleDebug'))
-        Copy-Item -LiteralPath (Join-Path $root 'android/app/build/outputs/apk/debug/app-debug.apk') -Destination (Join-Path $android $apk)
-        Step 'ApkSignature' $Plan.ApkSigner @('verify','--verbose',(Join-Path $android $apk))
-        Step 'ApkAlignment' $Plan.ZipAlign @('-c','-P','16','4',(Join-Path $android $apk))
-        Step 'WindowsChecksum' $Plan.Node @('scripts/local-release.mjs','checksum',$windows,$installer)
-        Step 'AndroidChecksum' $Plan.Node @('scripts/local-release.mjs','checksum',$android,$apk)
+        Copy-Item -LiteralPath (Join-Path $root 'android/app/build/outputs/apk/debug/app-debug.apk') -Destination (Join-Path $artifacts $apk)
+        Step 'ApkSignature' $Plan.ApkSigner @('verify','--verbose',(Join-Path $artifacts $apk))
+        Step 'ApkAlignment' $Plan.ZipAlign @('-c','-P','16','4',(Join-Path $artifacts $apk))
+        Step 'ReleaseChecksums' $Plan.Node @('scripts/local-release.mjs','checksum',$artifacts)
         Assert-ReleaseSnapshot $before (Get-ReleaseSnapshot $root)
         if((Step 'CheckHead' git @('rev-parse','HEAD') -Capture) -cne $head){throw 'O commit mudou durante os testes. Execute novamente.'}
         if($BuildOnly){Write-Host "Build e testes concluidos. Pacotes em $output. Nada foi enviado ao GitHub.";return}
@@ -136,30 +134,27 @@ function Invoke-LocalReleasePipeline {
         $committed=@{}
         foreach($path in $before.Keys){if($before[$path] -cne 'deleted'){$committed[$path]=$before[$path]}}
         Assert-ReleaseSnapshot $committed (Get-ReleaseSnapshot $root)
-        $windowsTag="v$version"
-        $androidTag="android-v$version"
-        Step 'PushSources' git @('push','--atomic','origin',"${sha}:refs/heads/$($Plan.Branch)","${sha}:refs/tags/$windowsTag","${sha}:refs/tags/$androidTag")
-        foreach($tag in @($windowsTag,$androidTag)){
-            $resolvedCommit=Step 'VerifyRemoteCommit' $Plan.Gh @('api',"repos/$($Plan.Repository)/commits/$tag",'--jq','.sha') -Capture
-            if($resolvedCommit -cne $sha){throw "O GitHub nao confirmou o commit testado em $tag."}
-        }
+        $tag="v$version"
+        Step 'PushSources' git @('push','--atomic','origin',"${sha}:refs/heads/$($Plan.Branch)","${sha}:refs/tags/$tag")
+        $resolvedCommit=Step 'VerifyRemoteCommit' $Plan.Gh @('api',"repos/$($Plan.Repository)/commits/$tag",'--jq','.sha') -Capture
+        if($resolvedCommit -cne $sha){throw "O GitHub nao confirmou o commit testado em $tag."}
         $notes=Join-Path $output 'release-notes.md'
         $body="Lira Clean $version`n`nCompilacao local do commit $sha. Testes Rust, Node, Clippy, lint Android e testes de interface Windows e Android aprovados. O percurso Android usa a variante x86_64 no emulador.`n`nInstalador Windows x64 e APK Android ARM64 com licencas e SHA-256. O APK de previa usa a chave de depuracao persistente desta maquina.`n"
         [IO.File]::WriteAllText($notes,$body,[Text.UTF8Encoding]::new($false))
-        Step 'DraftWindows' $Plan.Gh @('release','create',$windowsTag,(Join-Path $windows $installer),(Join-Path $windows 'SHA256SUMS.txt'),'--repo',$Plan.Repository,'--draft','--latest=false','--verify-tag','--title',"Lira Clean Nativo $version",'--notes-file',$notes)
-        Step 'DraftAndroid' $Plan.Gh @('release','create',$androidTag,(Join-Path $android $apk),(Join-Path $android 'SHA256SUMS.txt'),'--repo',$Plan.Repository,'--draft','--prerelease','--latest=false','--verify-tag','--title',"Lira Clean Android $version - Previa",'--notes-file',$notes)
-        foreach($item in @(@($windowsTag,$installer,$windows),@($androidTag,$apk,$android))){
-            $tag=$item[0];$filename=$item[1];$localDirectory=$item[2]
-            $download=Join-Path $output "verified/$tag"
-            $null=New-Item -ItemType Directory -Path $download -Force
-            Step 'DownloadDraft' $Plan.Gh @('release','download',$tag,'--repo',$Plan.Repository,'--dir',$download,'--pattern',$filename,'--pattern','SHA256SUMS.txt')
-            Step 'VerifyDownload' $Plan.Node @('scripts/local-release.mjs','verify',$download,$filename)
-            if((Get-ReleaseHash (Join-Path $download $filename)) -cne (Get-ReleaseHash (Join-Path $localDirectory $filename))){
+        $checksum='SHA256SUMS.txt'
+        $files=@($installer,$apk,$checksum)
+        $assets=@($files | ForEach-Object {Join-Path $artifacts $_})
+        Step 'DraftRelease' $Plan.Gh (@('release','create',$tag)+$assets+@('--repo',$Plan.Repository,'--draft','--latest=false','--verify-tag','--title',"Lira Clean Nativo $version",'--notes-file',$notes))
+        $download=Join-Path $output "verified/$tag"
+        $null=New-Item -ItemType Directory -Path $download -Force
+        Step 'DownloadDraft' $Plan.Gh @('release','download',$tag,'--repo',$Plan.Repository,'--dir',$download,'--pattern',$installer,'--pattern',$apk,'--pattern',$checksum)
+        Step 'VerifyDownload' $Plan.Node @('scripts/local-release.mjs','verify',$download)
+        foreach($filename in $files){
+            if((Get-ReleaseHash (Join-Path $download $filename)) -cne (Get-ReleaseHash (Join-Path $artifacts $filename))){
                 throw "O download de $filename difere da compilacao local."
             }
         }
-        Step 'PublishAndroid' $Plan.Gh @('release','edit',$androidTag,'--repo',$Plan.Repository,'--draft=false','--prerelease','--latest=false')
-        Step 'PublishWindows' $Plan.Gh @('release','edit',$windowsTag,'--repo',$Plan.Repository,'--draft=false','--latest')
-        Write-Host "`nPublicado:`nhttps://github.com/$($Plan.Repository)/releases/tag/$windowsTag`nhttps://github.com/$($Plan.Repository)/releases/tag/$androidTag" -ForegroundColor Green
+        Step 'PublishRelease' $Plan.Gh @('release','edit',$tag,'--repo',$Plan.Repository,'--draft=false','--latest')
+        Write-Host "`nPublicado:`nhttps://github.com/$($Plan.Repository)/releases/tag/$tag" -ForegroundColor Green
     } finally {Pop-Location}
 }
