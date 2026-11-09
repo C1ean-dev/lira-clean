@@ -234,10 +234,10 @@ impl App {
     fn choose_first_name(&mut self, ui: &mut egui::Ui) {
         ui.heading("Como você quer ser chamado?");
         ui.label("Escolha o nome que as pessoas verão nas salas e chamadas.");
-        let label = ui.label("Seu nome");
-        let edit = ui
-            .add(egui::TextEdit::singleline(&mut self.first_name).char_limit(24))
-            .labelled_by(label.id);
+        ui.label("Seu nome");
+        let edit = edit(ui, "Seu nome", &mut self.first_name, false, |editor| {
+            editor.char_limit(24)
+        });
         let valid = wire::nickname(&self.first_name).is_ok();
         let save = ui
             .add_enabled(valid, egui::Button::new("Continuar"))

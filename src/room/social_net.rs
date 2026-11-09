@@ -392,8 +392,13 @@ impl Node {
     pub(super) fn sync_room_members(&mut self) {
         let targets: Vec<_> = self
             .groups
-            .iter()
-            .filter(|(_, group)| group.invite.is_some())
+            .iter_mut()
+            // Idle room members already exchange presence on subscription and
+            // over GossipSub. Only active callers need this 3-second fallback;
+            // a large live audience must not generate an all-to-all RPC storm.
+            .filter_map(|(code, group)| {
+                (group.invite.is_some() && group.call.has_local()).then_some((code, group))
+            })
             .flat_map(|(code, group)| {
                 group
                     .presence
