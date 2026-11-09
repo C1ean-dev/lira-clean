@@ -489,7 +489,7 @@ function Copy-GroupInvite([string]$Window) {
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     do {
         $link = [Windows.Forms.Clipboard]::GetText()
-        if ($link.StartsWith('lira://join/v1/') -and $link -cne $previous) { return $link }
+        if ($link -match '^lira://join/v[123]/' -and $link -cne $previous) { return $link }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     throw '[--muted] A interface não copiou o convite de internet.'
@@ -567,11 +567,13 @@ function Test-InternetSession {
             Select-NativeFile $mika 'Enviar arquivo' 'Escolher arquivo do chat' $binary
             $null = Wait-Control $mika 'Arquivo enviado'
             Test-ReceivedChatFile $binary (Join-Path $data 'internet recebido.bin')
-            Close-Prototype $relayOne.Process
-            Start-Sleep -Seconds 7
-            $null = Wait-InternetControl $mika 'Conectado via relay'
-            $null = Wait-InternetControl $nara 'Conectado via relay'
-            Test-InternetChat $nara 'Mensagem após a queda de um relay'
+        }
+        Close-Prototype $relayOne.Process
+        Start-Sleep -Seconds 7
+        $null = Wait-InternetControl $mika 'Conectado via relay'
+        $null = Wait-InternetControl $nara 'Conectado via relay'
+        Test-InternetChat $nara 'Mensagem após a queda de um relay'
+        if (!$InternetAudioOnly) {
             $relayTwo = Test-InternetFileRecovery $relayTwo | ForEach-Object {
                 if ($_ -is [string]) { Write-Host $_ } else { $_ }
             }
@@ -675,6 +677,7 @@ $testRoot = (Resolve-Path -LiteralPath (Join-Path $root 'target')).Path
 $data = Join-Path $testRoot ('lira-native-e2e-' + [Guid]::NewGuid().ToString('N'))
 $app = $null
 $source = $null
+$keepFailureArtifacts = $false
 $appArguments = @('--duas-contas', '--mute-audio', '--fixture-audio', '--dados', ('"{0}"' -f $data))
 $avatarPng = Join-Path $data 'avatar.png'
 $avatarGif = Join-Path $data 'avatar.gif'
@@ -915,6 +918,10 @@ try {
     Wait-Absent $mika 'Avatar de Mika · GIF animado'
     Wait-Absent $nara 'Avatar de Mika · GIF animado'
     Write-Output '[--muted] Chat, anexos, links, perfil, avatar, dispositivos, grupos, canais, amizade, mensagem privada, chamadas, mídia P2P e posição das janelas passaram.'
+} catch {
+    $keepFailureArtifacts = $true
+    Write-Warning "[--muted] Evidências da falha preservadas em $data"
+    throw
 } finally {
     Close-Prototype $app
     Close-Prototype $source
@@ -924,7 +931,7 @@ try {
             else { [Windows.Forms.Clipboard]::Clear() }
         } catch { Write-Warning '[--muted] Não foi possível restaurar a área de transferência após o teste.' }
     }
-    if (Test-Path -LiteralPath $data) {
+    if (!$keepFailureArtifacts -and (Test-Path -LiteralPath $data)) {
         $resolved = (Resolve-Path -LiteralPath $data).Path
         if ($resolved.StartsWith($testRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
             Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue

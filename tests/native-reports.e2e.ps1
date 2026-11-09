@@ -176,6 +176,10 @@ try {
         throw '[--muted] O relatório incluiu conteúdo privado ou localização do perfil.'
     }
     if (!$request.Contains('startup') -or !$request.Contains('connection-media-state')) { throw '[--muted] O relatório não incluiu os eventos técnicos reais.' }
+    $p2p = $payload.rawFiles | Where-Object name -EQ 'p2p-conectividade.jsonl'
+    if (!$p2p -or !$p2p.content.Contains('p2p-started') -or !$p2p.content.Contains('p2p-listener') -or !$p2p.content.Contains('p2p-discovery')) {
+        throw '[--muted] O relatório enviado não contém o diagnóstico real da rede P2P.'
+    }
     if (!$request.Contains('application-error') -or !$request.Contains('Convite de internet inválido.')) { throw '[--muted] O relatório não incluiu o erro reproduzido na interface.' }
     if ($payload.body -or !$payload.logSummaries) { throw '[--muted] O formato da requisição impediria o serviço de anexar o link do Gist na issue.' }
     $export = Join-Path $data 'relatorio-salvo.json'
@@ -225,6 +229,15 @@ try {
     if ((Field 'Título do problema').Current.Value -cne '') { throw '[--muted] Novo relatório não limpou o título.' }
     Wait-Absent $title 'evidencia.bin (700000 bytes)'
     Assert-Requests 2
+    Set-Field 'Título do problema' 'P2P sem anexos'
+    Set-Field 'Descrição do problema' 'Quero relatar a conexão usando apenas os logs automáticos.'
+    Send-Logs
+    $null = Wait-Control $title 'Relatório enviado com sucesso.'
+    Assert-Requests 3
+    $automatic = [IO.File]::ReadAllText((Join-Path $data 'request-3.json')) | ConvertFrom-Json
+    if ($automatic.body -or !$automatic.logSummaries -or !($automatic.rawFiles | Where-Object name -EQ 'p2p-conectividade.jsonl')) {
+        throw '[--muted] O envio sem anexos não preserva os logs P2P e o vínculo do pacote com a issue.'
+    }
     Click-Control $title 'Fechar envio de logs'
     Write-Output '[--muted] Envio direto sem revisão: validação, erro HTTP, salvar, nova tentativa e comprovante de lira-clean passaram.'
     Write-Output '[--muted] Anexo binário recuperado com o mesmo SHA-256 após o limite de partes do serviço; remover, rejeitar arquivo grande e preservar na exportação passaram.'

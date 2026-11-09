@@ -278,6 +278,18 @@ impl Reports {
             })
             .collect();
         let logs = redact(&logs.into_iter().rev().collect::<Vec<_>>().join("\n"));
+        let connectivity = logs
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<Entry>(line).is_ok_and(|entry| {
+                    entry.event.starts_with("p2p-")
+                        || entry.event == "connection-media-state"
+                        || entry.event.starts_with("bootstrap-")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let connectivity = redact(&connectivity);
         let errors = entries
             .entries
             .iter()
@@ -324,6 +336,10 @@ impl Reports {
             system_info,
             raw_files: vec![
                 RawFile {
+                    name: "p2p-conectividade.jsonl".into(),
+                    content: connectivity,
+                },
+                RawFile {
                     name: "lira-native.jsonl".into(),
                     content: if logs.is_empty() {
                         "Nenhum evento registrado.".into()
@@ -351,9 +367,7 @@ impl Reports {
             .into();
         let mut request =
             serde_json::to_value(payload).map_err(|_| "Não foi possível preparar o relatório.")?;
-        if has_attachments(payload)
-            && let Some(object) = request.as_object_mut()
-        {
+        if let Some(object) = request.as_object_mut() {
             // Let the existing backend add the Gist URL to the published issue.
             // A custom body bypasses that step in its current implementation.
             object.remove("body");
@@ -828,7 +842,12 @@ mod tests {
                 "relay",
             )
             .unwrap();
-        let log = &payload.raw_files[0].content;
+        let log = &payload
+            .raw_files
+            .iter()
+            .find(|file| file.name == "lira-native.jsonl")
+            .unwrap()
+            .content;
         assert!(log.len() <= 128 * 1024);
         assert!(log.contains("event-319"));
         assert!(!log.contains("event-0 "));

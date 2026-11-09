@@ -34,6 +34,7 @@ url = "2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 wasapi = "0.26.0"
 windows-capture = "2.0.1"
+tray-icon = { version = "=0.24.1", default-features = false }
 
 [profile.release]
 strip = "symbols"

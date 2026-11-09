@@ -152,7 +152,7 @@ try {
     Menu-Click 'Copiar convite'
     $firstInvite = [Windows.Forms.Clipboard]::GetText()
     $null = $testClipboard.Add($firstInvite)
-    if (!$firstInvite.StartsWith('lira://join/v1/')) { throw '[--muted] Convite inválido no menu do grupo.' }
+    if ($firstInvite -notmatch '^lira://join/v[123]/') { throw '[--muted] Convite inválido no menu do grupo.' }
     Open-Context 'Grupo de contexto'
     Menu-Click 'Abrir grupo'
     [Windows.Forms.Clipboard]::SetText('aguardando convite')

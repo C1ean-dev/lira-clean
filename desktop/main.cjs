@@ -1,4 +1,4 @@
-const { app, BrowserWindow, desktopCapturer, dialog, screen, session } = require("electron");
+const { app, BrowserWindow, desktopCapturer, dialog, screen, session, Tray, Menu } = require("electron");
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { mkdirSync } = require("node:fs");
@@ -185,7 +185,17 @@ async function openWindow(directory, options) {
     webPreferences: { session: local, contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
   windows.add(window);
+  const tray = new Tray(path.join(__dirname, "lira.ico"));
+  tray.setToolTip(title);
+  const restore = () => { if (!window.isDestroyed()) { window.show(); if (window.isMinimized()) window.restore(); window.focus(); } };
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: "Abrir Lira Clean", click: restore },
+    { label: "Sair do Lira Clean", click: () => window.close() },
+  ]));
+  tray.on("double-click", restore);
+  window.on("minimize", (event) => { event.preventDefault(); window.hide(); });
   window.once("closed", () => {
+    tray.destroy();
     windows.delete(window);
     child.stdin.end();
   });

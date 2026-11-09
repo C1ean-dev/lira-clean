@@ -12,6 +12,8 @@ mod media;
 mod network;
 #[path = "native/reports.rs"]
 mod reports;
+#[path = "native/tray.rs"]
+mod tray;
 #[path = "native/updates.rs"]
 mod updates;
 #[path = "native/window.rs"]

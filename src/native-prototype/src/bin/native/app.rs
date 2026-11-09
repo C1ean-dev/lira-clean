@@ -146,6 +146,8 @@ pub struct App {
     p2p: bool,
     theme: usize,
     window: window::Layout,
+    tray: Option<crate::tray::Tray>,
+    tray_attempted: bool,
     files: files::Files,
     file_job: Option<(Receiver<Result<(), String>>, &'static str)>,
     file_status: &'static str,
@@ -211,6 +213,8 @@ impl App {
             p2p: false,
             theme: 0,
             window,
+            tray: None,
+            tray_attempted: false,
             files,
             file_job: None,
             file_status: "",
@@ -987,6 +991,9 @@ impl App {
         if self.p2p {
             if let Some(status) = self.snapshot.internet_status {
                 ui.label(status);
+                if status.contains("acesso externo não confirmado") {
+                    ui.label("A internet pode exigir outro participante acessível ou um relay.");
+                }
             }
             for address in &self.snapshot.addresses {
                 if ui
@@ -2162,12 +2169,28 @@ impl eframe::App for App {
         self.window.save(storage);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.updater.poll(ui.ctx());
-        self.window.update(ui.ctx());
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.tray_attempted {
+            self.tray_attempted = true;
+            let marker = if self.quiet { " [--muted]" } else { "" };
+            let title = format!("Lira Clean Nativo — {}{marker}", self.snapshot.local.name);
+            match crate::tray::Tray::new(ctx,&title) {
+                Ok(tray)=>self.tray=Some(tray),
+                Err(_)=>self.notice="A bandeja não pôde ser criada. A janela continuará acessível pela barra de tarefas.".into(),
+            }
+        }
+        if let Some(tray) = &mut self.tray {
+            tray.update(ctx);
+        }
+        self.updater.poll(ctx);
+        self.window.update(ctx);
         self.check_media();
         self.refresh();
         self.record_diagnostics();
+        ctx.request_repaint_after(Duration::from_millis(80));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if self
             .social
             .as_ref()
@@ -2296,7 +2319,6 @@ impl eframe::App for App {
         self.updater.show(&ctx);
         self.network.show(&ctx, &self.core);
         style::update_pointer(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(80));
     }
 }
 
