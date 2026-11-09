@@ -133,6 +133,18 @@ A tag `android-preview-<run-id>-<attempt>` aponta para o commit testado. A prév
 não altera a release estável mais recente do Windows. Não há publicação em loja
 nem chave privada de distribuição no repositório.
 
+As verificações Rust/participantes locais, ARM64 e x86_64 compilam em três jobs
+paralelos, cada um com seu cache. Os binários de teste reutilizam o mesmo diretório
+de build, perfil release e conjunto de funcionalidades do núcleo mobile. Os
+caches são salvos quando esses jobs terminam; uma falha posterior no emulador não
+descarta as compilações já aprovadas. O job `apk` recebe os binários e bibliotecas
+como artefatos, verifica seus checksums e executa o mesmo percurso completo de
+interface, chat e voz. A publicação continua dependendo da aprovação desse teste.
+Alterações exclusivas de `src/native-prototype/` não recompilam o Android.
+Os artefatos `android-host-build-timings` e `android-build-timings-*` mostram o
+tempo de cada compilação. A primeira execução de uma nova chave de cache ainda
+precisa compilar as dependências; filas dos runners também afetam a duração.
+
 O emulador do CI usa a imagem API 35 `google_apis`, quatro núcleos e renderização
 por software em 720×1600, preservando o tamanho lógico da interface do Pixel 6.
 O teste espera o Android e o gerenciador de pacotes

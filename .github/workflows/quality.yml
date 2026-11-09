@@ -43,11 +43,11 @@ jobs:
           prefix-key: v1-rust-complete
           cache-on-failure: false
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets --all-features --timings -- -D warnings
-      - run: cargo test --locked --timings
+      - run: cargo clippy --locked --release --all-targets --all-features --timings -- -D warnings
+      - run: cargo test --locked --release --timings
       # The 33-node media load test exercises the optimized binaries we distribute.
       - run: cargo test --locked --release --all-features --timings
-      - run: cargo doc --locked --no-deps
+      - run: cargo doc --locked --release --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
       - uses: actions/upload-artifact@v7
