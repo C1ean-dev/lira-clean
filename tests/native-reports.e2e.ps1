@@ -9,6 +9,7 @@ $title = 'Lira Clean Nativo — Relatorios [--muted]'
 $data = Join-Path $root ('target\reports-e2e-' + [Guid]::NewGuid().ToString('N'))
 $app = $null
 $server = $null
+$keepFailureArtifacts = $false
 
 if ($UseMouse) {
     # Reuse the native suite's WinForms/OLE drag helper. Read its literal C#
@@ -39,24 +40,67 @@ public static class ReportSaveDialog {
 }
 '@
 
-function Field([string]$Name) {
-    $condition = [Windows.Automation.AndCondition]::new(
-        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name),
-        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit))
-    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+function Test-ReportElementUnavailable($Failure) {
+    $exception = $Failure.Exception
+    while ($exception) {
+        if ($exception -is [Windows.Automation.ElementNotAvailableException]) { return $true }
+        $exception = $exception.InnerException
+    }
+    return $false
+}
+function Wait-ReportPattern([string]$Name, $Pattern, [switch]$Edit, [switch]$Last, [double]$TimeoutSeconds = 8) {
+    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
+    if ($Edit) {
+        $condition = [Windows.Automation.AndCondition]::new($condition,
+            [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit))
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     do {
-        $window = Find-Named $desktop $children $title
-        $element = $window.FindFirst($descendants, $condition)
-        if ($element) { return $element.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern) }
+        try {
+            $window = Find-Named $desktop $children $title
+            # UIA can temporarily omit or replace the root during an AccessKit
+            # update. Reacquire it instead of dereferencing a missing snapshot.
+            if ($window) {
+                $element = $null
+                if ($Last) {
+                    $elements = $window.FindAll($descendants, $condition)
+                    if ($elements.Count -gt 0) { $element = $elements.Item($elements.Count - 1) }
+                } else {
+                    $element = $window.FindFirst($descendants, $condition)
+                }
+                if ($element) {
+                    $enabled = $element.Current.IsEnabled
+                    if (!$Edit -or $enabled) {
+                        # Disabled buttons may not expose InvokePattern. Their
+                        # state is still needed by the duplicate-submit check.
+                        $availablePattern = if ($enabled) { $element.GetCurrentPattern($Pattern) } else { $null }
+                        return [pscustomobject]@{ Pattern = $availablePattern; Enabled = $enabled }
+                    }
+                }
+            }
+        } catch {
+            if (!(Test-ReportElementUnavailable $_)) { throw }
+            # The provider invalidated this element between lookup and access.
+        }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "[--muted] Campo '$Name' ausente."
+    throw "[--muted] Controle '$Name' ausente em '$title' após aguardar a interface."
+}
+function Field([string]$Name) {
+    (Wait-ReportPattern $Name ([Windows.Automation.ValuePattern]::Pattern) -Edit).Pattern
 }
 function Set-Field([string]$Name, [string]$Text) {
-    (Field $Name).SetValue($Text)
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    $written = $false
     do {
-        if ((Field $Name).Current.Value -ceq $Text) { return }
+        try {
+            $field = Field $Name
+            if (!$written) { $field.SetValue($Text); $written = $true }
+            if ($field.Current.Value -ceq $Text) { return }
+        } catch {
+            if (!(Test-ReportElementUnavailable $_)) { throw }
+            $written = $false
+        }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "[--muted] '$Name' não recebeu o texto pela interface."
@@ -67,11 +111,10 @@ function Assert-Requests([int]$Expected) {
     }
 }
 function Send-Logs {
-    $window = Find-Named $desktop $children $title
-    $buttons = $window.FindAll($descendants, [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, 'Enviar logs'))
-    $send = $buttons.Item($buttons.Count - 1)
-    if (!$send.Current.IsEnabled) { throw '[--muted] Enviar logs está desabilitado.' }
-    $send.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $send = Wait-ReportPattern 'Enviar logs' ([Windows.Automation.InvokePattern]::Pattern) -Last
+    if (!$send.Enabled) { throw '[--muted] Enviar logs está desabilitado.' }
+    # Invoke once: retrying an ambiguous click could submit duplicate reports.
+    $send.Pattern.Invoke()
 }
 function Select-ReportFile([string]$Button, [string]$DialogTitle, [string]$Path) {
     Click-Control $title $Button
@@ -110,7 +153,7 @@ try {
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     $endpoint = Get-Content -LiteralPath (Join-Path $data 'endpoint.txt') -Raw
-    $app = Start-Process -FilePath $Executable -ArgumentList @('--nome', 'Relatorios', '--mute-audio', '--fixture-audio', '--fixture-report-url', $endpoint, '--dados', ('"{0}"' -f $data)) -PassThru -RedirectStandardError (Join-Path $root 'target\native-reports-app.err.log')
+    $app = Start-Process -FilePath $Executable -ArgumentList @('--nome', 'Relatorios', '--mute-audio', '--fixture-audio', '--fixture-report-url', $endpoint, '--dados', ('"{0}"' -f $data)) -PassThru -RedirectStandardError (Join-Path $data 'app.err.log')
     $null = Wait-Control $title 'Ainda sem mensagens'
     Set-Field 'Mensagem' 'CONVERSA_PRIVADA_NAO_DEVE_SER_COLETADA'
     Click-Control $title 'Enviar mensagem'
@@ -161,9 +204,8 @@ try {
     Assert-Requests 0
     Send-Logs
     $null = Wait-Control $title 'Enviando logs…'
-    $window = Find-Named $desktop $children $title
-    $sendButtons = $window.FindAll($descendants, [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, 'Enviar logs'))
-    if ($sendButtons.Item($sendButtons.Count - 1).Current.IsEnabled) { throw '[--muted] Envio duplicado habilitado enquanto aguardava o serviço.' }
+    $sending = Wait-ReportPattern 'Enviar logs' ([Windows.Automation.InvokePattern]::Pattern) -Last
+    if ($sending.Enabled) { throw '[--muted] Envio duplicado habilitado enquanto aguardava o serviço.' }
     $null = Wait-Control $title 'O serviço de relatórios respondeu HTTP 503. Tente novamente ou salve o relatório.'
     $null = Wait-Control $title 'Concluir pelo GitHub'
     Assert-Requests 1
@@ -220,9 +262,7 @@ try {
     Click-Control $title 'Editar perfil'
     $null = Wait-Control $title 'Salvar configurações'
     # Select the settings footer action, after the header's identically named button.
-    $window = Find-Named $desktop $children $title
-    $buttons = $window.FindAll($descendants, [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, 'Enviar logs'))
-    $buttons.Item($buttons.Count - 1).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Send-Logs
     $null = Wait-Control $title 'Relatório enviado com sucesso.'
     Click-Control $title 'Novo relatório'
     $null = Wait-Control $title 'Título do problema'
@@ -244,13 +284,23 @@ try {
     Write-Output '[--muted] Links reais de download e imagem PNG incorporada na issue: arquivos recebidos por HTTP conferidos pelo SHA-256.'
     if (!$UseMouse) { Write-Output '[--muted] Sem mover o mouse. O arrastar e soltar também é coberto por eventos de drop nos testes Rust; a passagem OLE real usa -UseMouse.' }
 } catch {
-    $window = Find-Named $desktop $children $title
-    if ($window) { $window.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { Write-Output ("UI: {0} enabled={1}" -f $_.Current.Name, $_.Current.IsEnabled) } }
-    throw
+    $failure = $_
+    $keepFailureArtifacts = $true
+    try {
+        $window = Find-Named $desktop $children $title
+        if ($window) {
+            $dump = @($window.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
+                ForEach-Object { "UI: {0} enabled={1}" -f $_.Current.Name, $_.Current.IsEnabled })
+            $dump | Set-Content -LiteralPath (Join-Path $data 'ui.txt') -Encoding UTF8
+            $dump | Write-Output
+        }
+    } catch { Write-Warning '[--muted] A árvore de acessibilidade mudou durante a coleta da falha.' }
+    Write-Warning "[--muted] Evidências da falha preservadas em $data"
+    throw $failure
 } finally {
     Close-Prototype $app
     if ($server -and !$server.HasExited) { $server.Kill(); $server.WaitForExit() }
-    if (Test-Path -LiteralPath $data) {
+    if (!$keepFailureArtifacts -and (Test-Path -LiteralPath $data)) {
         $resolved = (Resolve-Path -LiteralPath $data).Path
         $target = (Resolve-Path -LiteralPath (Join-Path $root 'target')).Path.TrimEnd('\') + '\'
         if ($resolved.StartsWith($target, [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $resolved -Recurse -Force }
