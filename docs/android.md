@@ -134,9 +134,11 @@ O publicador baixa os arquivos enviados e verifica novamente o checksum antes
 de tornar a release pública. Os workflows do GitHub Actions foram removidos.
 
 A versão Android é injetada por `liraVersionName` e `liraVersionCode`, sem editar
-os fontes entre build e commit. Os caches locais são reutilizados. O teste
-completo no emulador permanece opcional e não é iniciado pelo publicador,
-respeitando a configuração de não controlar a interface do computador.
+os fontes entre build e commit. Os caches locais são reutilizados. O publicador
+testa a interface em um emulador x86_64 criado para a execução. O roteiro abre o
+app, cria o perfil, muda temas, usa salas e convites, troca mensagens e mede a
+voz nos dois sentidos. Também verifica a notificação em segundo plano e a
+restauração do perfil ao reabrir. O pacote para publicação contém apenas ARM64.
 `tests/android-release.e2e.mjs` continua disponível para conferir uma prévia
 publicada. Veja [Publicação local](releases.md) para os pré-requisitos e logs.
 

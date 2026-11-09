@@ -75,6 +75,8 @@ function Invoke-LocalReleasePipeline {
         Step 'CoreTests' $Plan.Cargo @('test','--locked','--release','--all-features')
         Step 'MobileTests' $Plan.Cargo @('test','--locked','--release','--manifest-path','android/rust/Cargo.toml')
         Step 'MobileClippy' $Plan.Cargo @('clippy','--locked','--release','--manifest-path','android/rust/Cargo.toml','--all-targets','--','-D','warnings')
+        Step 'BuildTestRelay' $Plan.Cargo @('build','--release','--locked','--features','native-media','--bin','lira-p2p-node')
+        Step 'BuildTestPeer' $Plan.Cargo @('build','--release','--locked','--manifest-path','android/rust/Cargo.toml','--example','test_peer')
         $nodeTests=@(Get-ChildItem -LiteralPath (Join-Path $root 'tests') -Filter '*.test.mjs' -File | Sort-Object Name | ForEach-Object {$_.FullName})
         Step 'NodeTests' $Plan.Node (@('--test')+$nodeTests)
         $env:CARGO_TARGET_DIR=$Plan.WindowsTarget
@@ -83,7 +85,8 @@ function Invoke-LocalReleasePipeline {
         Step 'BuildWindows' $Plan.Cargo @('build','--locked','--release','--manifest-path','src/native-prototype/Cargo.toml','--bin','lira-native','--timings')
         $native=Join-Path $package 'target/native-prototype'
         $null=New-Item -ItemType Directory -Path (Join-Path $native 'release') -Force
-        Copy-Item -LiteralPath (Join-Path $Plan.WindowsTarget 'release/lira-native.exe') -Destination (Join-Path $native 'release/lira-native.exe')
+        $nativeExe=Join-Path $native 'release/lira-native.exe'
+        Copy-Item -LiteralPath (Join-Path $Plan.WindowsTarget 'release/lira-native.exe') -Destination $nativeExe
         Step 'WindowsResources' $Plan.Node @('scripts/windows-resources.cjs','src/native-prototype/Cargo.toml',$native)
         foreach($relative in @('desktop/lira.ico','ui/assets/Martian-OFL.txt','ui/assets/Pixelify-OFL.txt')){
             $destination=Join-Path $package $relative
@@ -96,11 +99,21 @@ function Invoke-LocalReleasePipeline {
         $null=New-Item -ItemType Directory -Path (Join-Path $package 'dist') -Force
         Step 'PackageWindows' $Plan.Nsis @("/DROOT=$package",'/DNATIVE_APP',"/DAPP_VERSION=$version",'src/native-prototype/installer.nsi')
         Copy-Item -LiteralPath (Join-Path $package "dist/$installer") -Destination $windows
+        $relay=Join-Path $Plan.HostTarget 'release/lira-p2p-node.exe'
+        Copy-Item -LiteralPath $relay -Destination (Join-Path $native 'release/lira-p2p-node.exe')
+        $appHash=Get-ReleaseHash $nativeExe
+        foreach($journey in @('onboarding','lira','context','reports','updates','catalogs','room-host','tray')){
+            Step "WindowsUI:$journey" powershell.exe @('-NoLogo','-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',"tests/native-$journey.e2e.ps1",'-Executable',$nativeExe)
+        }
+        if((Get-ReleaseHash $nativeExe) -cne $appHash){throw 'O executavel Windows foi alterado durante os testes de interface.'}
         $env:CARGO_TARGET_DIR=$Plan.AndroidTarget
-        Step 'BuildAndroid' $Plan.Cargo @('ndk','--platform','26','-t','arm64-v8a','-o','android/app/src/main/jniLibs','build','--release','--locked','--manifest-path','android/rust/Cargo.toml','--timings')
+        Step 'BuildAndroid' $Plan.Cargo @('ndk','--platform','26','-t','arm64-v8a','-t','x86_64','-o','android/app/src/main/jniLibs','build','--release','--locked','--manifest-path','android/rust/Cargo.toml','--timings')
         Step 'AndroidClippy' $Plan.Cargo @('ndk','--platform','26','-t','arm64-v8a','clippy','--release','--locked','--manifest-path','android/rust/Cargo.toml','--','-D','warnings')
         Step 'AndroidNotices' $Plan.Node @('scripts/android-notices.mjs')
-        Step 'PackageAndroid' $Plan.Gradle @('-p','android','--no-daemon','-PliraAbis=arm64-v8a',"-PliraVersionName=$version-preview", "-PliraVersionCode=$($Plan.Code)",'assembleDebug','assembleAndroidTest','lintDebug')
+        $gradleArgs=@('-p','android','--no-daemon',"-PliraVersionName=$version-preview","-PliraVersionCode=$($Plan.Code)")
+        Step 'PackageAndroidTests' $Plan.Gradle ($gradleArgs+@('-PliraAbis=arm64-v8a,x86_64','assembleDebug','assembleAndroidTest','lintDebug'))
+        Step 'AndroidUI' powershell.exe @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/Test-AndroidRelease.ps1','-Adb',$Plan.Adb,'-Emulator',$Plan.Emulator,'-AvdManager',$Plan.AvdManager,'-Node',$Plan.Node,'-Relay',$relay,'-Peer',(Join-Path $Plan.HostTarget 'release/examples/test_peer.exe'),'-ReportDirectory',(Join-Path $output 'android-ui'))
+        Step 'PackageAndroid' $Plan.Gradle ($gradleArgs+@('-PliraAbis=arm64-v8a','assembleDebug'))
         Copy-Item -LiteralPath (Join-Path $root 'android/app/build/outputs/apk/debug/app-debug.apk') -Destination (Join-Path $android $apk)
         Step 'ApkSignature' $Plan.ApkSigner @('verify','--verbose',(Join-Path $android $apk))
         Step 'ApkAlignment' $Plan.ZipAlign @('-c','-P','16','4',(Join-Path $android $apk))
@@ -131,7 +144,7 @@ function Invoke-LocalReleasePipeline {
             if($resolvedCommit -cne $sha){throw "O GitHub nao confirmou o commit testado em $tag."}
         }
         $notes=Join-Path $output 'release-notes.md'
-        $body="Lira Clean $version`n`nCompilacao local do commit $sha. Testes Rust do nucleo, rede, mobile e desktop, testes Node, Clippy e lint Android aprovados. Testes de interface que controlam janelas nao sao executados automaticamente.`n`nInstalador Windows x64 e APK Android ARM64 com licencas e SHA-256. O APK de previa usa a chave de depuracao persistente desta maquina.`n"
+        $body="Lira Clean $version`n`nCompilacao local do commit $sha. Testes Rust, Node, Clippy, lint Android e testes de interface Windows e Android aprovados. O percurso Android usa a variante x86_64 no emulador.`n`nInstalador Windows x64 e APK Android ARM64 com licencas e SHA-256. O APK de previa usa a chave de depuracao persistente desta maquina.`n"
         [IO.File]::WriteAllText($notes,$body,[Text.UTF8Encoding]::new($false))
         Step 'DraftWindows' $Plan.Gh @('release','create',$windowsTag,(Join-Path $windows $installer),(Join-Path $windows 'SHA256SUMS.txt'),'--repo',$Plan.Repository,'--draft','--latest=false','--verify-tag','--title',"Lira Clean Nativo $version",'--notes-file',$notes)
         Step 'DraftAndroid' $Plan.Gh @('release','create',$androidTag,(Join-Path $android $apk),(Join-Path $android 'SHA256SUMS.txt'),'--repo',$Plan.Repository,'--draft','--prerelease','--latest=false','--verify-tag','--title',"Lira Clean Android $version - Previa",'--notes-file',$notes)

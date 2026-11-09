@@ -9,8 +9,8 @@ notificações; forçar a parada do app interrompe a recepção até abri-lo nov
 
 Baixe `Lira-Clean-Android-ARM64-preview.apk` nos arquivos desta release.
 `SHA256SUMS.txt` permite verificar a integridade do download. O APK passou pelos
-testes locais indicados nas notas desta publicação. O percurso no emulador com um
-participante Rust real por relay permanece disponível para validação manual.
+testes locais indicados nas notas desta publicação. O publicador testa a
+interface em um emulador com um participante Rust conectado por relay.
 Ao entrar na chamada, autorize o microfone; ele começa silenciado.
 
 Esta prévia usa a chave de depuração da máquina de compilação local. Preserve

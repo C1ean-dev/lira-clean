@@ -128,8 +128,9 @@ cargo deny --locked check advisories licenses
 Os testes Rust cobrem validação de mensagens, isolamento entre salas, troca assinada por QUIC e proteção da interface local. Os testes no Chromium usam o executável Rust e verificam o chat, a navegação por teclado, os três temas, a recuperação de conexão, a largura móvel, o fluxo de chamada com dois nós e regras automatizadas de acessibilidade. O comando `cargo deny --locked check advisories licenses` verifica as licenças e usa a base de alertas do [RustSec](https://rustsec.org/).
 
 Os workflows do GitHub Actions foram removidos. A publicação usa os testes locais
-do núcleo, rede, mobile, desktop e Node, Clippy e lint Android. Os testes que abrem
-janelas ou emuladores permanecem disponíveis para execução manual; o publicador
-não controla a interface nem reproduz áudio. Logs e caches ficam em `target/`;
-os pacotes e checksums ficam em `dist/releases/`.
+do núcleo, rede, mobile, desktop e Node, Clippy e lint Android. O publicador também
+abre o executável Windows e o APK de teste em um emulador Android isolado, percorre
+os controles da interface com perfis temporários e usa áudio sintético. Logs e
+caches ficam em `target/`. Pacotes, checksums e relatórios Android ficam em
+`dist/releases/`.
 

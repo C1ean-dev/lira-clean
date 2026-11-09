@@ -8,7 +8,7 @@ const root=resolve(dirname(fileURLToPath(import.meta.url)),'..')
 const adb=process.env.ADB || 'adb'
 const device=process.env.ANDROID_SERIAL
 if(!device)throw new Error('Defina ANDROID_SERIAL com o emulador de teste; nenhum dispositivo pessoal é selecionado automaticamente.')
-const dataRoot=join(root,'target');mkdirSync(dataRoot,{recursive:true})
+const dataRoot=process.env.LIRA_ANDROID_E2E_LOG_ROOT || join(root,'target');mkdirSync(dataRoot,{recursive:true})
 const data=mkdtempSync(join(dataRoot,'android-e2e-'))
 const children=[],reversed=[]
 let emulatorValidated=false

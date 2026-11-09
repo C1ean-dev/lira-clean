@@ -39,6 +39,6 @@ test('one-click CLI builds, tests and publishes only verified sources and artifa
   const result=spawnSync('powershell.exe',['-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',join(root,'tests/local-release.e2e.ps1'),'-Repository',root,'-Sandbox',directory],{encoding:'utf8',windowsHide:true,timeout:120000,maxBuffer:4*1024*1024})
   assert.equal(result.status,0,`${result.stdout}\n${result.stderr}`)
   const scenarios=JSON.parse(readFileSync(join(directory,'results.json'),'utf8').replace(/^\uFEFF/,''))
-  assert.deepEqual(scenarios.map(item=>item.scenario),['success','test-failure','source-change','corrupt-download','build-only','secret'])
+  assert.deepEqual(scenarios.map(item=>item.scenario),['success','test-failure','windows-ui-failure','android-ui-failure','source-change','corrupt-download','build-only','secret'])
   assert.ok(scenarios.every(item=>item.passed))
 })

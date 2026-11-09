@@ -57,6 +57,13 @@ function Get-LocalReleasePlan {
     }
     $signer=Find-ReleaseFile 'apksigner.bat' @((Join-Path $sdk 'build-tools/35.0.0/apksigner.bat'))
     $align=Find-ReleaseFile 'zipalign.exe' @((Join-Path $sdk 'build-tools/35.0.0/zipalign.exe'))
+    $adb=Find-ReleaseFile 'adb.exe' @((Join-Path $sdk 'platform-tools/adb.exe'))
+    $emulator=Find-ReleaseFile 'emulator.exe' @((Join-Path $sdk 'emulator/emulator.exe'))
+    $avdManagers=@(Get-ChildItem -LiteralPath (Join-Path $sdk 'cmdline-tools') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object {Join-Path $_.FullName 'bin/avdmanager.bat'})
+    $avdManager=Find-ReleaseFile 'avdmanager.bat' $avdManagers
+    if(!(Test-Path -LiteralPath (Join-Path $sdk 'system-images/android-35/google_apis/x86_64/system.img'))){
+        throw 'Instale a imagem system-images;android-35;google_apis;x86_64 para o teste de interface Android.'
+    }
     $gradle=Find-ReleaseFile 'gradle.bat' @($settings.Gradle,(Join-Path $Root 'android/gradlew.bat'))
     if($settings.GradleUserHome){$env:GRADLE_USER_HOME=$settings.GradleUserHome}
     if($settings.AndroidUserHome){$env:ANDROID_USER_HOME=$settings.AndroidUserHome}
@@ -65,7 +72,9 @@ function Get-LocalReleasePlan {
     $null=Invoke-ReleaseCommand 'Clippy' $cargo @('clippy','--version') $true
     $null=Invoke-ReleaseCommand 'CargoNdk' $cargo @('ndk','--version') $true
     $targets=Invoke-ReleaseCommand 'AndroidRustTarget' rustup @('target','list','--installed') $true
-    if($targets -notmatch '(?m)^aarch64-linux-android\r?$'){throw 'Execute rustup target add aarch64-linux-android.'}
+    if($targets -notmatch '(?m)^aarch64-linux-android\r?$' -or $targets -notmatch '(?m)^x86_64-linux-android\r?$'){
+        throw 'Execute rustup target add aarch64-linux-android x86_64-linux-android.'
+    }
     $null=Invoke-ReleaseCommand 'BranchName' git @('check-ref-format','--branch',$TargetBranch) $true
     $origin=Invoke-ReleaseCommand 'Origin' git @('config','--get','remote.origin.url') $true
     if($origin -notmatch '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$'){throw 'origin precisa ser um repositorio github.com por HTTPS ou SSH, sem credenciais na URL.'}
@@ -91,7 +100,7 @@ function Get-LocalReleasePlan {
     $author=@(& git config user.name) -join ''
     $email=@(& git config user.email) -join ''
     if(!$author){$author=$user.login};if(!$email){$email="$($user.id)+$($user.login)@users.noreply.github.com"}
-    $plan=@{Root=$Root;Version=$planVersion.version;Code=$planVersion.code;Repository=$repo;Branch=$TargetBranch;Author=$author;Email=$email;Cargo=$cargo;Node=$node;Gh=$gh;Gradle=$gradle;Nsis=$nsis;ApkSigner=$signer;ZipAlign=$align}
+    $plan=@{Root=$Root;Version=$planVersion.version;Code=$planVersion.code;Repository=$repo;Branch=$TargetBranch;Author=$author;Email=$email;Cargo=$cargo;Node=$node;Gh=$gh;Gradle=$gradle;Nsis=$nsis;ApkSigner=$signer;ZipAlign=$align;Adb=$adb;Emulator=$emulator;AvdManager=$avdManager}
     foreach($pair in @(@('HostTarget','target/local-release/host'),@('WindowsTarget','target/native-prototype'),@('AndroidTarget','android/rust/target'))){
         $name=$pair[0];$plan[$name]=if($settings[$name]){$settings[$name]}else{Join-Path $Root $pair[1]}
     }
