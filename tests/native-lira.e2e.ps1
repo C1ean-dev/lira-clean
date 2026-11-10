@@ -38,6 +38,17 @@ public static class NativeFilePicker {
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern IntPtr SendInputMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+
+    public static bool ParentReady(IntPtr parent, IntPtr dialog) {
+        return parent != IntPtr.Zero && !IsWindowVisible(dialog) && IsWindowEnabled(parent);
+    }
+
+    public static bool WindowEnabled(IntPtr window) {
+        return window != IntPtr.Zero && IsWindowEnabled(window);
+    }
+
     public static bool SelectFile(IntPtr field, IntPtr open, string path) {
         const uint WM_SETTEXT = 0x000C;
         const uint BM_CLICK = 0x00F5;
@@ -369,7 +380,11 @@ function Set-Field([string]$Window, [string]$Name, [string]$Value) {
     throw "[--muted] Campo editável '$Name' indisponível em '$Window'."
 }
 
-function Select-NativeFile([string]$Window, [string]$Button, [string]$Title, [string]$Path) {
+function Select-NativeFile([string]$Window, [string]$Button, [string]$Title, [string]$Path, [double]$TimeoutSeconds = 10) {
+    $parentWindow = Find-Named $desktop $children $Window
+    if (!$parentWindow) { $null = Wait-Control $Window $Button; $parentWindow = Find-Named $desktop $children $Window }
+    if (!$parentWindow) { throw "[--muted] Janela '$Window' ausente antes do seletor de arquivos." }
+    $parentHandle = [IntPtr]$parentWindow.Current.NativeWindowHandle
     Click-Control $Window $Button
     $automationId = [Windows.Automation.AutomationElement]::AutomationIdProperty
     $className = [Windows.Automation.AutomationElement]::ClassNameProperty
@@ -384,19 +399,27 @@ function Select-NativeFile([string]$Window, [string]$Button, [string]$Title, [st
         [Windows.Automation.PropertyCondition]::new($automationId, '1'),
         [Windows.Automation.PropertyCondition]::new($className, 'Button')
     )
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     do {
         $dialog = Find-Named $desktop $children $title
         if (!$dialog) {
             $dialog = Find-Named (Find-Named $desktop $children $Window) $descendants $title
         }
         if ($dialog) {
+            $dialogHandle = [IntPtr]$dialog.Current.NativeWindowHandle
             $field = $dialog.FindFirst($descendants, $fileName)
             $open = $dialog.FindFirst($descendants, $openButton)
             if ($field -and $open -and [NativeFilePicker]::SelectFile(
                 $field.Current.NativeWindowHandle, $open.Current.NativeWindowHandle, $Path
             )) {
-                return
+                # BM_CLICK is queued asynchronously. A draft preview can be
+                # visible through UIA while its native owner is still modal.
+                $closedDeadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+                do {
+                    if ([NativeFilePicker]::ParentReady($parentHandle, $dialogHandle)) { return }
+                    Start-Sleep -Milliseconds 80
+                } while ([DateTime]::UtcNow -lt $closedDeadline)
+                throw "[--muted] O seletor '$Title' recebeu a confirmação, mas não fechou ou não liberou a janela '$Window'."
             }
         }
         Start-Sleep -Milliseconds 100
@@ -1033,9 +1056,25 @@ try {
     Wait-Absent $nara 'Avatar de Mika · GIF animado'
     Write-Output '[--muted] Chat, anexos, links, perfil, avatar, dispositivos, grupos, canais, amizade, mensagem privada, chamadas, mídia P2P e posição das janelas passaram.'
 } catch {
+    $failure = $_
     $keepFailureArtifacts = $true
+    try {
+        $rows = @()
+        foreach ($name in @($mika, $nara)) {
+            $main = Find-Named $desktop $children $name
+            if (!$main) { continue }
+            $processCondition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $main.Current.ProcessId)
+            foreach ($top in $desktop.FindAll($children, $processCondition)) {
+                $rows += [pscustomobject]@{ Window=$top.Current.Name; Name=$top.Current.Name; Type=$top.Current.ControlType.ProgrammaticName; Enabled=$top.Current.IsEnabled; NativeEnabled=[NativeFilePicker]::WindowEnabled([IntPtr]$top.Current.NativeWindowHandle); Offscreen=$top.Current.IsOffscreen; Bounds=$top.Current.BoundingRectangle.ToString() }
+                foreach ($element in $top.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition)) {
+                    $rows += [pscustomobject]@{ Window=$top.Current.Name; Name=$element.Current.Name; Type=$element.Current.ControlType.ProgrammaticName; Enabled=$element.Current.IsEnabled; Offscreen=$element.Current.IsOffscreen; Bounds=$element.Current.BoundingRectangle.ToString() }
+                }
+            }
+        }
+        ConvertTo-Json -InputObject @($rows) -Depth 3 | Set-Content -LiteralPath (Join-Path $data 'ui-failure.json') -Encoding UTF8
+    } catch { Write-Warning '[--muted] A árvore de acessibilidade mudou durante a coleta da falha.' }
     Write-Warning "[--muted] Evidências da falha preservadas em $data"
-    throw
+    throw $failure
 } finally {
     Close-Prototype $app
     Close-Prototype $source

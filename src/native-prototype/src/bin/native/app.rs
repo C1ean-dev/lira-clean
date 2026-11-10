@@ -2001,6 +2001,20 @@ impl App {
     }
 
     fn forms(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        self.forms_with_picker(ctx, || {
+            rfd::FileDialog::new()
+                .set_parent(frame)
+                .set_title("Escolher arquivo de avatar")
+                .add_filter("Imagens e GIFs", &["png", "jpg", "jpeg", "webp", "gif"])
+                .pick_file()
+        });
+    }
+
+    fn forms_with_picker(
+        &mut self,
+        ctx: &egui::Context,
+        pick_avatar: impl FnOnce() -> Option<PathBuf>,
+    ) {
         let Some(mut form) = self.dialog.take() else {
             return;
         };
@@ -2051,7 +2065,7 @@ impl App {
                         save = ui.button("Confirmar saída do grupo").clicked();
                     }
                     Dialog::Profile { profile, audio_tab } => {
-                        save = self.profile_form(ui, profile, audio_tab, frame);
+                        save = self.profile_form(ui, profile, audio_tab, pick_avatar);
                     }
                 }
                 if !self.notice.is_empty() {
@@ -2076,7 +2090,7 @@ impl App {
         ui: &mut egui::Ui,
         profile: &mut social::Profile,
         audio_tab: &mut bool,
-        frame: &eframe::Frame,
+        pick_avatar: impl FnOnce() -> Option<PathBuf>,
     ) -> bool {
         ui.horizontal(|ui| {
             for (label, audio) in [("Seu perfil", false), ("Voz e áudio", true)] {
@@ -2141,22 +2155,30 @@ impl App {
                             &THEMES[self.theme],
                         );
                         ui.vertical(|ui| {
-                            if ui.button("Escolher avatar").clicked()
-                                && let Some(path) = rfd::FileDialog::new()
-                                    .set_parent(frame)
-                                    .set_title("Escolher arquivo de avatar")
-                                    .add_filter(
-                                        "Imagens e GIFs",
-                                        &["png", "jpg", "jpeg", "webp", "gif"],
-                                    )
-                                    .pick_file()
-                            {
-                                match avatar::import(&path) {
-                                    Ok(avatar) => {
-                                        profile.avatar = Some(avatar);
-                                        self.notice.clear();
+                            if ui.button("Escolher avatar").clicked() {
+                                self.reports.record(
+                                    "INFO",
+                                    "avatar-picker-opened",
+                                    "profile-avatar",
+                                );
+                                let selected = pick_avatar();
+                                self.reports.record(
+                                    "INFO",
+                                    "avatar-picker-closed",
+                                    if selected.is_some() {
+                                        "file-selected"
+                                    } else {
+                                        "cancelled"
+                                    },
+                                );
+                                if let Some(path) = selected {
+                                    match avatar::import(&path) {
+                                        Ok(avatar) => {
+                                            profile.avatar = Some(avatar);
+                                            self.notice.clear();
+                                        }
+                                        Err(error) => self.notice = error.into(),
                                     }
-                                    Err(error) => self.notice = error.into(),
                                 }
                             }
                             if profile.avatar.is_some()
@@ -2228,10 +2250,20 @@ impl App {
                         Ok(())
                     })
             }
-            Dialog::Profile { profile, .. } => self
-                .core
-                .action(|reply| Command::SaveProfile(profile.clone(), reply)),
+            Dialog::Profile { profile, .. } => {
+                self.reports
+                    .record("INFO", "profile-save-requested", "settings-form");
+                self.core
+                    .action(|reply| Command::SaveProfile(profile.clone(), reply))
+            }
         };
+        if matches!(form, Dialog::Profile { .. }) {
+            self.reports.record(
+                if result.is_ok() { "INFO" } else { "ERROR" },
+                "profile-save-result",
+                if result.is_ok() { "saved" } else { "failed" },
+            );
+        }
         self.next_refresh = Instant::now();
         self.report(result)
     }
@@ -2483,5 +2515,153 @@ impl Drop for App {
         self.reports
             .record("INFO", "shutdown", "Aplicativo encerrado.");
         self.leave();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_saves_after_avatar_selection_without_a_native_dialog_or_audio_devices() {
+        use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
+        use std::cell::Cell;
+        let data = tempfile::tempdir().unwrap();
+        let options = crate::Options {
+            name: "Mika".into(),
+            peers: vec![],
+            bootstrap: vec![],
+            no_discovery: true,
+            relay_only: false,
+            p2p_config: None,
+            listen: "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+            directory: data.path().into(),
+            local_pair: false,
+            second: false,
+            quiet: true,
+            fixture: true,
+            file_rate: None,
+            show_fixture: false,
+            report_endpoint: None,
+            update_endpoint: None,
+            catalog_endpoint: None,
+        };
+        let reports = reports::Reports::open(&options.profile_path(), None);
+        let (core, streams) = Core::start(&options, None, reports).unwrap();
+        let snapshot = core
+            .ask(|reply| Command::Snapshot(Conversation::default(), reply))
+            .unwrap();
+        let local = core.identity.public().to_peer_id();
+        let media = Media::new(
+            core.runtime.handle().clone(),
+            local,
+            streams.clone(),
+            true,
+            core.identity.clone(),
+            vec![],
+        )
+        .unwrap();
+        let files = files::Files::new(
+            core.runtime.handle(),
+            data.path().join("attachments"),
+            streams,
+            core.handle.clone(),
+            local,
+            None,
+        )
+        .unwrap();
+        let social = core.ask(|reply| Command::SocialView(None, reply)).unwrap();
+        let mut profile = social.profile.clone();
+        profile.card.bio = "Perfil editado pela janela nativa".into();
+        let mut app = App::new(
+            core,
+            media,
+            snapshot,
+            true,
+            true,
+            window::Layout::load(None),
+            files,
+        );
+        app.social = Some(social);
+        app.dialog = Some(Dialog::Profile {
+            profile,
+            audio_tab: false,
+        });
+        let image = data.path().join("avatar.png");
+        image::RgbImage::from_pixel(12, 12, image::Rgb([10, 160, 180]))
+            .save(&image)
+            .unwrap();
+        let ctx = egui::Context::default();
+        configure_ui(&ctx);
+        ctx.enable_accesskit();
+        let choices = Cell::new(0);
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(660.0, 650.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    app.forms_with_picker(&ctx, || {
+                        choices.set(choices.get() + 1);
+                        Some(image.clone())
+                    })
+                },
+            )
+        };
+        let button = |output: &egui::FullOutput, label: &str| -> NodeId {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) && !node.is_disabled())
+                .unwrap_or_else(|| panic!("Enabled control absent: {label}"))
+                .0
+        };
+        let click = |target| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                target_tree: TreeId::ROOT,
+                target_node: target,
+                action: Action::Click,
+                data: None,
+            })
+        };
+        let _ = frame(vec![]);
+        let output = frame(vec![]);
+        let save = button(&output, "Salvar configurações");
+        let choose = button(&output, "Escolher avatar");
+        let _ = frame(vec![click(choose)]);
+        let output = frame(vec![]);
+        assert_eq!(
+            choices.get(),
+            1,
+            "A single action must open the picker once"
+        );
+        assert_eq!(
+            button(&output, "Salvar configurações"),
+            save,
+            "Save must retain its action target after adding avatar controls"
+        );
+        let _ = frame(vec![click(save)]);
+        drop(frame);
+        assert!(
+            app.dialog.is_none(),
+            "Saving must close the settings form: {}",
+            app.notice
+        );
+        let saved = app
+            .core
+            .ask(|reply| Command::SocialView(None, reply))
+            .unwrap()
+            .profile;
+        assert_eq!(saved.card.bio, "Perfil editado pela janela nativa");
+        assert!(saved.avatar.is_some());
     }
 }
