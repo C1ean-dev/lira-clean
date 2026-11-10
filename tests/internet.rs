@@ -926,6 +926,17 @@ fn live_tree_keeps_fanout_at_three_for_thirty_two_viewers_and_reassigns_branches
 #[cfg(feature = "native-media")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
+    live_distribution(32, true).await;
+}
+
+#[cfg(feature = "native-media")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encrypted_live_falls_back_to_streams_without_disconnecting_children() {
+    live_distribution(4, false).await;
+}
+
+#[cfg(feature = "native-media")]
+async fn live_distribution(viewer_count: usize, public_forwarder: bool) {
     use lira_clean::internet::live::Hub;
     use std::sync::{
         Arc,
@@ -989,27 +1000,43 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
         )
         .unwrap(),
     );
-    source_hub.set_public_forwarders(vec![relay_peer]);
+    if public_forwarder {
+        source_hub.set_public_forwarders(vec![relay_peer]);
+    }
     let source_task = tokio::spawn(source.run());
     join(&handle, invite.clone()).await;
     let session = "a".repeat(32);
     source_hub.begin(&session, invite.clone());
-    let expected = b"quadro de video cifrado".to_vec();
+    let expected = [
+        b"audio cifrado".as_slice(),
+        b"quadro de video cifrado".as_slice(),
+    ];
     let publisher = tokio::spawn({
         let hub = source_hub.clone();
         let session = session.clone();
-        let expected = expected.clone();
         async move {
             let mut sequence = 0;
             loop {
-                hub.publish(&session, 3, sequence, &expected).unwrap();
+                for (index, payload) in expected.iter().enumerate() {
+                    hub.publish(&session, 2 + index as u8, sequence, payload)
+                        .unwrap();
+                }
+                hub.publish(&session, 4, sequence, b"camada temporal comprimida")
+                    .unwrap();
                 sequence += 1;
                 sleep(Duration::from_millis(30)).await;
             }
         }
     });
+    let received = |counts: &[AtomicUsize; 2]| counts.each_ref().map(|count| count.load(Relaxed));
+    let advanced = |counts: &[AtomicUsize; 2], before: [usize; 2]| {
+        received(counts)
+            .into_iter()
+            .zip(before)
+            .all(|(now, old)| now > old + 2)
+    };
     let mut viewers = Vec::new();
-    for index in 0..32 {
+    for index in 0..viewer_count {
         let (node, handle) = Node::with_internet(
             "live".into(),
             format!("Viewer {index}"),
@@ -1027,30 +1054,32 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
             true,
         )
         .unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        let received = count.clone();
-        let expected = expected.clone();
-        let stop = hub.subscribe(
-            &tokio::runtime::Handle::current(),
-            source_peer,
-            session.clone(),
-            3,
-            invite.clone(),
-            Arc::new(move |bytes| {
-                if !bytes.is_empty() {
-                    assert_eq!(bytes, expected);
-                    received.fetch_add(1, Relaxed);
-                }
-            }),
-        );
+        let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        // Joining in a different track order must still share the same branch.
+        let stops = if index % 2 == 0 { [0, 1] } else { [1, 0] }.map(|track| {
+            let counts = counts.clone();
+            hub.subscribe(
+                &tokio::runtime::Handle::current(),
+                source_peer,
+                session.clone(),
+                2 + track as u8,
+                invite.clone(),
+                Arc::new(move |bytes| {
+                    if !bytes.is_empty() {
+                        assert_eq!(bytes, expected[track]);
+                        counts[track].fetch_add(1, Relaxed);
+                    }
+                }),
+            )
+        });
         let task = tokio::spawn(node.run());
         join(&handle, invite.clone()).await;
-        viewers.push((hub, handle, task, count, stop));
+        viewers.push((hub, handle, task, counts, stops));
         // Admit viewers through the real media path before adding the next one.
         // Starting 33 DHT joins at once measures a bootstrap storm instead of fanout.
         timeout(Duration::from_secs(30), async {
             loop {
-                if viewers.last().unwrap().3.load(Relaxed) > 2 {
+                if advanced(&viewers.last().unwrap().3, [0, 0]) {
                     break;
                 }
                 sleep(Duration::from_millis(50)).await;
@@ -1061,14 +1090,14 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
     }
     let loaded: Vec<_> = viewers
         .iter()
-        .map(|(_, _, _, count, _)| count.load(Relaxed))
+        .map(|(_, _, _, counts, _)| received(counts))
         .collect();
     timeout(Duration::from_secs(60), async {
         loop {
             if viewers
                 .iter()
                 .zip(&loaded)
-                .all(|((_, _, _, count, _), before)| count.load(Relaxed) > before + 2)
+                .all(|((_, _, _, counts, _), before)| advanced(counts, *before))
             {
                 break;
             }
@@ -1081,7 +1110,7 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
             "{error}: received {:?}; tasks finished {:?}",
             viewers
                 .iter()
-                .map(|(_, _, _, count, _)| count.load(Relaxed))
+                .map(|(_, _, _, counts, _)| received(counts))
                 .collect::<Vec<_>>(),
             viewers
                 .iter()
@@ -1095,24 +1124,108 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
             .iter()
             .all(|(hub, _, _, _, _)| hub.forwarding_children() <= 3)
     );
+    if !public_forwarder {
+        assert!(
+            viewers
+                .iter()
+                .all(|(hub, _, _, _, _)| hub.datagram_tracks() == 2)
+        );
+        assert_eq!(source_hub.forwarding_children(), 3);
+        // The fourth viewer is behind a forwarder. Only its path should open
+        // the enhancement lane, without taking another child slot anywhere.
+        let selected = &viewers[3];
+        let enhanced = Arc::new(AtomicUsize::new(0));
+        let count = enhanced.clone();
+        let enhancement_stop = selected.0.subscribe(
+            &tokio::runtime::Handle::current(),
+            source_peer,
+            session.clone(),
+            4,
+            invite.clone(),
+            Arc::new(move |bytes| {
+                if !bytes.is_empty() {
+                    assert_eq!(bytes, b"camada temporal comprimida");
+                    count.fetch_add(1, Relaxed);
+                }
+            }),
+        );
+        timeout(Duration::from_secs(15), async {
+            while enhanced.load(Relaxed) < 3 {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            viewers
+                .iter()
+                .filter(|(hub, _, _, _, _)| hub.datagram_tracks() == 3)
+                .count(),
+            2
+        );
+        assert_eq!(source_hub.forwarding_children(), 3);
+        enhancement_stop.send_replace(true);
+        timeout(Duration::from_secs(10), async {
+            while viewers
+                .iter()
+                .any(|(hub, _, _, _, _)| hub.datagram_tracks() != 2)
+            {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| {
+            panic!("Unused enhancement must stop along the whole route: {error}")
+        });
+        assert_eq!(source_hub.forwarding_children(), 3);
+        source_hub.set_datagrams(false);
+        for (hub, _, _, _, _) in &viewers {
+            hub.set_datagrams(false);
+        }
+        let before: Vec<_> = viewers
+            .iter()
+            .map(|(_, _, _, counts, _)| received(counts))
+            .collect();
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if viewers
+                    .iter()
+                    .zip(&before)
+                    .all(|((hub, _, _, counts, _), before)| {
+                        hub.datagram_tracks() == 0 && advanced(counts, *before)
+                    })
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| {
+            panic!("Both tracks must continue by stream after disabling UDP: {error}")
+        });
+        assert_eq!(source_hub.forwarding_children(), 3);
+    }
     let parent = viewers
         .iter()
         .position(|(hub, _, _, _, _)| hub.forwarding_children() > 0)
         .unwrap();
-    let (hub, _handle, task, _count, stop) = viewers.remove(parent);
-    stop.send_replace(true);
+    let (hub, _handle, task, _counts, stops) = viewers.remove(parent);
+    for stop in stops {
+        stop.send_replace(true);
+    }
     drop(hub);
     task.abort();
     let before: Vec<_> = viewers
         .iter()
-        .map(|(_, _, _, count, _)| count.load(Relaxed))
+        .map(|(_, _, _, counts, _)| received(counts))
         .collect();
     timeout(Duration::from_secs(60), async {
         loop {
             if viewers
                 .iter()
                 .zip(&before)
-                .all(|((_, _, _, count, _), before)| count.load(Relaxed) > before + 2)
+                .all(|((_, _, _, counts, _), before)| advanced(counts, *before))
             {
                 break;
             }
@@ -1123,14 +1236,16 @@ async fn encrypted_live_reaches_thirty_two_viewers_through_cooperating_peers() {
     .unwrap_or_else(|error| {
         panic!(
             "Live did not recover after forwarder departure: {error}; before {before:?}; after {:?}",
-            viewers.iter().map(|(_, _, _, count, _)| count.load(Relaxed)).collect::<Vec<_>>()
+            viewers.iter().map(|(_, _, _, counts, _)| received(counts)).collect::<Vec<_>>()
         )
     });
     publisher.abort();
     source_task.abort();
     relay.abort();
-    for (_, _, task, _, stop) in viewers {
-        stop.send_replace(true);
+    for (_, _, task, _, stops) in viewers {
+        for stop in stops {
+            stop.send_replace(true);
+        }
         task.abort();
     }
 }

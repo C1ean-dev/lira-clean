@@ -46,6 +46,8 @@ pub struct TestNetwork {
 }
 
 pub struct MobileCore {
+    h264: bool,
+    svc: bool,
     media: Arc<Media>,
     active_call: Arc<Mutex<Option<ActiveCall>>>,
     output_muted: Arc<AtomicBool>,
@@ -273,6 +275,8 @@ impl MobileCore {
             }
         });
         Ok(Self {
+            h264: false,
+            svc: cfg!(not(target_os = "android")),
             media,
             active_call,
             output_muted,
@@ -330,6 +334,10 @@ impl MobileCore {
                     "level": incoming.voice_level,
                     "sharing": incoming.sharing,
                     "screen_level": incoming.window_level,
+                    "common_clock": incoming.screen_uses_common_clock(),
+                    "data_channel": incoming.screen_datagram,
+                    "enhancement": incoming.receiving_enhancement(),
+                    "waiting_keyframe": incoming.waiting_for_keyframe(),
                     "fps": fps,
                     "kbps": bytes * 8 / 1000,
                 }))
@@ -346,7 +354,8 @@ impl MobileCore {
     }
 
     #[cfg(target_os = "android")]
-    fn take_screen_frame(&self, id: &str) -> Option<Vec<u8>> {
+    fn take_screen_frame(&self, id: &str, full: bool) -> Option<Vec<u8>> {
+        self.media.set_video_detail(id, full);
         self.media
             .peers()
             .into_iter()
@@ -354,8 +363,20 @@ impl MobileCore {
             .incoming
             .lock()
             .ok()?
-            .picture
-            .take()
+            .take_picture()
+    }
+
+    #[cfg(target_os = "android")]
+    fn invalidate_screen_frame(&self, id: &str) {
+        if let Some(peer) = self
+            .media
+            .peers()
+            .into_iter()
+            .find(|peer| peer.person.id == id)
+            && let Ok(mut incoming) = peer.incoming.lock()
+        {
+            incoming.invalidate_video();
+        }
     }
 
     /// Host-only helper used by the Android instrumentation peer.
@@ -363,6 +384,16 @@ impl MobileCore {
     pub fn fixture_output(&self) -> Option<lira_clean::media::link::Outgoing> {
         self.active_call.lock().ok()?.as_ref()?;
         Some(self.media.outgoing())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn fixture_keyframe_requests(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        self.media.keyframe_requests()
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn fixture_datagrams(&self, enabled: bool) {
+        self.media.set_datagrams(enabled);
     }
 
     async fn ask<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T> {
@@ -520,7 +551,11 @@ impl MobileCore {
                             group: group.clone(),
                             session: session.clone(),
                             channel: None,
-                            action: lira_clean::call::Action::JoinNative,
+                            action: lira_clean::call::Action::JoinNative {
+                                h264: self.h264,
+                                interframe: self.h264,
+                                svc: self.svc,
+                            },
                         },
                         reply,
                     )

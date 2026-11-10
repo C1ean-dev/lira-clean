@@ -109,6 +109,11 @@ A implementação de internet do **Lira Clean Nativo**, incluindo configuração
 nós públicos, convites e testes, está em [Grupos de internet no Nativo](docs/native-internet.md).
 As seções de rede local acima continuam descrevendo o fluxo legado e a versão Electron.
 
+Para preparar uma referência audiovisual e medir uma filmagem externa dos
+aparelhos, consulte [Medição de sincronia](docs/live-sync.md). A ferramenta mede
+desvio, perdas e marcadores após troca de rota; testes sintéticos não substituem
+a medição física.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings

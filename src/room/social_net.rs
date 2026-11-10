@@ -576,7 +576,7 @@ impl Node {
         if !connected
             && matches!(
                 request.action,
-                call::Action::Join | call::Action::JoinNative | call::Action::Signal { .. }
+                call::Action::Join | call::Action::JoinNative { .. } | call::Action::Signal { .. }
             )
         {
             return Err(RoomError::Social("Seu amigo está offline."));
@@ -650,6 +650,9 @@ mod tests {
             sharing: false,
             screen_audio: false,
             native: true,
+            h264: false,
+            interframe: false,
+            svc: false,
         };
         let sealed = invite
             .seal(
@@ -695,6 +698,9 @@ mod tests {
             sharing: false,
             screen_audio: false,
             native: true,
+            h264: false,
+            interframe: false,
+            svc: false,
         };
         assert!(
             node.receive_private(remote, Packet::Media { event: private })
@@ -731,7 +737,11 @@ mod tests {
                 group: code.clone(),
                 session: if node.local.name == "Alice" { "a" } else { "b" }.repeat(32),
                 channel: None,
-                action: call::Action::JoinNative,
+                action: call::Action::JoinNative {
+                    h264: false,
+                    interframe: false,
+                    svc: false,
+                },
             })
             .unwrap();
         }

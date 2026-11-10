@@ -180,6 +180,12 @@ public final class LiraJourney extends Instrumentation {
             waitText("JPEG · 96 × 64");
             waitScreenRates();
             waitText("Som da tela recebido");
+            waitText("Relógio comum de áudio e vídeo");
+            waitText("DataChannel · sem retransmissão");
+            stage("Continuar a transmissão após fechar o transporte UDP");
+            peer(new JSONObject().put("action", "fixture_stream_media"));
+            waitText("Stream de compatibilidade");
+            waitText("Som da tela recebido");
             capture("transmissao");
             tap("Estatísticas da transmissão");
             waitGone("JPEG · 96 × 64");
@@ -187,11 +193,46 @@ public final class LiraJourney extends Instrumentation {
             waitGone("Imagem da tela compartilhada");
             waitGone("Tela de Computador E2E");
             waitGone("Som da tela recebido");
+            waitGone("Relógio comum de áudio e vídeo");
+            if (AvcDecoder.supported()) {
+                stage("Perder um quadro H.264 e pedir um novo IDR");
+                peer(new JSONObject().put("action", "fixture_screen").put("h264", true)
+                        .put("interframe", true).put("duration_ms", 60000));
+                waitText("Imagem da tela compartilhada");
+                tap("Estatísticas da transmissão");
+                waitText("H.264 High · 96 × 64");
+                peer(new JSONObject().put("action", "fixture_drop_avc"));
+                waitText("Aguardando quadro-chave");
+                waitText("H.264 High · 80 × 48");
+                waitGone("Aguardando quadro-chave");
+                peer(new JSONObject().put("action", "fixture_stop_screen"));
+                waitGone("Imagem da tela compartilhada");
+            }
+            if (AvcDecoder.svcSupported()) {
+                stage("Ampliar e recolher a transmissão para selecionar camadas SVC");
+                peer(new JSONObject().put("action", "fixture_screen").put("svc", true).put("duration_ms", 60000));
+                waitText("Imagem da tela compartilhada");
+                tap("Estatísticas da transmissão");
+                waitText("VP9 SVC · 64 × 48");
+                waitText("Camadas temporais: base");
+                tap("Imagem da tela compartilhada");
+                waitText("Camadas temporais: base + adicional");
+                waitScreenRates();
+                waitText("Som da tela recebido");
+                tap("Imagem da tela compartilhada");
+                waitGone("Camadas temporais: base + adicional");
+                waitText("VP9 SVC · 64 × 48");
+                waitGone("Aguardando quadro-chave");
+                capture("transmissao-svc");
+                peer(new JSONObject().put("action", "fixture_stop_screen"));
+                waitGone("Imagem da tela compartilhada");
+            }
             stage("Trocar a fonte e confirmar novas dimensões, sem restaurar o quadro anterior");
             peer(new JSONObject().put("action", "fixture_screen").put("width", 80).put("height", 48).put("duration_ms", 60000));
             waitText("Imagem da tela compartilhada");
             tap("Estatísticas da transmissão");
             waitText("JPEG · 80 × 48");
+            waitGone("H.264 High · 96 × 64");
             waitScreenRates();
             waitGone("JPEG · 96 × 64");
             stage("Sair e voltar à chamada durante a transmissão");
@@ -227,7 +268,7 @@ public final class LiraJourney extends Instrumentation {
     private void waitScreenRates() {
         long deadline = SystemClock.uptimeMillis() + 12000;
         do {
-            if (java.util.regex.Pattern.compile("JPEG · [0-9]+ × [0-9]+ · [1-9][0-9]* FPS · [1-9][0-9]* kbps").matcher(dump()).find()) return;
+            if (java.util.regex.Pattern.compile("(?:JPEG|H[.]264 High|VP9 SVC) · [0-9]+ × [0-9]+ · [1-9][0-9]* FPS · [1-9][0-9]* kbps").matcher(dump()).find()) return;
             SystemClock.sleep(150);
         } while (SystemClock.uptimeMillis() < deadline);
         throw new AssertionError("A transmissão não exibiu FPS e bitrate recebidos: " + dump());

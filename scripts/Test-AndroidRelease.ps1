@@ -20,27 +20,12 @@ $serial=$null
 $connected=$false
 $adbServer=$null
 
-function Find-EmulatorPort {
-    param([string[]]$Devices)
-    foreach($port in 5554..5680){
-        if($port % 2 -ne 0 -or ($Devices -match "^emulator-$port\s")){continue}
-        $console=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$port)
-        $transport=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,($port+1))
-        $console.ExclusiveAddressUse=$true
-        $transport.ExclusiveAddressUse=$true
-        try {$console.Start();$transport.Start();return $port}
-        catch [Net.Sockets.SocketException] {continue}
-        finally {$console.Stop();$transport.Stop()}
-    }
-    throw 'Nenhuma porta disponivel para o emulador de teste.'
-}
-
 try {
     Write-Host '[--muted] Preparando servidor ADB com logs separados.'
     $adbServer=Start-ReleaseAdbServer $Adb $ReportDirectory
     $devices=@(& $Adb devices)
     if($LASTEXITCODE -ne 0){throw 'O adb nao iniciou.'}
-    $port=Find-EmulatorPort $devices
+    $port=Find-ReleaseEmulatorPort $devices
     $serial="emulator-$port"
     'no' | & $AvdManager create avd --name $name --device pixel_6 --package 'system-images;android-35;google_apis;x86_64'
     if($LASTEXITCODE -ne 0){throw 'Falha ao criar o emulador exclusivo do teste.'}
@@ -66,6 +51,9 @@ try {
     $env:LIRA_ANDROID_PEER=$Peer
     $env:LIRA_ANDROID_APK=Join-Path $root 'android/app/build/outputs/apk/debug/app-debug.apk'
     $env:LIRA_ANDROID_E2E_LOG_ROOT=$ReportDirectory
+    $env:LIRA_ANDROID_AVD_NAME=$name
+    $env:LIRA_ANDROID_EMULATOR_PID="$($process.Id)"
+    $env:LIRA_ANDROID_ADB_PID="$($adbServer.Process.Id)"
     & $Node (Join-Path $root 'tests/android.e2e.mjs')
     if($LASTEXITCODE -ne 0){throw "A interface Android falhou. Consulte $ReportDirectory."}
 } finally {

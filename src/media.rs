@@ -1,5 +1,7 @@
 //! Shared encrypted voice and live transport for desktop and mobile.
 pub mod link;
+mod timing;
+pub mod video;
 use std::{
     collections::BTreeMap,
     io,
@@ -7,12 +9,15 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use self::link::{Incoming, Kind, Outgoing};
 use crate::call::Participant;
-use crate::internet::{Invite, live::Hub};
+use crate::internet::{
+    Invite,
+    live::{Hub, LivePacket},
+};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use libp2p::{PeerId, StreamProtocol, swarm::Stream};
 use libp2p_stream::Control;
@@ -45,6 +50,7 @@ pub struct Peer {
     request_voice: watch::Sender<bool>,
     live: Mutex<BTreeMap<u8, watch::Sender<bool>>>,
     live_generation: AtomicU64,
+    video_detail: Mutex<Option<(Instant, bool)>>,
     pub waiting_for_live: AtomicBool,
     stop: watch::Sender<bool>,
 }
@@ -62,6 +68,7 @@ impl Peer {
             request_voice: watch::channel(true).0,
             live: Mutex::new(BTreeMap::new()),
             live_generation: AtomicU64::new(0),
+            video_detail: Mutex::new(None),
             waiting_for_live: AtomicBool::new(false),
             stop: watch::channel(false).0,
         }
@@ -87,25 +94,48 @@ struct InternetBus {
     hub: Arc<Hub>,
     session: String,
     screen: Mutex<opus::Encoder>,
-    sequence: AtomicU64,
+    audio_lookahead: i64,
+    clock: Instant,
+    timestamps: [Mutex<Option<i64>>; 3],
     video_budget: Mutex<(std::time::Instant, f64)>,
 }
 
 impl InternetBus {
     fn new(hub: Arc<Hub>, session: String, invite: Invite) -> io::Result<Self> {
-        let screen = encoder(2)?;
+        let mut screen = encoder(2)?;
+        let audio_lookahead = i64::from(screen.get_lookahead().map_err(io::Error::other)?);
         hub.begin(&session, invite);
         Ok(Self {
             hub,
             session,
             screen: Mutex::new(screen),
-            sequence: AtomicU64::new(0),
+            audio_lookahead,
+            clock: Instant::now(),
+            timestamps: Default::default(),
             video_budget: Mutex::new((std::time::Instant::now(), 250_000.0)),
         })
     }
 
-    fn send(&self, kind: Kind, bytes: Vec<u8>) -> io::Result<()> {
+    fn send(&self, kind: Kind, bytes: Vec<u8>, captured: Instant) -> io::Result<()> {
         let lane = lane(kind);
+        let mut previous = self.timestamps[usize::from(lane - 2)]
+            .lock()
+            .map_err(|_| io::Error::other("Relógio da transmissão indisponível."))?;
+        let estimated = timing::ticks(captured.saturating_duration_since(self.clock));
+        let stamp = if lane == 2 {
+            let estimated = (estimated - self.audio_lookahead).max(0);
+            previous.map_or(estimated, |last| {
+                let expected = last + link::FRAME_SAMPLES as i64;
+                let drift = estimated - expected;
+                if drift > timing::ticks(Duration::from_millis(50)) {
+                    estimated
+                } else {
+                    expected + drift.clamp(-1, 1)
+                }
+            })
+        } else {
+            previous.map_or(estimated, |last| estimated.max(last + 1))
+        };
         let bytes = match lane {
             2 => {
                 let mut encoder = self
@@ -120,7 +150,7 @@ impl InternetBus {
                     .collect();
                 encoder.encode_vec(&pcm, 1275).map_err(io::Error::other)?
             }
-            3 => {
+            3 | 4 => {
                 let mut budget = self
                     .video_budget
                     .lock()
@@ -137,12 +167,10 @@ impl InternetBus {
             }
             _ => return Ok(()),
         };
-        self.hub.publish(
-            &self.session,
-            lane,
-            self.sequence.fetch_add(1, Relaxed),
-            &bytes,
-        )
+        self.hub
+            .publish(&self.session, lane, timing::sequence(stamp), &bytes)?;
+        *previous = Some(stamp);
+        Ok(())
     }
 }
 
@@ -223,7 +251,7 @@ impl Media {
             .lock()
             .ok()
             .and_then(|scope| scope.as_ref().map(|active| active.bus.clone()));
-        Outgoing::new(move |kind, bytes, control| {
+        Outgoing::with_capture_time(move |kind, bytes, control, captured| {
             let Some(bus) = &bus else { return Ok(()) };
             if matches!(kind, Kind::Mic) {
                 let peak = bytes
@@ -250,7 +278,7 @@ impl Media {
             if lane(kind) > 1
                 && let Some(internet) = &bus.internet
             {
-                return internet.send(kind, bytes);
+                return internet.send(kind, bytes, captured);
             }
             let _ = bus.packets.send((kind, bytes));
             Ok(())
@@ -265,6 +293,26 @@ impl Media {
             .unwrap_or_default()
     }
 
+    /// UI demand expires when the view stops polling, including backgrounding.
+    pub fn set_video_detail(&self, id: &str, full: bool) {
+        if let Some(peer) = self.peers().into_iter().find(|peer| peer.person.id == id)
+            && let Ok(mut detail) = peer.video_detail.lock()
+        {
+            *detail = Some((Instant::now(), full));
+        }
+    }
+
+    pub fn set_datagrams(&self, enabled: bool) {
+        self.hub.set_datagrams(enabled);
+    }
+
+    pub fn keyframe_requests(&self) -> Option<Arc<AtomicU64>> {
+        let scope = self.scope.lock().ok()?;
+        let current = scope.as_ref()?;
+        let internet = current.bus.internet.as_ref()?;
+        self.hub.keyframe_requests(&internet.session)
+    }
+
     pub fn mixer(
         &self,
         sounds: bool,
@@ -277,11 +325,10 @@ impl Media {
                 && let Some(current) = scope.as_ref()
             {
                 let selected = active_microphones(&current.peers);
+                let now = Instant::now();
                 for (id, peer) in &current.peers {
                     if let Ok(mut incoming) = peer.incoming.lock() {
-                        for sample in samples.iter_mut() {
-                            *sample += incoming.next_sample_with_voice(selected.contains(id));
-                        }
+                        incoming.mix(samples, selected.contains(id), now);
                     }
                 }
             }
@@ -425,17 +472,34 @@ impl Media {
         let Ok(mut subscriptions) = peer.live.lock() else {
             return;
         };
-        let sharing = peer.incoming.lock().is_ok_and(|incoming| incoming.sharing);
+        let (sharing, request_keyframe) =
+            peer.incoming.lock().map_or((false, false), |mut incoming| {
+                (
+                    incoming.sharing,
+                    incoming.sharing && incoming.take_keyframe_request(Instant::now()),
+                )
+            });
+        if request_keyframe {
+            self.hub
+                .request_keyframe(&self.runtime, id, &peer.person.session, invite);
+        }
         if !sharing {
             peer.live_generation.fetch_add(1, Relaxed);
-            for track in [2, 3] {
+            for track in [2, 3, 4] {
                 if let Some(stop) = subscriptions.remove(&track) {
                     stop.send_replace(true);
                 }
             }
             peer.waiting_for_live.store(false, Relaxed);
         }
-        for track in 2..=3 {
+        let detail = peer.person.svc
+            && peer.video_detail.lock().ok().is_some_and(|detail| {
+                detail.is_some_and(|(at, full)| full && at.elapsed() < Duration::from_secs(1))
+            });
+        if !detail && let Some(stop) = subscriptions.remove(&4) {
+            stop.send_replace(true);
+        }
+        for track in 2..=if detail { 4 } else { 3 } {
             if !sharing || subscriptions.contains_key(&track) {
                 continue;
             }
@@ -447,7 +511,7 @@ impl Media {
             let quiet = self.quiet;
             let session = peer.person.session.clone();
             let generation = peer.live_generation.load(Relaxed);
-            let callback = Arc::new(move |bytes: Vec<u8>| {
+            let callback = Arc::new(move |packet: Option<LivePacket>| {
                 let Ok(mut incoming) = peer.incoming.lock() else {
                     return;
                 };
@@ -460,15 +524,28 @@ impl Media {
                 {
                     return;
                 }
-                if bytes.is_empty() {
-                    if track == 3 {
-                        peer.waiting_for_live.store(true, Relaxed);
+                let Some(LivePacket {
+                    sequence,
+                    bytes,
+                    datagram,
+                }) = packet
+                else {
+                    if track == 3 && !peer.waiting_for_live.swap(true, Relaxed) {
+                        incoming.reset_playout();
                     }
+                    return;
+                };
+                if track == 3 {
+                    incoming.screen_datagram = datagram;
+                }
+                let stamp = timing::timestamp(sequence);
+                if track == 2 && stamp.is_some() && peer.waiting_for_live.load(Relaxed) {
                     return;
                 }
                 let kind = match track {
                     1 => Kind::Mic,
                     2 => Kind::WindowSound,
+                    4 => Kind::PictureEnhanced,
                     _ => Kind::Picture,
                 };
                 let bytes = if track < 3 {
@@ -489,12 +566,18 @@ impl Media {
                 if track == 3 {
                     peer.waiting_for_live.store(false, Relaxed);
                 }
-                incoming.receive(kind, bytes, true, quiet);
+                incoming.receive_at(kind, bytes, true, quiet, stamp, Instant::now());
             });
             subscriptions.insert(
                 track,
-                self.hub
-                    .subscribe(&self.runtime, id, session, track, invite.clone(), callback),
+                self.hub.subscribe_packets(
+                    &self.runtime,
+                    id,
+                    session,
+                    track,
+                    invite.clone(),
+                    callback,
+                ),
             );
         }
     }
@@ -803,6 +886,7 @@ fn lane(kind: Kind) -> u8 {
         Kind::Mic => 1,
         Kind::WindowSound => 2,
         Kind::Picture => 3,
+        Kind::PictureEnhanced => 4,
         _ => 0,
     }
 }
@@ -939,7 +1023,11 @@ mod tests {
                         group: group.clone(),
                         session: session.clone(),
                         channel: None,
-                        action: call::Action::JoinNative,
+                        action: call::Action::JoinNative {
+                            h264: false,
+                            interframe: false,
+                            svc: false,
+                        },
                     },
                     reply,
                 ))
@@ -1003,8 +1091,8 @@ mod tests {
             outgoing.media(Kind::WindowSound, tone(0.23));
             outgoing.media(Kind::Picture, jpeg.clone());
             if let Some(peer) = actors[1].0.peers().first() {
-                let incoming = peer.incoming.lock().unwrap();
-                if incoming.picture.as_ref().is_some_and(|picture| {
+                let mut incoming = peer.incoming.lock().unwrap();
+                if incoming.take_picture().is_some_and(|picture| {
                     jpeg_decoder::Decoder::new(std::io::Cursor::new(picture))
                         .decode()
                         .is_ok()
@@ -1033,6 +1121,7 @@ mod tests {
             assert!(frames > 0 && bytes >= jpeg.len());
             // Signals were measured, but quiet mode never queued physical output.
             assert!(incoming.window_level > 0.01);
+            assert!(incoming.screen_uses_common_clock());
         }
         outgoing.control(Kind::StopShare).unwrap();
         timeout(Duration::from_secs(5), async {
@@ -1044,7 +1133,8 @@ mod tests {
         .unwrap();
         {
             let mut incoming = viewer.incoming.lock().unwrap();
-            assert!(incoming.picture.is_none());
+            assert!(incoming.take_picture().is_none());
+            assert!(!incoming.screen_uses_common_clock());
             assert_eq!(incoming.picture_rates(), (0, 0));
             assert_eq!(incoming.window_level, 0.0);
             assert_eq!(incoming.next_sample(), 0.0);
@@ -1073,8 +1163,8 @@ mod tests {
                 outgoing.media(Kind::Picture, jpeg.clone());
                 outgoing.media(Kind::WindowSound, tone(0.23));
                 {
-                    let incoming = viewer.incoming.lock().unwrap();
-                    if incoming.picture.is_some() && incoming.window_level > 0.01 {
+                    let mut incoming = viewer.incoming.lock().unwrap();
+                    if incoming.take_picture().is_some() && incoming.window_level > 0.01 {
                         break;
                     }
                 }
@@ -1087,7 +1177,8 @@ mod tests {
         {
             let mut incoming = viewer.incoming.lock().unwrap();
             assert!(!incoming.sharing && !incoming.joined);
-            assert!(incoming.picture.is_none());
+            assert!(incoming.take_picture().is_none());
+            assert!(!incoming.screen_uses_common_clock());
             assert_eq!(incoming.picture_rates(), (0, 0));
             assert_eq!(incoming.next_sample(), 0.0);
         }
@@ -1172,7 +1263,11 @@ mod tests {
                         group: group.clone(),
                         session: session.clone(),
                         channel: None,
-                        action: call::Action::JoinNative,
+                        action: call::Action::JoinNative {
+                            h264: false,
+                            interframe: false,
+                            svc: false,
+                        },
                     },
                     reply,
                 ))

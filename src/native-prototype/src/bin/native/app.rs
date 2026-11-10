@@ -4,20 +4,21 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed},
         mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
 };
 
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
+use lira_clean::media::video::AvcPicture;
 use lira_clean::{
     call::{self, Action as CallAction},
     room::{Command, Conversation, Snapshot},
     social::{self, Relationship},
     wire,
 };
-use lira_native_prototype::{FIXTURE_TITLE, audio, link::Kind, video};
+use lira_native_prototype::{FIXTURE_TITLE, audio, avc, link::Kind, video};
 use windows_capture::{monitor::Monitor, window::Window};
 
 use crate::{Core, context, files, id, media::Media, reports, room_error, updates, window};
@@ -58,10 +59,11 @@ impl ShareSource {
     fn video(
         self,
         outgoing: lira_native_prototype::link::Outgoing,
+        hardware: Option<video::VideoOptions>,
     ) -> Result<video::Session, String> {
         match self {
-            Self::Window(window) => video::start(window, outgoing),
-            Self::Display(display) => video::start(display, outgoing),
+            Self::Window(window) => video::start_with_codecs(window, outgoing, hardware),
+            Self::Display(display) => video::start_with_codecs(display, outgoing, hardware),
         }
     }
 
@@ -133,6 +135,7 @@ pub struct App {
     shared_audio: Option<Recording>,
     level: Arc<AtomicU32>,
     screen: Option<video::Session>,
+    hardware_video: Arc<AtomicU8>,
     playback: Option<(audio::Job, Receiver<String>)>,
     output_muted: Arc<AtomicBool>,
     sources: Vec<(ShareSource, String)>,
@@ -142,7 +145,8 @@ pub struct App {
     share_windows: bool,
     show_share: bool,
     share_sound: bool,
-    pictures: std::collections::BTreeMap<String, TextureHandle>,
+    pictures: BTreeMap<String, (TextureHandle, u8)>,
+    decoders: BTreeMap<String, avc::Decoder>,
     picture_info: Option<String>,
     own_avatar: avatar::Preview,
     friend_avatar: avatar::Preview,
@@ -204,6 +208,7 @@ impl App {
             shared_audio: None,
             level: Arc::new(AtomicU32::new(0)),
             screen: None,
+            hardware_video: Arc::new(AtomicU8::new(video::JPEG)),
             playback: None,
             output_muted: Arc::new(AtomicBool::new(false)),
             sources: Vec::new(),
@@ -214,6 +219,7 @@ impl App {
             show_share: false,
             share_sound: false,
             pictures: Default::default(),
+            decoders: Default::default(),
             picture_info: None,
             own_avatar: Default::default(),
             friend_avatar: Default::default(),
@@ -392,7 +398,15 @@ impl App {
 
     fn join(&mut self) {
         let result = id().and_then(|session| {
-            let view = self.call_action(session.clone(), CallAction::JoinNative)?;
+            let h264 = avc::available();
+            let view = self.call_action(
+                session.clone(),
+                CallAction::JoinNative {
+                    h264,
+                    interframe: h264,
+                    svc: avc::svc_available(),
+                },
+            )?;
             self.sync_media(&session, view.peers)?;
             self.call = Some(session);
             self.sources();
@@ -412,6 +426,22 @@ impl App {
             self.core
                 .ask(|reply| Command::GroupInvite(self.group.clone(), reply))?
         };
+        let mode = if call::all_viewers_support_svc(&peers)
+            && avc::svc_available()
+            && invite.is_some()
+            && (!self.fixture || std::env::var_os("LIRA_TEST_SVC").is_some())
+        {
+            video::VP9_SVC
+        } else if !call::all_viewers_support_h264(&peers)
+            || (self.fixture && std::env::var_os("LIRA_TEST_H264").is_none())
+        {
+            video::JPEG
+        } else if invite.is_some() && call::all_viewers_support_interframe(&peers) {
+            video::AVC_INTERFRAME
+        } else {
+            video::AVC_INTRA
+        };
+        self.hardware_video.store(mode, Relaxed);
         self.media
             .sync(session, peers, invite)
             .map_err(|error| error.to_string())?;
@@ -424,6 +454,7 @@ impl App {
         self.playback = None;
         self.media.clear();
         self.pictures.clear();
+        self.decoders.clear();
         self.picture_info = None;
         self.show_share = false;
         if let Some(session) = self.call.take() {
@@ -513,7 +544,7 @@ impl App {
             }
             Ok(())
         });
-        match source.video(local) {
+        match source.video(local, None) {
             Ok(capture) => {
                 self.preview = Some((capture, frames));
                 self.selected_source = Some(index);
@@ -540,7 +571,13 @@ impl App {
         self.clear_preview();
         let outgoing = self.media.outgoing();
         let _ = outgoing.control(Kind::Share);
-        match target.video(outgoing.clone()) {
+        match target.video(
+            outgoing.clone(),
+            Some(video::VideoOptions {
+                mode: self.hardware_video.clone(),
+                keyframes: self.media.keyframe_requests(),
+            }),
+        ) {
             Ok(session) => {
                 self.screen = Some(session);
                 self.notice.clear();
@@ -1786,8 +1823,22 @@ impl App {
         });
         self.pictures
             .retain(|id, _| peers.iter().any(|peer| &peer.person.id == id));
+        self.decoders
+            .retain(|id, _| peers.iter().any(|peer| &peer.person.id == id));
         for peer in peers {
-            let (joined, microphone, voice_level, sharing, picture, rates, window_level) = {
+            self.media
+                .set_video_detail(&peer.person.id, ui.available_width() >= 480.0);
+            let (
+                joined,
+                microphone,
+                voice_level,
+                sharing,
+                picture,
+                rates,
+                window_level,
+                common_clock,
+                datagram,
+            ) = {
                 let Ok(mut incoming) = peer.incoming.lock() else {
                     continue;
                 };
@@ -1796,9 +1847,11 @@ impl App {
                     incoming.microphone,
                     incoming.voice_level,
                     incoming.sharing,
-                    incoming.picture.take(),
+                    incoming.take_picture(),
                     incoming.picture_rates(),
                     incoming.window_level,
+                    incoming.screen_uses_common_clock(),
+                    incoming.screen_datagram,
                 )
             };
             if joined && !microphone {
@@ -1809,20 +1862,68 @@ impl App {
             }
             if !sharing {
                 self.pictures.remove(&peer.person.id);
+                self.decoders.remove(&peer.person.id);
                 continue;
             }
-            if let Some(image) = picture.and_then(video::decode) {
-                if let Some(texture) = self.pictures.get_mut(&peer.person.id) {
+            let mut decoded = None;
+            if let Some(packet) = picture {
+                if let Some(frame) = AvcPicture::read(&packet) {
+                    if self
+                        .decoders
+                        .get(&peer.person.id)
+                        .is_none_or(|decoder| !decoder.accepts(&frame))
+                    {
+                        self.decoders.remove(&peer.person.id);
+                        if frame.keyframe
+                            && let Some(decoder) = if frame.temporal_layer.is_some() {
+                                avc::Decoder::new_svc(frame.width, frame.height)
+                            } else {
+                                avc::Decoder::new(frame.width, frame.height)
+                            }
+                        {
+                            self.decoders.insert(peer.person.id.clone(), decoder);
+                        }
+                    }
+                    if self
+                        .decoders
+                        .get(&peer.person.id)
+                        .is_none_or(|decoder| !decoder.submit(&frame))
+                        && let Ok(mut incoming) = peer.incoming.lock()
+                    {
+                        incoming.invalidate_video();
+                    }
+                } else {
+                    self.decoders.remove(&peer.person.id);
+                    decoded = video::decode(packet).map(|image| (image, 0));
+                }
+            }
+            if let Some(decoder) = self.decoders.get(&peer.person.id) {
+                match decoder.picture() {
+                    Ok(image) => decoded = image.map(|image| (image, decoder.codec())),
+                    Err(_) => {
+                        self.decoders.remove(&peer.person.id);
+                        if let Ok(mut incoming) = peer.incoming.lock() {
+                            incoming.invalidate_video();
+                        }
+                    }
+                }
+            }
+            if let Some((image, h264)) = decoded {
+                if let Some((texture, codec)) = self.pictures.get_mut(&peer.person.id) {
                     texture.set(image, TextureOptions::LINEAR);
+                    *codec = h264;
                 } else {
                     self.pictures.insert(
                         peer.person.id.clone(),
-                        ui.ctx()
-                            .load_texture(&peer.person.id, image, TextureOptions::LINEAR),
+                        (
+                            ui.ctx()
+                                .load_texture(&peer.person.id, image, TextureOptions::LINEAR),
+                            h264,
+                        ),
                     );
                 }
             }
-            if let Some(texture) = self.pictures.get(&peer.person.id) {
+            if let Some((texture, h264)) = self.pictures.get(&peer.person.id) {
                 ui.small(format!("Tela de {}", peer.person.name));
                 let video = ui.add(
                     egui::Image::new(texture)
@@ -1847,10 +1948,28 @@ impl App {
                 }
                 if self.picture_info.as_ref() == Some(&peer.person.id) {
                     let [width, height] = texture.size();
+                    let codec = match *h264 {
+                        2 => "VP9 SVC",
+                        1 => "H.264 High",
+                        _ => "JPEG",
+                    };
                     ui.group(|ui| {
                         ui.strong("Estatísticas da transmissão");
+                        if *h264 == 2 {
+                            ui.small(
+                                if peer
+                                    .incoming
+                                    .lock()
+                                    .is_ok_and(|incoming| incoming.receiving_enhancement())
+                                {
+                                    "Camadas temporais: base + adicional"
+                                } else {
+                                    "Camadas temporais: base"
+                                },
+                            );
+                        }
                         ui.label(format!(
-                            "JPEG · {width} × {height} · {} FPS · {} kbps recebidos",
+                            "{codec} · {width} × {height} · {} FPS · {} kbps recebidos",
                             rates.0,
                             rates.1 * 8 / 1000
                         ));
@@ -1861,6 +1980,21 @@ impl App {
                         } else {
                             "Reconectando à chamada"
                         });
+                        if common_clock {
+                            ui.small("Relógio comum de áudio e vídeo");
+                        }
+                        ui.small(if datagram {
+                            "DataChannel · sem retransmissão"
+                        } else {
+                            "Stream de compatibilidade"
+                        });
+                        if peer
+                            .incoming
+                            .lock()
+                            .is_ok_and(|incoming| incoming.waiting_for_keyframe())
+                        {
+                            ui.small("Aguardando quadro-chave");
+                        }
                     });
                 }
             }
@@ -2375,7 +2509,11 @@ impl eframe::App for App {
         self.check_media();
         self.refresh();
         self.record_diagnostics();
-        ctx.request_repaint_after(Duration::from_millis(80));
+        ctx.request_repaint_after(Duration::from_millis(if self.decoders.is_empty() {
+            80
+        } else {
+            32
+        }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

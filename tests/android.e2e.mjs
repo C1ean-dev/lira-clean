@@ -1,11 +1,12 @@
 import {spawn,spawnSync} from 'node:child_process'
 import {createServer} from 'node:net'
-import {mkdtempSync,mkdirSync,readFileSync,existsSync,openSync,closeSync,writeFileSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,readFileSync,existsSync,openSync,closeSync,writeFileSync,appendFileSync} from 'node:fs'
 import {join,resolve,dirname} from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {createAndroidTransport} from '../scripts/android-transport.mjs'
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..')
-const adb=process.env.ADB || 'adb'
+const adb=process.env.LIRA_ANDROID_ADB_CLIENT || process.env.ADB || 'adb'
 const device=process.env.ANDROID_SERIAL
 if(!device)throw new Error('Defina ANDROID_SERIAL com o emulador de teste; nenhum dispositivo pessoal é selecionado automaticamente.')
 const dataRoot=process.env.LIRA_ANDROID_E2E_LOG_ROOT || join(root,'target');mkdirSync(dataRoot,{recursive:true})
@@ -13,8 +14,23 @@ const data=mkdtempSync(join(dataRoot,'android-e2e-'))
 const children=[],reversed=[]
 let emulatorValidated=false
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
-function run(file,args){const result=spawnSync(file,args,{encoding:'utf8',windowsHide:true,timeout:180000,maxBuffer:4*1024*1024});if(result.error)throw result.error;if(result.status!==0)throw new Error(`${file}: ${result.stdout}\n${result.stderr}`);return result.stdout}
-const android=(...args)=>run(adb,['-s',device,...args])
+const transport=createAndroidTransport({adb,serial:device,avd:process.env.LIRA_ANDROID_AVD_NAME,
+  checkAlive(){
+    for(const [name,key] of [['Emulador','LIRA_ANDROID_EMULATOR_PID'],['Servidor ADB exclusivo','LIRA_ANDROID_ADB_PID']]){
+      const value=process.env[key];if(!value)continue
+      const pid=Number(value)
+      if(!Number.isInteger(pid)||pid<=0)throw new Error(`Identificador de ${name} invalido.`)
+      try{process.kill(pid,0)}catch{throw new Error(`${name} encerrou durante o teste; consulte os logs Android.`)}
+    }
+  },
+  trace(event){
+    appendFileSync(join(data,'adb-recovery.jsonl'),JSON.stringify({at:new Date().toISOString(),...event})+'\n')
+    console.log(`[--muted] ADB: ${event.event}`)
+  },
+  onReconnect(direct){
+    for(const value of reversed)direct('reverse',`tcp:${value}`,`tcp:${value}`)
+  }})
+const android=(...args)=>transport.command(...args)
 function start(file,args,name){const output=openSync(join(data,name+'.log'),'w');const child=spawn(file,args,{windowsHide:true,stdio:['ignore',output,output]});closeSync(output);children.push(child);return child}
 async function wait(test,label,timeout=30000){const until=Date.now()+timeout;while(Date.now()<until){if(await test())return;await sleep(150)}throw new Error('Tempo esgotado: '+label)}
 async function port(){const server=createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port}
@@ -27,6 +43,7 @@ try {
   await wait(()=>android('shell','getprop','sys.boot_completed').trim()==='1'
     && android('shell','getprop','init.svc.bootanim').trim()==='stopped'
     && android('shell','pm','path','android').trim().startsWith('package:'),'inicialização do Android',240000)
+  transport.identify()
   // Keep startup failures even when first-boot system chatter fills logcat.
   start(adb,['-s',device,'logcat','-v','threadtime','LiraAndroid:E','AndroidRuntime:E','libc:F','*:S'],'app')
   // Reduce rendering work while preserving the Pixel 6's logical viewport.
@@ -52,7 +69,7 @@ try {
     const result=android('shell','am','instrument','-w','-r','-e','peer_api',`http://127.0.0.1:${apiPort}/api`,'-e','catalog',catalog,'-e','restore',String(restore),'dev.lira.clean.test/dev.lira.clean.LiraJourney')
     writeFileSync(join(data,restore?'restore.txt':'journey.txt'),result)
     if(!result.includes('INSTRUMENTATION_CODE: -1') || result.includes('FAIL:'))throw new Error(result)
-    if(!restore)for(const name of ['grupos','conversa','transmissao']){
+    if(!restore)for(const name of ['grupos','conversa','transmissao','transmissao-svc']){
       const capture=spawnSync(adb,['-s',device,'exec-out','run-as','dev.lira.clean','cat',`cache/${name}.png`],{windowsHide:true,timeout:10000,maxBuffer:4*1024*1024})
       if(capture.status===0 && capture.stdout.subarray(0,4).toString('hex')==='89504e47')writeFileSync(join(data,`${name}.png`),capture.stdout)
     }

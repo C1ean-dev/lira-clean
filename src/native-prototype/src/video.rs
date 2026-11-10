@@ -1,7 +1,10 @@
 use std::{
     error::Error,
     io::Cursor,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,7 +21,10 @@ use windows_capture::{
     },
 };
 
-use crate::link::{Kind, Outgoing};
+use crate::{
+    avc,
+    link::{Kind, Outgoing},
+};
 
 type ErrorBox = Box<dyn Error + Send + Sync>;
 
@@ -26,11 +32,38 @@ pub struct Capture {
     output: Outgoing,
     next_frame: Option<Instant>,
     rgb: Vec<u8>,
+    hardware: Option<VideoOptions>,
+    encoder: Option<avc::LiveEncoder>,
+    encoder_size: [u16; 2],
+    encoder_mode: u8,
+    attempted_encoder: bool,
+}
+
+pub const JPEG: u8 = 0;
+pub const AVC_INTRA: u8 = 1;
+pub const AVC_INTERFRAME: u8 = 2;
+pub const VP9_SVC: u8 = 3;
+
+pub struct VideoOptions {
+    pub mode: Arc<AtomicU8>,
+    pub keyframes: Option<Arc<AtomicU64>>,
 }
 
 pub type Session = CaptureControl<Capture, ErrorBox>;
 
 pub fn start<T>(source: T, output: Outgoing) -> Result<Session, String>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+    T::Error: std::fmt::Display,
+{
+    start_with_codecs(source, output, None)
+}
+
+pub fn start_with_codecs<T>(
+    source: T,
+    output: Outgoing,
+    hardware: Option<VideoOptions>,
+) -> Result<Session, String>
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
     T::Error: std::fmt::Display,
@@ -44,7 +77,7 @@ where
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Rgba8,
-        output,
+        (output, hardware),
     );
     Capture::start_free_threaded(settings).map_err(|error| {
         detail
@@ -72,14 +105,20 @@ where
 }
 
 impl GraphicsCaptureApiHandler for Capture {
-    type Flags = Outgoing;
+    type Flags = (Outgoing, Option<VideoOptions>);
     type Error = ErrorBox;
 
-    fn new(context: Context<Outgoing>) -> Result<Self, ErrorBox> {
+    fn new(context: Context<Self::Flags>) -> Result<Self, ErrorBox> {
+        let (output, hardware) = context.flags;
         Ok(Self {
-            output: context.flags,
+            output,
             next_frame: None,
             rgb: Vec::new(),
+            hardware,
+            encoder: None,
+            encoder_size: [0, 0],
+            encoder_mode: JPEG,
+            attempted_encoder: false,
         })
     }
 
@@ -102,8 +141,17 @@ impl GraphicsCaptureApiHandler for Capture {
         let scale = (640.0 / source_width as f32)
             .min(480.0 / source_height as f32)
             .min(1.0);
-        let width = ((source_width as f32 * scale) as usize).max(1);
-        let height = ((source_height as f32 * scale) as usize).max(1);
+        let mode = self
+            .hardware
+            .as_ref()
+            .map_or(JPEG, |options| options.mode.load(Relaxed));
+        let mut width = ((source_width as f32 * scale) as usize).max(1);
+        let mut height = ((source_height as f32 * scale) as usize).max(1);
+        let hardware = mode != JPEG && width >= 16 && height >= 16;
+        if hardware {
+            width &= !1;
+            height &= !1;
+        }
         let stride = buffer.row_pitch() as usize;
         let source = buffer.as_raw_buffer();
         self.rgb.clear();
@@ -118,6 +166,55 @@ impl GraphicsCaptureApiHandler for Capture {
                 self.rgb.extend_from_slice(pixel);
             }
         }
+        if hardware && let Some(options) = &self.hardware {
+            let size = [width as u16, height as u16];
+            if self.encoder_size != size || self.encoder_mode != mode {
+                self.encoder = None;
+                self.encoder_size = size;
+                self.encoder_mode = mode;
+                self.attempted_encoder = false;
+            }
+            if !self.attempted_encoder {
+                let output = self.output.clone();
+                let allowed = options.mode.clone();
+                let keyframes = if mode == AVC_INTERFRAME || mode == VP9_SVC {
+                    options.keyframes.clone()
+                } else {
+                    None
+                };
+                let sink = move |packet: Vec<u8>, captured| {
+                    if allowed.load(Relaxed) == mode {
+                        let kind = if lira_clean::media::video::AvcPicture::read(&packet)
+                            .is_some_and(|frame| frame.temporal_layer == Some(1))
+                        {
+                            Kind::PictureEnhanced
+                        } else {
+                            Kind::Picture
+                        };
+                        output.media_at(kind, packet, captured);
+                    }
+                };
+                self.encoder = Some(if mode == VP9_SVC {
+                    avc::LiveEncoder::start_svc(size, keyframes, sink)
+                } else {
+                    avc::LiveEncoder::start(size, keyframes, sink)
+                });
+                self.attempted_encoder = true;
+            }
+            if self
+                .encoder
+                .as_ref()
+                .is_some_and(|encoder| encoder.submit(&self.rgb, now))
+            {
+                self.next_frame = Some(now + Duration::from_millis(80));
+                return Ok(());
+            }
+            self.encoder = None;
+        } else {
+            self.encoder = None;
+            self.encoder_size = [0, 0];
+            self.attempted_encoder = false;
+        }
         let mut jpeg = Vec::new();
         Encoder::new(&mut jpeg, 72).encode(
             &self.rgb,
@@ -130,7 +227,7 @@ impl GraphicsCaptureApiHandler for Capture {
         let interval =
             Duration::from_secs_f64(jpeg.len() as f64 / 110_000.0).max(Duration::from_millis(80));
         self.next_frame = Some(now + interval);
-        self.output.media(Kind::Picture, jpeg);
+        self.output.media_at(Kind::Picture, jpeg, now);
         Ok(())
     }
 }

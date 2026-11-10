@@ -6,11 +6,12 @@ publish = false
 default-run = "lira-clean"
 
 [features]
-native-media = ["dep:libp2p-stream", "dep:opus"]
+native-media = ["dep:libp2p-stream", "dep:opus", "dep:webrtc", "dep:bytes", "dep:rustls"]
 
 [dependencies]
 axum = "0.8"
 base64 = "0.22"
+bytes = { version = "1", optional = true }
 clap = { version = "4.5", features = ["derive"] }
 chacha20poly1305 = "0.10"
 futures = "0.3"
@@ -18,11 +19,13 @@ libp2p = { version = "0.57", features = ["autonat", "dcutr", "dns", "ed25519", "
 libp2p-stream = { version = "=0.5.0-alpha", optional = true }
 opus = { version = "0.4", optional = true }
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
+webrtc = { version = "=0.14.0", optional = true }
 
 [dev-dependencies]
 jpeg-decoder = "0.3"

@@ -1394,7 +1394,7 @@ impl Node {
             .ok_or(RoomError::UnknownGroup)?;
         if matches!(
             request.action,
-            call::Action::Join | call::Action::JoinNative
+            call::Action::Join | call::Action::JoinNative { .. }
         ) && let Some(channel) = &request.channel
             && !group.channels.contains_key(channel)
         {
@@ -1802,6 +1802,9 @@ mod tests {
             sharing: false,
             screen_audio: false,
             native: true,
+            h264: false,
+            interframe: false,
+            svc: false,
         };
         let first = "a".repeat(32);
         let second = "b".repeat(32);
@@ -1830,7 +1833,11 @@ mod tests {
             group: "alerts".into(),
             session: "c".repeat(32),
             channel: None,
-            action: call::Action::JoinNative,
+            action: call::Action::JoinNative {
+                h264: false,
+                interframe: false,
+                svc: false,
+            },
         })
         .unwrap();
         assert!(node.incoming_calls().is_empty());

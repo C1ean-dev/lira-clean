@@ -1,0 +1,795 @@
+//! Optional Windows FFmpeg bridge. Only the source uses a hardware encoder.
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use eframe::egui::ColorImage;
+use lira_clean::media::video::AvcPicture;
+
+const MAX_TAG: usize = 1024 * 1024;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const ENCODERS: &[(&str, &[&str])] = &[
+    ("h264_amf", &["-profile:v", "high", "-usage", "lowlatency"]),
+    (
+        "h264_nvenc",
+        &["-profile:v", "high", "-tune", "ull", "-zerolatency", "1"],
+    ),
+    ("h264_qsv", &["-profile:v", "high", "-async_depth", "1"]),
+    (
+        "h264_mf",
+        &[
+            "-profile:v",
+            "100",
+            "-hw_encoding",
+            "1",
+            "-scenario",
+            "display_remoting",
+        ],
+    ),
+];
+
+fn executable() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|path| path.join("ffmpeg.exe"))
+        .find(|path| path.is_file())
+}
+
+pub fn svc_available() -> bool {
+    static SVC: OnceLock<bool> = OnceLock::new();
+    *SVC.get_or_init(|| {
+        command()
+            .ok()
+            .and_then(|mut command| command.args(["-h", "encoder=libvpx-vp9"]).output().ok())
+            .is_some_and(|output| {
+                output.status.success() && output.stdout.starts_with(b"Encoder libvpx-vp9 ")
+            })
+    })
+}
+
+pub fn available() -> bool {
+    static DECODER: OnceLock<bool> = OnceLock::new();
+    *DECODER.get_or_init(|| {
+        command()
+            .ok()
+            .and_then(|mut command| command.args(["-h", "decoder=h264"]).output().ok())
+            .is_some_and(|output| {
+                output.status.success() && output.stdout.starts_with(b"Decoder h264 ")
+            })
+    })
+}
+
+fn command() -> io::Result<Command> {
+    let mut command = Command::new(
+        executable()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "FFmpeg indisponível"))?,
+    );
+    command
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+type Captured = (Vec<u8>, Instant);
+
+struct Encoder {
+    _process: Process,
+    active: Arc<AtomicBool>,
+    input: SyncSender<Captured>,
+    progress: Receiver<()>,
+    last_output: Instant,
+}
+
+impl Encoder {
+    fn start(
+        width: u16,
+        height: u16,
+        index: usize,
+        sequence: Option<Arc<AtomicU64>>,
+        mut output: impl FnMut(Vec<u8>, Instant) + Send + 'static,
+    ) -> Option<Self> {
+        let svc = index == ENCODERS.len();
+        let mut cmd = command().ok()?;
+        cmd.args([
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "rgb24",
+            "-video_size",
+            &format!("{width}x{height}"),
+            "-framerate",
+            "12",
+            "-i",
+            "pipe:0",
+            "-an",
+        ]);
+        if svc {
+            cmd.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-profile:v", "0",
+                "-deadline", "realtime", "-cpu-used", "8", "-threads", "2",
+                "-lag-in-frames", "0", "-auto-alt-ref", "0", "-error-resilient", "1",
+                "-g", "24", "-b:v", "700k", "-ts-parameters",
+                "ts_number_layers=2:ts_target_bitrate=420,700:ts_rate_decimator=2,1:ts_periodicity=2:ts_layer_id=0,1:ts_layering_mode=2",
+                "-fps_mode", "passthrough", "-flush_packets", "1", "-f", "ivf", "pipe:1"]);
+        } else {
+            let (codec, options) = ENCODERS.get(index)?;
+            cmd.args([
+                "-c:v",
+                codec,
+                "-pix_fmt",
+                "nv12",
+                "-g",
+                if sequence.is_some() { "12" } else { "1" },
+                "-bf",
+                "0",
+                "-b:v",
+                "700k",
+                "-maxrate",
+                "900k",
+                "-bufsize",
+                "450k",
+            ])
+            .args(*options)
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-flush_packets",
+                "1",
+                "-f",
+                "flv",
+                "-flvflags",
+                "no_duration_filesize",
+                "pipe:1",
+            ]);
+        }
+        let mut process = Process(cmd.spawn().ok()?);
+        let mut stdin = process.0.stdin.take()?;
+        let stdout = process.0.stdout.take()?;
+        let (input, frames) = mpsc::sync_channel::<Captured>(2);
+        let (stamp, stamps) = mpsc::channel();
+        let (sent, progress) = mpsc::sync_channel(1);
+        let active = Arc::new(AtomicBool::new(true));
+        let running = active.clone();
+        thread::spawn(move || {
+            let mut pixels = Vec::new();
+            loop {
+                let captured = match frames.recv_timeout(Duration::from_millis(400)) {
+                    Ok((rgb, captured)) => {
+                        pixels = rgb;
+                        Some(captured)
+                    }
+                    // Windows capture may stop producing frames for a still
+                    // screen. Keep the encoder and the live route moving.
+                    Err(RecvTimeoutError::Timeout) if !pixels.is_empty() => None,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                if stamp.send(captured).is_err() || stdin.write_all(&pixels).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            let send = |bytes| {
+                let captured = stamps.recv().map_err(io::Error::other)?;
+                if running.load(Relaxed) {
+                    // A refresh still represents the current image. Dating it
+                    // at output avoids discarding it as a late moving frame.
+                    output(bytes, captured.unwrap_or_else(Instant::now));
+                    let _ = sent.try_send(());
+                }
+                Ok(())
+            };
+            if svc {
+                let _ = read_ivf(stdout, width, height, sequence.as_deref(), send);
+            } else {
+                let _ = read_flv(stdout, width, height, sequence.as_deref(), send);
+            }
+        });
+        Some(Self {
+            _process: process,
+            active,
+            input,
+            progress,
+            last_output: Instant::now(),
+        })
+    }
+
+    fn submit(&self, rgb: &[u8], captured: Instant) {
+        let _ = self.input.try_send((rgb.to_vec(), captured));
+    }
+
+    fn healthy(&mut self) -> bool {
+        match self.progress.try_recv() {
+            Ok(()) => {
+                self.last_output = Instant::now();
+                true
+            }
+            Err(TryRecvError::Empty) => self.last_output.elapsed() < Duration::from_secs(2),
+            Err(TryRecvError::Disconnected) => false,
+        }
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        self.active.store(false, Relaxed);
+    }
+}
+
+pub struct LiveEncoder {
+    input: SyncSender<Captured>,
+    running: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl LiveEncoder {
+    pub fn start(
+        size: [u16; 2],
+        keyframes: Option<Arc<AtomicU64>>,
+        output: impl Fn(Vec<u8>, Instant) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_mode(size, keyframes, false, output)
+    }
+
+    pub fn start_svc(
+        size: [u16; 2],
+        keyframes: Option<Arc<AtomicU64>>,
+        output: impl Fn(Vec<u8>, Instant) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_mode(size, keyframes, true, output)
+    }
+
+    fn start_mode(
+        size: [u16; 2],
+        keyframes: Option<Arc<AtomicU64>>,
+        svc: bool,
+        output: impl Fn(Vec<u8>, Instant) + Send + Sync + 'static,
+    ) -> Self {
+        let (input, frames) = mpsc::sync_channel::<Captured>(2);
+        let running = Arc::new(AtomicBool::new(true));
+        let active = running.clone();
+        let output = Arc::new(output);
+        let worker = thread::spawn(move || {
+            let sequence = (svc || keyframes.is_some()).then(|| Arc::new(AtomicU64::new(0)));
+            let mut observed = keyframes.as_ref().map(|requests| requests.load(Relaxed));
+            let mut last = None::<Captured>;
+            let mut encoder = None::<Encoder>;
+            let mut backend = if svc { ENCODERS.len() } else { 0 };
+            while active.load(Relaxed) {
+                let fresh = match frames.recv_timeout(Duration::from_millis(40)) {
+                    Ok(frame) => {
+                        last = Some(frame);
+                        true
+                    }
+                    Err(RecvTimeoutError::Timeout) => false,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                let Some((rgb, captured)) = &last else {
+                    continue;
+                };
+                if encoder.as_mut().is_some_and(|encoder| !encoder.healthy()) {
+                    encoder = None;
+                    backend += 1;
+                }
+                let requested = keyframes.as_ref().map(|requests| requests.load(Relaxed));
+                if requested != observed {
+                    observed = requested;
+                    encoder = None;
+                }
+                if (!svc && backend >= ENCODERS.len()) || (svc && backend > ENCODERS.len()) {
+                    break;
+                }
+                if encoder.is_none() {
+                    let sink = output.clone();
+                    let enabled = active.clone();
+                    encoder = Encoder::start(
+                        size[0],
+                        size[1],
+                        backend,
+                        sequence.clone(),
+                        move |packet, at| {
+                            if enabled.load(Relaxed) {
+                                sink(packet, at);
+                            }
+                        },
+                    );
+                    if let Some(encoder) = &encoder {
+                        encoder.submit(rgb, if fresh { *captured } else { Instant::now() });
+                    } else {
+                        backend += 1;
+                        if backend >= ENCODERS.len() {
+                            break;
+                        }
+                    }
+                } else if fresh && let Some(encoder) = &encoder {
+                    encoder.submit(rgb, *captured);
+                }
+            }
+            active.store(false, Relaxed);
+        });
+        Self {
+            input,
+            running,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn submit(&self, rgb: &[u8], captured: Instant) -> bool {
+        if !self.running.load(Relaxed) {
+            return false;
+        }
+        let _ = self.input.try_send((rgb.to_vec(), captured));
+        true
+    }
+}
+
+impl Drop for LiveEncoder {
+    fn drop(&mut self) {
+        self.running.store(false, Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Fluxo H.264 inválido")
+}
+
+fn read_flv(
+    mut input: impl Read,
+    width: u16,
+    height: u16,
+    sequence: Option<&AtomicU64>,
+    mut send: impl FnMut(Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut header = [0; 9];
+    input.read_exact(&mut header)?;
+    if !header.starts_with(b"FLV") || header[5..] != [0, 0, 0, 9] {
+        return Err(invalid());
+    }
+    let mut previous = [0; 4];
+    input.read_exact(&mut previous)?;
+    let mut configuration = Vec::new();
+    loop {
+        let mut tag = [0; 11];
+        input.read_exact(&mut tag)?;
+        let size = u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as usize;
+        if size > MAX_TAG {
+            return Err(invalid());
+        }
+        let mut data = vec![0; size];
+        input.read_exact(&mut data)?;
+        input.read_exact(&mut previous)?;
+        if tag[0] != 9 || data.len() < 5 || data[0] & 15 != 7 {
+            continue;
+        }
+        match data[1] {
+            0 => configuration = parameter_sets(&data[5..]).ok_or_else(invalid)?,
+            1 => {
+                let mut access_unit = Vec::new();
+                let keyframe =
+                    append_access_unit(&mut access_unit, &data[5..]).ok_or_else(invalid)?;
+                if configuration.is_empty() || (sequence.is_none() && !keyframe) {
+                    return Err(invalid());
+                }
+                let mut annex_b = if keyframe {
+                    configuration.clone()
+                } else {
+                    Vec::new()
+                };
+                annex_b.extend_from_slice(&access_unit);
+                let packet = if let Some(sequence) = sequence {
+                    AvcPicture::wrap_interframe(
+                        width,
+                        height,
+                        &annex_b,
+                        sequence.fetch_add(1, Relaxed),
+                        keyframe,
+                    )
+                } else {
+                    AvcPicture::wrap(width, height, &annex_b)
+                };
+                send(packet.ok_or_else(invalid)?)?;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ivf_header(width: u16, height: u16) -> Vec<u8> {
+    let mut header = b"DKIF\0\0\x20\0VP90".to_vec();
+    header.extend_from_slice(&width.to_le_bytes());
+    header.extend_from_slice(&height.to_le_bytes());
+    header.extend_from_slice(&12_u32.to_le_bytes());
+    header.extend_from_slice(&1_u32.to_le_bytes());
+    header.extend_from_slice(&[0; 8]);
+    header
+}
+
+fn read_ivf(
+    mut input: impl Read,
+    width: u16,
+    height: u16,
+    sequence: Option<&AtomicU64>,
+    mut send: impl FnMut(Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut header = [0; 32];
+    input.read_exact(&mut header)?;
+    if header[..16] != ivf_header(width, height)[..16] {
+        return Err(invalid());
+    }
+    let sequence = sequence.ok_or_else(invalid)?;
+    loop {
+        let mut header = [0; 12];
+        input.read_exact(&mut header)?;
+        let size = u32::from_le_bytes(header[..4].try_into().map_err(|_| invalid())?) as usize;
+        let timestamp = u64::from_le_bytes(header[4..].try_into().map_err(|_| invalid())?);
+        if size == 0 || size > MAX_TAG {
+            return Err(invalid());
+        }
+        let mut data = vec![0; size];
+        input.read_exact(&mut data)?;
+        let layer = (timestamp % 2) as u8;
+        let base = if layer == 0 {
+            sequence.fetch_add(1, Relaxed)
+        } else {
+            sequence.load(Relaxed).checked_sub(1).ok_or_else(invalid)?
+        };
+        send(AvcPicture::wrap_svc(width, height, &data, base, layer).ok_or_else(invalid)?)?;
+    }
+}
+
+fn parameter_sets(config: &[u8]) -> Option<Vec<u8>> {
+    let (header, mut rest) = config.split_first_chunk::<6>()?;
+    // AVCDecoderConfigurationRecord with a four-byte NAL length and High profile.
+    if header[0] != 1 || header[1] != 100 || header[4] & 3 != 3 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let sps = header[5] & 31;
+    if sps == 0 {
+        return None;
+    }
+    for _ in 0..sps {
+        rest = append_parameter_set(&mut bytes, rest)?;
+    }
+    let (&pps, mut rest) = rest.split_first()?;
+    if pps == 0 {
+        return None;
+    }
+    for _ in 0..pps {
+        rest = append_parameter_set(&mut bytes, rest)?;
+    }
+    Some(bytes)
+}
+
+fn append_parameter_set<'a>(output: &mut Vec<u8>, input: &'a [u8]) -> Option<&'a [u8]> {
+    let (length, bytes) = input.split_first_chunk::<2>()?;
+    let (nal, rest) = bytes.split_at_checked(usize::from(u16::from_be_bytes(*length)))?;
+    output.extend_from_slice(&[0, 0, 0, 1]);
+    output.extend_from_slice(nal);
+    Some(rest)
+}
+
+fn append_access_unit(output: &mut Vec<u8>, mut input: &[u8]) -> Option<bool> {
+    let mut picture = None;
+    while !input.is_empty() {
+        let (length, bytes) = input.split_first_chunk::<4>()?;
+        let (nal, rest) = bytes.split_at_checked(u32::from_be_bytes(*length) as usize)?;
+        let &header = nal.first()?;
+        match header & 31 {
+            1 => picture = Some(picture.unwrap_or(false)),
+            5 => picture = Some(true),
+            _ => {}
+        }
+        output.extend_from_slice(&[0, 0, 0, 1]);
+        output.extend_from_slice(nal);
+        input = rest;
+    }
+    picture
+}
+
+pub struct Decoder {
+    _process: Process,
+    size: [u16; 2],
+    svc: bool,
+    input: SyncSender<Vec<u8>>,
+    output: Receiver<ColorImage>,
+}
+
+impl Decoder {
+    pub fn new(width: u16, height: u16) -> Option<Self> {
+        Self::start(width, height, false)
+    }
+    pub fn new_svc(width: u16, height: u16) -> Option<Self> {
+        Self::start(width, height, true)
+    }
+    pub fn codec(&self) -> u8 {
+        if self.svc { 2 } else { 1 }
+    }
+
+    fn start(width: u16, height: u16, svc: bool) -> Option<Self> {
+        let scale = OsString::from(format!("scale={width}:{height}"));
+        let mut process = Process(
+            command()
+                .ok()?
+                .args([
+                    "-flags",
+                    "low_delay",
+                    "-threads",
+                    "1",
+                    "-max_pixels",
+                    "327680",
+                    "-probesize",
+                    "32",
+                    "-analyzeduration",
+                    "0",
+                    "-f",
+                    if svc { "ivf" } else { "h264" },
+                    "-i",
+                    "pipe:0",
+                    "-an",
+                    "-vf",
+                ])
+                .arg(scale)
+                .args([
+                    "-threads",
+                    "1",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-fps_mode",
+                    "passthrough",
+                    "-flush_packets",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .spawn()
+                .ok()?,
+        );
+        let mut stdin = process.0.stdin.take()?;
+        let mut stdout = process.0.stdout.take()?;
+        let (input, units) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (pictures, output) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            if svc && stdin.write_all(&ivf_header(width, height)).is_err() {
+                return;
+            }
+            while let Ok(unit) = units.recv() {
+                if stdin.write_all(&unit).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            let size = [usize::from(width), usize::from(height)];
+            let mut pixels = vec![0; size[0] * size[1] * 3];
+            while stdout.read_exact(&mut pixels).is_ok() {
+                let _ = pictures.try_send(ColorImage::from_rgb(size, &pixels));
+            }
+        });
+        Some(Self {
+            _process: process,
+            size: [width, height],
+            svc,
+            input,
+            output,
+        })
+    }
+
+    pub fn accepts(&self, frame: &AvcPicture<'_>) -> bool {
+        self.size == [frame.width, frame.height] && self.svc == frame.temporal_layer.is_some()
+    }
+
+    pub fn submit(&self, frame: &AvcPicture<'_>) -> bool {
+        let mut bytes = Vec::with_capacity(frame.annex_b.len() + 6);
+        if self.svc {
+            bytes.extend_from_slice(&(frame.annex_b.len() as u32).to_le_bytes());
+            let time =
+                frame.sequence.unwrap_or(0) * 2 + u64::from(frame.temporal_layer.unwrap_or(0));
+            bytes.extend_from_slice(&time.to_le_bytes());
+        }
+        bytes.extend_from_slice(frame.annex_b);
+        // Mark the boundary now so a single static frame can be decoded
+        // without waiting for another capture or for end-of-stream.
+        if !self.svc {
+            bytes.extend_from_slice(&[0, 0, 0, 1, 9, 0xf0]);
+        }
+        self.input.try_send(bytes).is_ok()
+    }
+
+    pub fn picture(&self) -> io::Result<Option<ColorImage>> {
+        match self.output.try_recv() {
+            Ok(frame) => Ok(Some(frame)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Decoder encerrado",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_only_independent_access_units() {
+        let mut bytes = Vec::new();
+        assert_eq!(
+            append_access_unit(&mut bytes, &[0, 0, 0, 2, 0x65, 0xaa]),
+            Some(true)
+        );
+        assert_eq!(bytes, [0, 0, 0, 1, 0x65, 0xaa]);
+        assert_eq!(
+            append_access_unit(&mut Vec::new(), &[0, 0, 0, 2, 0x41, 0xaa]),
+            Some(false)
+        );
+        assert_eq!(
+            append_access_unit(&mut Vec::new(), &[0, 0, 0, 9, 0x65]),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and a hardware H.264 encoder"]
+    fn hardware_high_profile_round_trip() {
+        let rgb = [32, 160, 224].repeat(640 * 480);
+        let decoder = Decoder::new(640, 480).expect("FFmpeg decoder");
+        for index in 0..ENCODERS.len() {
+            let (ready, pictures) = mpsc::sync_channel(3);
+            let Some(mut encoder) = Encoder::start(640, 480, index, None, move |bytes, _| {
+                let _ = ready.try_send(bytes);
+            }) else {
+                continue;
+            };
+            encoder.submit(&rgb, Instant::now());
+            for _ in 0..100 {
+                thread::sleep(Duration::from_millis(20));
+                if let Ok(packet) = pictures.try_recv() {
+                    let picture = AvcPicture::read(&packet).expect("independent High frame");
+                    decoder.submit(&picture);
+                    for _ in 0..25 {
+                        if let Ok(Some(image)) = decoder.picture() {
+                            assert_eq!(image.size, [640, 480]);
+                            let center = image.pixels[640 * 240 + 320];
+                            assert!(center.b() > center.g() && center.g() > center.r());
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    panic!("The decoder did not display a single H.264 High picture");
+                } else if !encoder.healthy() {
+                    break;
+                }
+            }
+        }
+        panic!("No hardware encoder produced a decodable H.264 High picture");
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and a hardware H.264 encoder"]
+    fn hardware_interframe_restarts_on_keyframe_request() {
+        let requests = Arc::new(AtomicU64::new(0));
+        let (send, frames) = mpsc::channel();
+        let encoder = LiveEncoder::start([320, 180], Some(requests.clone()), move |packet, _| {
+            let _ = send.send(packet);
+        });
+        let rgb = [32, 160, 224].repeat(320 * 180);
+        let decoder = Decoder::new(320, 180).expect("FFmpeg decoder");
+        let decode = |picture: &AvcPicture<'_>| {
+            assert!(decoder.submit(picture));
+            assert!((0..25).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                decoder.picture().is_ok_and(|image| image.is_some())
+            }));
+        };
+        assert!(encoder.submit(&rgb, Instant::now()));
+        let first = frames
+            .recv_timeout(Duration::from_secs(6))
+            .expect("first IDR");
+        let first = AvcPicture::read(&first).expect("AVC packet");
+        assert_eq!(first.sequence, Some(0));
+        assert!(first.keyframe);
+        decode(&first);
+        let dependent = frames
+            .recv_timeout(Duration::from_secs(2))
+            .expect("P frame");
+        let dependent = AvcPicture::read(&dependent).expect("AVC packet");
+        assert_eq!(dependent.sequence, Some(1));
+        assert!(!dependent.keyframe);
+        decode(&dependent);
+        requests.fetch_add(1, Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let packet = frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("requested IDR");
+            let frame = AvcPicture::read(&packet).expect("AVC packet");
+            if frame.keyframe {
+                assert!(frame.sequence > dependent.sequence);
+                decode(&frame);
+                return;
+            }
+            assert!(Instant::now() < deadline);
+        }
+    }
+    #[test]
+    #[ignore = "requires FFmpeg with libvpx-vp9"]
+    fn svc_one_encoder_decodes_both_layers_and_the_base_alone() {
+        let (send, packets) = mpsc::channel();
+        let requests = Arc::new(AtomicU64::new(0));
+        let encoder = LiveEncoder::start_svc([64, 48], Some(requests.clone()), move |packet, _| {
+            let _ = send.send(packet);
+        });
+        let full = Decoder::new_svc(64, 48).expect("VP9 decoder");
+        let base = Decoder::new_svc(64, 48).expect("VP9 base decoder");
+        let decode = |decoder: &Decoder, frame: &AvcPicture<'_>| {
+            assert!(decoder.submit(frame));
+            let deadline = Instant::now() + Duration::from_millis(800);
+            loop {
+                if let Ok(Some(picture)) = decoder.picture() {
+                    break picture;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "VP9 decoder must display a still picture promptly"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for index in 0..12 {
+            let rgb = [32 + index * 5, 160, 224].repeat(64 * 48);
+            assert!(encoder.submit(&rgb, Instant::now()));
+            let packet = packets
+                .recv_timeout(Duration::from_secs(4))
+                .expect("SVC frame");
+            let frame = AvcPicture::read(&packet).expect("L1T2 packet");
+            assert_eq!(frame.temporal_layer, Some(index % 2));
+            let all = decode(&full, &frame);
+            if frame.temporal_layer == Some(0) {
+                let selected = decode(&base, &frame);
+                assert_eq!(all.pixels, selected.pixels);
+            }
+        }
+        requests.fetch_add(1, Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let packet = packets
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("requested VP9 keyframe");
+            let frame = AvcPicture::read(&packet).expect("SVC packet");
+            if frame.keyframe {
+                assert!(frame.sequence.is_some_and(|sequence| sequence >= 6));
+                assert_eq!(frame.temporal_layer, Some(0));
+                decode(&base, &frame);
+                break;
+            }
+        }
+    }
+}

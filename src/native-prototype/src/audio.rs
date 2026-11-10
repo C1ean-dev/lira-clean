@@ -151,7 +151,11 @@ fn capture_device(
         while capture.get_next_packet_size()?.unwrap_or(0) > 0 {
             capture.read_from_device_to_deque(&mut samples)?;
         }
+        let read_at = std::time::Instant::now();
         while samples.len() >= FRAME_SAMPLES * 8 && !stop.load(Relaxed) {
+            // The first frame in a WASAPI batch is older than the last one.
+            let queued = Duration::from_secs_f64(samples.len() as f64 / (8.0 * 48_000.0));
+            let captured = read_at.checked_sub(queued).unwrap_or(read_at);
             let mut bytes = samples.drain(..FRAME_SAMPLES * 8);
             let frame = std::array::from_fn(|_| {
                 let left = f32::from_le_bytes(std::array::from_fn(|_| bytes.next().unwrap_or(0)));
@@ -175,7 +179,7 @@ fn capture_device(
                     Relaxed,
                 );
             }
-            output.media(source.kind(), pcm(&frame));
+            output.media_at(source.kind(), pcm(&frame), captured);
         }
         let _ = event.wait_for_event(80);
     }

@@ -26,18 +26,37 @@ const _: jni::NativeMethod = native_method! {
 #[allow(deprecated)]
 const _: jni::NativeMethod = native_method! {
     java_type = "dev.lira.clean.NativeCore",
-    static extern fn picture(id: JString) -> [byte],
+    static extern fn picture(id: JString, detail: int) -> [byte],
 };
+#[allow(deprecated)]
+const _: jni::NativeMethod = native_method! {
+    java_type = "dev.lira.clean.NativeCore",
+    static extern fn keyframe(id: JString),
+};
+
+fn keyframe(
+    _env: &mut Env<'_>,
+    _class: jni::objects::JClass<'_>,
+    id: JString<'_>,
+) -> jni::errors::Result<()> {
+    if let Ok(core) = CORE.lock()
+        && let Some(core) = core.as_ref()
+    {
+        core.invalidate_screen_frame(&id.to_string());
+    }
+    Ok(())
+}
 
 fn picture<'local>(
     env: &mut Env<'local>,
     _class: jni::objects::JClass<'local>,
     id: JString<'local>,
+    detail: i32,
 ) -> jni::errors::Result<JByteArray<'local>> {
-    let frame = CORE
-        .lock()
-        .ok()
-        .and_then(|core| core.as_ref()?.take_screen_frame(&id.to_string()));
+    let frame = CORE.lock().ok().and_then(|core| {
+        core.as_ref()?
+            .take_screen_frame(&id.to_string(), detail != 0)
+    });
     match frame {
         Some(bytes) => env.byte_array_from_slice(&bytes),
         None => Ok(JByteArray::null()),
@@ -80,7 +99,7 @@ fn playback<'local>(
 #[allow(deprecated)]
 const _: jni::NativeMethod = native_method! {
     java_type = "dev.lira.clean.NativeCore",
-    static extern fn start(context: JObject, path: JString, catalog: JString) -> JString,
+    static extern fn start(context: JObject, path: JString, catalog: JString, h264: int) -> JString,
 };
 #[allow(deprecated)]
 const _: jni::NativeMethod = native_method! {
@@ -106,6 +125,7 @@ fn start<'local>(
     context: JObject<'local>,
     path: JString<'local>,
     catalog: JString<'local>,
+    h264: i32,
 ) -> jni::errors::Result<JString<'local>> {
     let context = env.new_global_ref(context)?;
     let vm = env.get_java_vm()?;
@@ -131,7 +151,9 @@ fn start<'local>(
                         catalog: (!catalog.is_empty()).then_some(catalog),
                     },
                 ) {
-                    Ok(value) => {
+                    Ok(mut value) => {
+                        value.h264 = h264 & 1 != 0;
+                        value.svc = h264 & 2 != 0;
                         *core = Some(value);
                         json!({"ok":true})
                     }

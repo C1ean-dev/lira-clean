@@ -12,6 +12,8 @@ pub mod bootstrap;
 pub mod directory;
 #[cfg(feature = "native-media")]
 pub mod live;
+#[cfg(feature = "native-media")]
+mod live_datagram;
 pub(crate) mod port_mapping;
 pub mod routing;
 

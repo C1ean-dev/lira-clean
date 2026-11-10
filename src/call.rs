@@ -39,7 +39,14 @@ impl Description {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
     Join,
-    JoinNative,
+    JoinNative {
+        #[serde(default)]
+        h264: bool,
+        #[serde(default)]
+        interframe: bool,
+        #[serde(default)]
+        svc: bool,
+    },
     Sync {
         sharing: bool,
         #[serde(default)]
@@ -77,6 +84,12 @@ pub enum Event {
         screen_audio: bool,
         #[serde(default)]
         native: bool,
+        #[serde(default)]
+        h264: bool,
+        #[serde(default)]
+        interframe: bool,
+        #[serde(default)]
+        svc: bool,
     },
     Signal {
         session: String,
@@ -93,7 +106,22 @@ pub struct Participant {
     pub name: String,
     pub sharing: bool,
     pub screen_audio: bool,
+    pub h264: bool,
+    pub interframe: bool,
+    pub svc: bool,
     native: bool,
+}
+
+pub fn all_viewers_support_svc(viewers: &[Participant]) -> bool {
+    !viewers.is_empty() && viewers.iter().all(|viewer| viewer.svc)
+}
+
+pub fn all_viewers_support_h264(viewers: &[Participant]) -> bool {
+    !viewers.is_empty() && viewers.iter().all(|viewer| viewer.h264)
+}
+
+pub fn all_viewers_support_interframe(viewers: &[Participant]) -> bool {
+    !viewers.is_empty() && viewers.iter().all(|viewer| viewer.interframe)
 }
 
 #[derive(Serialize)]
@@ -116,6 +144,9 @@ struct Local {
     sharing: bool,
     screen_audio: bool,
     native: bool,
+    h264: bool,
+    interframe: bool,
+    svc: bool,
     seen: Instant,
     signals: VecDeque<Signal>,
     sequence: u64,
@@ -171,13 +202,28 @@ impl Call {
             return Err(Error::Invalid);
         }
 
-        if matches!(request.action, Action::Join | Action::JoinNative) {
-            let native = matches!(request.action, Action::JoinNative);
+        if matches!(request.action, Action::Join | Action::JoinNative { .. }) {
+            let native = matches!(request.action, Action::JoinNative { .. });
+            let h264 = matches!(request.action, Action::JoinNative { h264: true, .. });
+            let interframe = matches!(
+                request.action,
+                Action::JoinNative {
+                    h264: true,
+                    interframe: true,
+                    ..
+                }
+            );
+            let svc = matches!(request.action, Action::JoinNative { svc: true, .. });
             match &mut self.local {
                 Some(local) if local.session != request.session || local.native != native => {
                     return Err(Error::Taken);
                 }
-                Some(local) => local.seen = Instant::now(),
+                Some(local) => {
+                    local.h264 = h264;
+                    local.interframe = interframe;
+                    local.svc = svc;
+                    local.seen = Instant::now();
+                }
                 None => {
                     self.local = Some(Local {
                         session: request.session,
@@ -185,6 +231,9 @@ impl Call {
                         sharing: false,
                         screen_audio: false,
                         native,
+                        h264,
+                        interframe,
+                        svc,
                         seen: Instant::now(),
                         signals: VecDeque::new(),
                         sequence: 0,
@@ -207,6 +256,9 @@ impl Call {
                 sharing: false,
                 screen_audio: false,
                 native: local.native,
+                h264: local.h264,
+                interframe: local.interframe,
+                svc: local.svc,
             });
             if event.is_some() {
                 self.local = None;
@@ -257,7 +309,7 @@ impl Call {
                     }),
                 ))
             }
-            Action::Join | Action::JoinNative | Action::Leave => Err(Error::Invalid),
+            Action::Join | Action::JoinNative { .. } | Action::Leave => Err(Error::Invalid),
         }
     }
 
@@ -272,6 +324,9 @@ impl Call {
                 sharing,
                 screen_audio,
                 native,
+                h264,
+                interframe,
+                svc,
             } if valid_session(&session) => {
                 let known = self.remote.get(&author);
                 if !active {
@@ -301,6 +356,9 @@ impl Call {
                             sharing,
                             screen_audio: sharing && screen_audio,
                             native,
+                            h264: native && h264,
+                            interframe: native && h264 && interframe,
+                            svc: native && svc,
                         },
                         seen: Instant::now(),
                     },
@@ -349,6 +407,9 @@ impl Call {
             sharing: local.sharing,
             screen_audio: local.screen_audio,
             native: local.native,
+            h264: local.h264,
+            interframe: local.interframe,
+            svc: local.svc,
         })
     }
 
@@ -429,6 +490,73 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_viewer_requires_jpeg_until_they_leave() {
+        let local = PeerId::random();
+        let modern = PeerId::random();
+        let legacy = PeerId::random();
+        let session = "a".repeat(32);
+        let mut call = Call::internet();
+        assert!(
+            call.update(
+                "Ana",
+                request(
+                    &session,
+                    Action::JoinNative {
+                        h264: true,
+                        interframe: true,
+                        svc: true,
+                    }
+                )
+            )
+            .is_ok()
+        );
+        assert!(!all_viewers_support_h264(&call.view(0).peers));
+
+        let modern_presence = Event::Presence {
+            session: "b".repeat(32),
+            name: "Bia".into(),
+            active: true,
+            channel: GENERAL_CHANNEL.into(),
+            sharing: false,
+            screen_audio: false,
+            native: true,
+            h264: true,
+            interframe: true,
+            svc: true,
+        };
+        call.receive(&local, modern, modern_presence);
+        assert!(all_viewers_support_h264(&call.view(0).peers));
+        assert!(all_viewers_support_interframe(&call.view(0).peers));
+        assert!(all_viewers_support_svc(&call.view(0).peers));
+
+        let mut old = serde_json::json!({
+            "type":"presence", "session":"c".repeat(32), "name":"Cris", "active":true,
+            "channel":GENERAL_CHANNEL, "sharing":false, "native":true
+        });
+        let Ok(event) = serde_json::from_value(old.clone()) else {
+            panic!("legacy presence")
+        };
+        call.receive(&local, legacy, event);
+        assert!(!all_viewers_support_h264(&call.view(0).peers));
+        assert!(!all_viewers_support_interframe(&call.view(0).peers));
+        assert!(!all_viewers_support_svc(&call.view(0).peers));
+        old["h264"] = serde_json::Value::Bool(true);
+        let Ok(event) = serde_json::from_value(old.clone()) else {
+            panic!("intra-only presence")
+        };
+        call.receive(&local, legacy, event);
+        assert!(all_viewers_support_h264(&call.view(0).peers));
+        assert!(!all_viewers_support_interframe(&call.view(0).peers));
+        assert!(!all_viewers_support_svc(&call.view(0).peers));
+        old["active"] = serde_json::Value::Bool(false);
+        let Ok(event) = serde_json::from_value(old) else {
+            panic!("legacy leave")
+        };
+        call.receive(&local, legacy, event);
+        assert!(all_viewers_support_h264(&call.view(0).peers));
+    }
+
+    #[test]
     fn routes_signals_to_the_intended_session_and_rejects_stale_tabs() {
         let a = "a".repeat(32);
         let b = "b".repeat(32);
@@ -452,6 +580,9 @@ mod tests {
                 sharing: false,
                 screen_audio: false,
                 native: false,
+                h264: false,
+                interframe: false,
+                svc: false,
             }
         ));
         let roster = call.roster(&local.to_string(), "Ana");

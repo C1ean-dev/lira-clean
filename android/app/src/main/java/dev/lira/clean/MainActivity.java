@@ -7,7 +7,6 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
-import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -97,7 +96,8 @@ public final class MainActivity extends Activity {
         network.execute(() -> {
             try {
                 JSONObject result = new JSONObject(NativeCore.start(getApplicationContext(),
-                        new File(getFilesDir(), "profile").getAbsolutePath(), fixture == null ? "" : fixture));
+                        new File(getFilesDir(), "profile").getAbsolutePath(), fixture == null ? "" : fixture,
+                        AvcDecoder.supported() ? 1 : 0));
                 main.post(() -> {
                     if (isDestroyed()) return;
                     starting = false;
@@ -153,7 +153,7 @@ public final class MainActivity extends Activity {
         if (selected == null || selected.isEmpty()) return false;
         group = selected; channel = "geral"; return true;
     }
-    @Override protected void onDestroy() { frames.shutdownNow(); network.shutdown(); super.onDestroy(); }
+    @Override protected void onDestroy() { frames.shutdown(); network.shutdown(); super.onDestroy(); }
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putString("group", group);
         out.putString("channel", channel);
@@ -443,7 +443,7 @@ public final class MainActivity extends Activity {
         iconButton(bar, LiraStyle.Icon.PEOPLE, "Participantes", this::showParticipants);
         shell.addView(bar, new LinearLayout.LayoutParams(-1, -2));
         divider(shell);
-        liveScreens = new LiveScreens(this, style, shell);
+        liveScreens = new LiveScreens(this, style, shell, frames);
 
         messageScroll = new ScrollView(this); messageScroll.setFillViewport(true);
         history = column(); history.setPadding(dp(16), dp(14), dp(16), dp(12));
@@ -795,18 +795,19 @@ public final class MainActivity extends Activity {
         LiveScreens target = liveScreens;
         if (!active || target == null || loadingFrame) return;
         String id = target.selected();
+        int detail = target.detail();
         if (id == null) return;
         long requestedGeneration = target.generation();
         loadingFrame = true;
         frames.execute(() -> {
-            Bitmap bitmap = LiveScreens.decode(NativeCore.picture(id));
+            LiveScreens.Frame frame = target.decode(NativeCore.picture(id, detail), id);
             main.post(() -> {
                 loadingFrame = false;
-                if (bitmap != null) {
-                    if (active && liveScreens == target) target.show(bitmap, requestedGeneration);
-                    else bitmap.recycle();
+                if (frame != null) {
+                    if (active && liveScreens == target) target.show(frame, requestedGeneration);
+                    else frame.bitmap().recycle();
                 }
-                if (active && liveScreens != null) main.postDelayed(pollFrame, 80);
+                if (active && liveScreens != null) main.postDelayed(pollFrame, 32);
             });
         });
     }

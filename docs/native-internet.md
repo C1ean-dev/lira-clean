@@ -36,15 +36,78 @@ verificação SHA-256 e retomada do arquivo parcial durante a reconexão. A vers
 antiga do protocolo não permite baixar anexos de grupos de internet.
 
 Microfone e som da tela usam Opus a 48 kHz, em trilhas separadas. O receptor
-seleciona até oito microfones por atividade. A tela mantém JPEG com descarte de
-quadros e orçamento de vídeo. A live usa uma árvore com até três filhos por
-encaminhador. Marque **Ajudar a distribuir a live (usa upload)** para autorizar o
-uso do seu upload; nós públicos com a função `media` também podem encaminhar.
-Sem capacidade de encaminhamento, o espectador aguarda. O áudio da tela tem
-trilha própria, independente do microfone e do vídeo.
-Os microfones usam streams autenticados separados entre os participantes; cada
-receptor sinaliza quais vozes deseja receber. A árvore distribui vídeo e áudio
-da tela, preservando a seleção dinâmica de voz.
+seleciona até oito microfones por atividade. A tela tem descarte de quadros e
+orçamento de vídeo. Áudio da tela e vídeo usam a mesma árvore, com até
+três filhos por nó da transmissão. Cada filho ocupa uma vaga, mesmo quando
+recebe as duas trilhas. As trilhas mantêm streams separados. O vídeo orienta a
+troca de rota e o áudio segue a nova rota quando está ativo.
+
+O Windows pode codificar H.264 High por hardware quando encontra `ffmpeg.exe`
+no PATH, um encoder de GPU responde e todos os espectadores anunciam suporte.
+A origem tenta AMF, NVENC, Quick Sync e Media Foundation em modo de hardware.
+O Android anuncia suporte quando encontra um decoder MediaCodec High
+compatível. A origem volta para JPEG se entrar um espectador sem suporte ou se
+o encoder de hardware não funcionar. O painel **i** mostra o codec do quadro
+decodificado. O FFmpeg é uma dependência opcional do Windows e o instalador
+continua podendo ser usado em modo JPEG sem ele.
+
+Nas lives pela internet, o Windows pode enviar quadros H.264 dependentes quando
+todos os espectadores anunciam suporte ao formato interquadro. O app mantém
+H.264 com imagens independentes para clientes que anunciam apenas H.264. O
+receptor entrega os quadros dependentes em ordem. Ao detectar uma lacuna ou
+trocar de rota, descarta os dependentes até chegar um novo IDR com os parâmetros
+do codec. O pedido autenticado chega à origem pelo controle da live, com limite
+de frequência. A origem reinicia o encoder ativo para produzir o IDR sem
+alterar as conexões da árvore. Também envia IDRs periódicos. [RFC 6184](https://www.rfc-editor.org/rfc/rfc6184.html)
+
+Quando todos anunciam suporte e a origem Windows tem o encoder `libvpx-vp9`
+do FFmpeg, a live pela internet negocia VP9 SVC temporal L1T2. Um único encoder
+produz a base e a camada adicional. A base usa a trilha 3; os quadros adicionais
+usam a trilha 4. O retransmissor repassa os bytes comprimidos, cifrados e
+assinados da origem. Abre a trilha 4 somente quando um consumidor local ou
+um filho a solicita e a fecha ao perder o último consumidor, preservando as
+conexões da base e do áudio e o limite de três filhos por nó.
+
+No Android, tocar na imagem amplia a visualização e solicita ambas as camadas;
+recolher a imagem retorna à base. No Windows, o espaço disponível da visualização
+seleciona a camada adicional a partir de 480 pontos. A demanda expira após um
+segundo sem atualização da interface. O painel informa camadas adicionais
+realmente recebidas nos últimos 700 ms. Perder uma camada adicional não pede
+quadro-chave; perder uma base bloqueia dependentes até a recuperação. As trilhas
+são ordenadas pelo instante de captura antes de entrar no decoder.
+
+Este modo VP9 usa CPU. O encoder AMF disponível não expõe camadas temporais
+pela interface FFmpeg; não se descarta um quadro H.264 dependente para simular
+SVC. Clientes sem VP9 continuam negociando H.264 High na GPU ou JPEG.
+A configuração VP9 usa `error-resilient=1`, sem quadros alternativos ou atraso
+de lookahead. Um teste do encoder compara os pixels da base com e sem toda a
+camada adicional. [FFmpeg libvpx](https://www.ffmpeg.org/ffmpeg-codecs.html#libvpx)
+
+A live tenta abrir um DataChannel WebRTC em cada trecho da árvore, com
+`ordered: false` e `maxRetransmits: 0`. A oferta e a resposta passam pelo stream
+libp2p autenticado e a admissão usa o mesmo bilhete assinado da transmissão.
+Cada mensagem leva até 16 KiB do pacote cifrado da origem. A remontagem tem
+limites de memória e uma janela de 60 ms para reordenar fragmentos e descartar
+pacotes incompletos. Retransmissores encaminham os bytes comprimidos, cifrados
+e assinados pela origem.
+
+O ICE usa os candidatos das interfaces locais. Se o UDP não estabelecer a
+conexão ou deixar de funcionar, o receptor tenta continuar por stream com o
+mesmo pai. A instalação atual não configura serviços STUN ou TURN externos.
+O painel **i** informa o transporte dos quadros recebidos. [W3C WebRTC](https://www.w3.org/TR/webrtc/#dom-rtcdatachannelinit)
+
+Em clientes atualizados, o áudio da tela e o vídeo usam marcas de captura do
+mesmo relógio monotônico. A reprodução pela internet parte de um buffer de
+160 ms, corrige a deriva gradualmente e reinicia a fila quando o vídeo perde
+a rota. A fila de vídeo admite até 64 quadros e 2 MiB, para não descartar
+continuamente imagens antes do horário previsto quando a trilha de áudio abre
+com um pacote atrasado. O painel **i** indica quando o relógio comum está ativo. Clientes e
+pacotes antigos continuam usando a reprodução anterior.
+
+Marque **Ajudar a distribuir a live (usa upload)** para autorizar o uso do seu
+upload. Nós públicos com a função `media` também podem encaminhar. Sem uma vaga
+na árvore, o espectador aguarda. Os microfones usam streams autenticados entre
+os participantes e cada receptor sinaliza quais vozes deseja receber.
 
 ## Entrada pelo criador ou por outro participante
 
@@ -275,7 +338,10 @@ Na raiz, `testar-lira-nativo.bat -InternetOnly` executa o fluxo da interface com
 dois relays locais e sem mover o mouse. Inclui convite inválido, chat, anexo,
 queda de relay, retomada de 100 MiB com SHA-256, voz, tela com áudio e restauração
 do grupo. As instâncias usam `--mute-audio`, e as trilhas são medidas antes da
-saída física. `testar-lira-nativo.bat` mantém a suíte local. O modo `-UseMouse`
+saída física. `testar-lira-nativo.bat` mantém a suíte local. Com FFmpeg no PATH,
+`testar-lira-nativo.bat -ScalableVideo` exige VP9 SVC e a camada adicional no
+painel, e `testar-lira-nativo.bat -InternetOnly -HardwareVideo` exige H.264 High.
+As fixtures normais mantêm JPEG para exercitar a compatibilidade. O modo `-UseMouse`
 inclui operações reais de ponteiro e deve ser escolhido explicitamente.
 O cenário de retomada limita a taxa dos processos de teste com
 `--fixture-file-rate 8388608` para interromper uma transferência em andamento;

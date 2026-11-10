@@ -1,7 +1,9 @@
-﻿param([string]$Executable, [switch]$CursorOnly, [switch]$UseMouse, [switch]$InternetOnly, [switch]$InternetAudioOnly, [switch]$ContextOnly, [switch]$ReportsOnly)
+﻿param([string]$Executable, [switch]$CursorOnly, [switch]$UseMouse, [switch]$InternetOnly, [switch]$InternetAudioOnly, [switch]$ContextOnly, [switch]$ReportsOnly, [switch]$HardwareVideo, [switch]$ScalableVideo)
 
 $ErrorActionPreference = 'Stop'
 if ($InternetAudioOnly) { $InternetOnly = $true }
+if ($HardwareVideo) { $env:LIRA_TEST_H264 = '1' }
+if ($ScalableVideo) { $env:LIRA_TEST_SVC = '1'; $InternetOnly = $true }
 # npm can inherit the module path of a different PowerShell installation.
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility')
 $root = Split-Path -Parent $PSScriptRoot
@@ -596,14 +598,17 @@ function Assert-NativeCaptureStarted([string]$Window) {
 }
 
 function Assert-ReceivedVideoRates([string]$Window) {
+    $codec = if ($ScalableVideo) { 'VP9 SVC' } elseif ($HardwareVideo) { 'H\.264 High' } else { 'JPEG' }
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
         $rootWindow = Find-Named $desktop $children $Window
         if ($rootWindow) {
             $measured = $rootWindow.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
-                Where-Object { $_.Current.Name -match '^JPEG · [1-9][0-9]* × [1-9][0-9]* · [1-9][0-9]* FPS · [1-9][0-9]* kbps recebidos$' } |
+                Where-Object { $_.Current.Name -match "^$codec · [1-9][0-9]* × [1-9][0-9]* · [1-9][0-9]* FPS · [1-9][0-9]* kbps recebidos$" } |
                 Select-Object -First 1
-            if ($measured) { return }
+            if ($measured) {
+                if (!$ScalableVideo -or (Find-Named $rootWindow $descendants 'Camadas temporais: base + adicional')) { return }
+            }
         }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -685,17 +690,31 @@ function Test-InternetSession {
         Click-Control $mika 'Silenciar microfone'
         $null = Wait-InternetControl $nara 'Microfone de Mika silenciado'
         if (!$InternetAudioOnly) {
-            Click-Control $mika 'Compartilhar tela'
-            Click-Control $mika 'Atualizar janelas'
-            Click-Control $mika 'Janelas'
-            Click-Control $mika 'Fonte nativa de teste'
-            $null = Wait-Control $mika 'Prévia da fonte pronta'
-            Click-Control $mika 'Compartilhar áudio da fonte'
-            Click-Control $mika 'Iniciar compartilhamento'
-            Assert-NativeCaptureStarted $mika
-            $null = Wait-InternetControl $nara 'Tela de Mika'
-            $null = Wait-InternetControl $nara 'Som da janela recebido'
-            Click-Control $mika 'Parar compartilhamento'
+            foreach ($withAudio in @($false, $true)) {
+                Click-Control $mika 'Compartilhar tela'
+                Click-Control $mika 'Atualizar janelas'
+                Click-Control $mika 'Janelas'
+                Click-Control $mika 'Fonte nativa de teste'
+                $null = Wait-Control $mika 'Prévia da fonte pronta'
+                if ($withAudio) { Click-Control $mika 'Compartilhar áudio da fonte' }
+                Click-Control $mika 'Iniciar compartilhamento'
+                Assert-NativeCaptureStarted $mika
+                $null = Wait-InternetControl $nara 'Tela de Mika'
+                Click-Control $nara 'i'
+                if ($withAudio) {
+                    $null = Wait-InternetControl $nara 'Som da janela recebido'
+                    $null = Wait-Control $nara 'Relógio comum de áudio e vídeo'
+                } else {
+                    # Outlast the idle deadline on the unused audio track.
+                    Start-Sleep -Seconds 6
+                    Wait-Absent $nara 'Som da janela recebido'
+                    Wait-Absent $nara 'Relógio comum de áudio e vídeo'
+                    Wait-Absent $nara 'Reconectando à transmissão'
+                }
+                Assert-ReceivedVideoRates $nara
+                Click-Control $mika 'Parar compartilhamento'
+                Wait-Absent $nara 'Tela de Mika'
+            }
         }
         Close-Prototype $script:app
         $script:app = Start-Process -FilePath $Executable -ArgumentList ($network + @('--nome', 'Mika', '--dados', ('"{0}"' -f (Join-Path $data 'mika')))) -PassThru

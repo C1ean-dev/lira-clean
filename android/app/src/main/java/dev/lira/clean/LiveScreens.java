@@ -13,22 +13,31 @@ import android.widget.TextView;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Receiver for the native JPEG screen track. Decode happens on the activity's worker. */
+/** Receives the native screen track. Decode happens on the activity's worker. */
 final class LiveScreens {
+    record Frame(Bitmap bitmap, String codec) {}
+
     private final Activity activity;
     private final LinearLayout root;
     private final TextView title, waiting, stats;
     private final ImageView image;
+    private final Executor frames;
+    private final AvcDecoder avc = new AvcDecoder();
+    private String codec = "JPEG";
+    private boolean expanded;
+    private final FrameLayout video;
     private final Map<String, JSONObject> sources = new LinkedHashMap<>();
     private String selected;
     private int width, height;
     private long generation;
 
-    LiveScreens(Activity activity, LiraStyle style, LinearLayout parent) {
+    LiveScreens(Activity activity, LiraStyle style, LinearLayout parent, Executor frames) {
         this.activity = activity;
+        this.frames = frames;
         root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -42,12 +51,18 @@ final class LiveScreens {
         root.addView(title);
         title.setOnClickListener(view -> chooseScreen());
 
-        FrameLayout video = new FrameLayout(activity);
+        video = new FrameLayout(activity);
         video.setBackground(style.fill(activity, LiraStyle.GROUND, 12));
         video.setClipToOutline(true);
         root.addView(video, new LinearLayout.LayoutParams(-1, dp(164)));
         image = new ImageView(activity);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setTooltipText("Ampliar ou recolher transmissão");
+        image.setOnClickListener(view -> {
+            expanded = !expanded;
+            video.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(expanded ? 320 : 164)));
+            updateStats();
+        });
         video.addView(image, new FrameLayout.LayoutParams(-1, -1));
         waiting = new TextView(activity);
         style.text(waiting, false);
@@ -78,6 +93,7 @@ final class LiveScreens {
     }
 
     String selected() { return selected; }
+    int detail() { return expanded ? 1 : 0; }
     long generation() { return generation; }
 
     void render(JSONArray peers) {
@@ -118,6 +134,10 @@ final class LiveScreens {
 
     private void clearFrame() {
         generation++;
+        frames.execute(avc::close);
+        codec = "JPEG";
+        expanded = false;
+        video.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(164)));
         width = height = 0;
         image.setImageDrawable(null);
         image.setContentDescription(null);
@@ -126,7 +146,8 @@ final class LiveScreens {
         stats.setVisibility(View.GONE);
     }
 
-    void show(Bitmap bitmap, long requestedGeneration) {
+    void show(Frame frame, long requestedGeneration) {
+        Bitmap bitmap = frame.bitmap();
         // A decode may finish after stopping, switching source or leaving this
         // view, including a stop/start from the same peer. Never revive it.
         if (selected == null || requestedGeneration != generation) {
@@ -135,6 +156,7 @@ final class LiveScreens {
         }
         width = bitmap.getWidth();
         height = bitmap.getHeight();
+        codec = frame.codec();
         image.setImageBitmap(bitmap);
         image.setContentDescription("Imagem da tela compartilhada");
         waiting.setVisibility(View.GONE);
@@ -145,14 +167,30 @@ final class LiveScreens {
         JSONObject peer = sources.get(selected);
         if (peer == null || stats.getVisibility() != View.VISIBLE) return;
         String resolution = width == 0 ? "Aguardando imagem" : width + " × " + height;
-        stats.setText(String.format(Locale.getDefault(), "JPEG · %s · %d FPS · %d kbps\n%s%s",
-                resolution, peer.optInt("fps"), peer.optInt("kbps"),
+        stats.setText(String.format(Locale.getDefault(), "%s · %s · %d FPS · %d kbps\n%s%s%s%s\n%s",
+                codec, resolution, peer.optInt("fps"), peer.optInt("kbps"),
                 peer.optBoolean("reconnecting") ? "Reconectando à transmissão" :
                         peer.optBoolean("connected") ? "Chamada conectada" : "Reconectando à chamada",
-                peer.optDouble("screen_level") > 0.02 ? " · Som da tela recebido" : ""));
+                peer.optDouble("screen_level") > 0.02 ? " · Som da tela recebido" : "",
+                width > 0 && peer.optBoolean("common_clock") ? "\nRelógio comum de áudio e vídeo" : "",
+                peer.optBoolean("waiting_keyframe") ? "\nAguardando quadro-chave" : "",
+                (peer.optBoolean("data_channel") ? "DataChannel · sem retransmissão" : "Stream de compatibilidade")
+                    + ("VP9 SVC".equals(codec) ? (peer.optBoolean("enhancement") ? "\nCamadas temporais: base + adicional" : "\nCamadas temporais: base") : "")));
     }
 
-    static Bitmap decode(byte[] jpeg) {
+    Frame decode(byte[] bytes, String source) {
+        if (AvcDecoder.isAvc(bytes) || AvcDecoder.isSvc(bytes)) {
+            Bitmap bitmap = avc.decode(bytes);
+            if (avc.needsKeyframe()) NativeCore.keyframe(source);
+            return bitmap == null ? null : new Frame(bitmap, AvcDecoder.isSvc(bytes) ? "VP9 SVC" : "H.264 High");
+        }
+        if (bytes == null) return null;
+        avc.close();
+        Bitmap bitmap = decodeJpeg(bytes);
+        return bitmap == null ? null : new Frame(bitmap, "JPEG");
+    }
+
+    private static Bitmap decodeJpeg(byte[] jpeg) {
         if (jpeg == null || jpeg.length == 0 || jpeg.length > 640 * 480 * 3) return null;
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;

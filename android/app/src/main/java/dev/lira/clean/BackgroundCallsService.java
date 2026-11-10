@@ -93,7 +93,9 @@ public final class BackgroundCallsService extends Service {
         if (!running) return;
         try {
             String fixture = fixtureCatalog(this, null);
-            JSONObject started = new JSONObject(NativeCore.start(getApplicationContext(), new File(getFilesDir(), "profile").getAbsolutePath(), fixture));
+            JSONObject started = new JSONObject(NativeCore.start(getApplicationContext(),
+                    new File(getFilesDir(), "profile").getAbsolutePath(), fixture,
+                    AvcDecoder.capabilities()));
             if (!started.optBoolean("ok")) return;
             JSONObject result = new JSONObject(NativeCore.request("{\"action\":\"call_alerts\"}"));
             if (!result.optBoolean("ok")) return;
