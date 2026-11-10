@@ -1,31 +1,56 @@
-param([Parameter(Mandatory=$true)][string]$Repository,[Parameter(Mandatory=$true)][string]$Sandbox)
+param([Parameter(Mandatory=$true)][string]$Repository,[Parameter(Mandatory=$true)][string]$Sandbox,
+    [switch]$PrepareOnly,[string]$ScenarioList,[string]$ResultPath)
 $ErrorActionPreference='Stop'
 . (Join-Path $Repository 'scripts/release-local-core.ps1')
 $results=@()
-function Put([string]$Path,[string]$Value){$null=New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force;[IO.File]::WriteAllText($Path,$Value,[Text.UTF8Encoding]::new($false))}
-foreach($scenario in @('success','test-failure','windows-ui-failure','android-ui-failure','source-change','corrupt-apk','corrupt-installer','build-only','secret')){
-    $root=Join-Path $Sandbox $scenario
-    $null=New-Item -ItemType Directory -Path $root -Force
-    Push-Location -LiteralPath $root
-    try {
-        Put (Join-Path $root '.gitignore') "/target/`n/dist/`n/android/app/build/`n"
-        foreach($path in @('README.md','Cargo.toml','android/rust/Cargo.toml','src/native-prototype/Cargo.toml','src/native-prototype/installer.nsi','src/native-prototype/assets/spelling/pt-BR/license','desktop/lira.ico','ui/assets/Martian-OFL.txt','ui/assets/Pixelify-OFL.txt','tests/sample.test.mjs')){Put (Join-Path $root $path) 'fixture'}
-        foreach($path in @('scripts/local-release.mjs','scripts/release-policy.mjs')){$destination=Join-Path $root $path;$null=New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force;Copy-Item -LiteralPath (Join-Path $Repository $path) -Destination $destination}
-        & git init -q
+function Put([string]$Path,[string]$Value){$null=[IO.Directory]::CreateDirectory((Split-Path -Parent $Path));[IO.File]::WriteAllText($Path,$Value,[Text.UTF8Encoding]::new($false))}
+$allScenarios=@('success','test-failure','windows-ui-failure','android-ui-failure','source-change','corrupt-apk','corrupt-installer','build-only','secret')
+$scenarios=if($ScenarioList){@($ScenarioList.Split(','))}else{$allScenarios}
+foreach($scenario in $scenarios){if($scenario -notin $allScenarios){throw "Cenario desconhecido: $scenario"}}
+$template=Join-Path $Sandbox 'source-template'
+$remoteTemplate=Join-Path $Sandbox 'remote-template.git'
+$initialPath=Join-Path $Sandbox 'initial-head.txt'
+if(!(Test-Path -LiteralPath $initialPath)){
+    $null=[IO.Directory]::CreateDirectory($template)
+    $emptyTemplate=Join-Path $Sandbox 'empty-git-template'
+    $null=[IO.Directory]::CreateDirectory($emptyTemplate)
+    Push-Location -LiteralPath $template
+    try{
+        Put (Join-Path $template '.gitignore') "/target/`n/dist/`n/android/app/build/`n"
+        foreach($path in @('README.md','Cargo.toml','android/rust/Cargo.toml','src/native-prototype/Cargo.toml','src/native-prototype/installer.nsi','src/native-prototype/assets/spelling/pt-BR/license','desktop/lira.ico','ui/assets/Martian-OFL.txt','ui/assets/Pixelify-OFL.txt','tests/sample.test.mjs')){Put (Join-Path $template $path) 'fixture'}
+        foreach($path in @('scripts/local-release.mjs','scripts/release-policy.mjs')){Put (Join-Path $template $path) ([IO.File]::ReadAllText((Join-Path $Repository $path)))}
+        & git init -q "--template=$emptyTemplate"
         & git config commit.gpgsign false
         & git add -- .
         & git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm initial
         if($LASTEXITCODE -ne 0){throw 'Falha ao criar repositorio temporario.'}
         $initial=(& git rev-parse HEAD) -join ''
-        $remote=Join-Path $Sandbox "$scenario-remote.git"
-        & git init --bare -q $remote
-        & git remote add origin $remote
-        if($LASTEXITCODE -ne 0){throw 'Falha ao configurar remoto temporario.'}
+        & git init --bare -q "--template=$emptyTemplate" $remoteTemplate
+        if($LASTEXITCODE -ne 0){throw 'Falha ao criar remoto temporario.'}
+        Put $initialPath $initial
+    }finally{Pop-Location}
+}
+if($PrepareOnly){return}
+$initial=[IO.File]::ReadAllText($initialPath)
+$nodePath=(Get-Command node.exe).Source
+Write-Output 'LIRA_RELEASE_FIXTURE_READY'
+foreach($scenario in $scenarios){
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $root=Join-Path $Sandbox $scenario
+    # Copy the tiny Git fixtures, including hidden files, with separate mutable
+    # indexes/objects/remotes for every scenario. Never share Git worktrees.
+    Copy-Item -LiteralPath $template -Destination $root -Recurse -Force
+    $remote=Join-Path $Sandbox "$scenario-remote.git"
+    Copy-Item -LiteralPath $remoteTemplate -Destination $remote -Recurse -Force
+    $config=Join-Path $root '.git/config'
+    [IO.File]::AppendAllText($config,("`n[remote `"origin`"]`n`turl = `"{0}`"`n" -f $remote.Replace('\','/')),[Text.UTF8Encoding]::new($false))
+    Push-Location -LiteralPath $root
+    try {
         Put (Join-Path $root 'README.md') 'new release'
         Put (Join-Path $root 'scripts/new-source.mjs') 'export {}'
         Put (Join-Path $root 'avatar.png') 'personal file must stay untracked'
         if($scenario -eq 'secret'){Put (Join-Path $root 'scripts/private.pem') 'secret fixture'}
-        $plan=@{Root=$root;RunId='fixture';Version='1.2.3';Code=1002003;Repository='fixture/repo';Branch='main';Author='Fixture';Email='fixture@example.invalid';Cargo='fake-cargo';Node=(Get-Command node.exe).Source;Gh='fake-gh';Gradle='fake-gradle';Nsis='fake-nsis';ApkSigner='fake-signer';ZipAlign='fake-align';HostTarget=(Join-Path $root 'target/host');WindowsTarget=(Join-Path $root 'target/windows');AndroidTarget=(Join-Path $root 'target/android')}
+        $plan=@{Root=$root;RunId='fixture';Version='1.2.3';Code=1002003;Repository='fixture/repo';Branch='main';Author='Fixture';Email='fixture@example.invalid';Cargo='fake-cargo';Node=$nodePath;Gh='fake-gh';Gradle='fake-gradle';Nsis='fake-nsis';ApkSigner='fake-signer';ZipAlign='fake-align';HostTarget=(Join-Path $root 'target/host');WindowsTarget=(Join-Path $root 'target/windows');AndroidTarget=(Join-Path $root 'target/android')}
         $output=Join-Path $root 'dist/releases/1.2.3/fixture'
         $installer='Lira-Clean-Nativo-Windows-x64-Setup.exe'
         $apk='Lira-Clean-Android-ARM64-preview.apk'
@@ -99,8 +124,9 @@ foreach($scenario in @('success','test-failure','windows-ui-failure','android-ui
             if(($releaseSteps -join '|') -cne 'DraftRelease|DownloadDraft|VerifyDownload|PublishRelease'){throw 'A release precisa ser criada e verificada uma vez antes de publicar.'}
             $journeys=@($script:calls | Where-Object {$_ -like 'WindowsUI:*'})
             if($journeys.Count -ne 8 -or !$script:calls.Contains('AndroidUI') -or $script:calls.IndexOf('AndroidUI') -gt $script:calls.IndexOf('PushSources')){throw 'Publicacao sem todos os testes de interface.'}
-            if(((& git rev-parse HEAD) -join '') -eq $initial){throw 'Automatic source commit missing.'}
-            if(((& git "--git-dir=$remote" rev-parse refs/heads/main) -join '') -ne ((& git rev-parse HEAD) -join '')){throw 'O push nao enviou o commit testado.'}
+            $finalHead=(& git rev-parse HEAD) -join ''
+            if($finalHead -eq $initial){throw 'Automatic source commit missing.'}
+            if(((& git "--git-dir=$remote" rev-parse refs/heads/main) -join '') -ne $finalHead){throw 'O push nao enviou o commit testado.'}
             if(((& git "--git-dir=$remote" tag --list) -join '|') -cne 'v1.2.3'){throw 'O push precisa criar uma unica tag de release.'}
             if(((& git ls-files scripts/new-source.mjs) -join '') -ne 'scripts/new-source.mjs'){throw 'New source file missing from commit.'}
         } elseif($scenario -eq 'build-only'){
@@ -113,8 +139,9 @@ foreach($scenario in @('success','test-failure','windows-ui-failure','android-ui
             if($scenario -like 'corrupt-*' -and (!$script:calls.Contains('VerifyDownload') -or $failure -notmatch '^VerifyDownload falhou')){throw "Falha esperada ao verificar download: $failure"}
         }
         if(((& git ls-files avatar.png) -join '') -ne ''){throw 'Personal untracked avatar was committed.'}
-        $results+=@{scenario=$scenario;passed=$true}
+        $results+=@{scenario=$scenario;passed=$true;durationMs=[Math]::Round($timer.Elapsed.TotalMilliseconds)}
     } finally {Pop-Location}
 }
-$results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Sandbox 'results.json') -Encoding utf8
+if(!$ResultPath){$ResultPath=Join-Path $Sandbox 'results.json'}
+ConvertTo-Json -InputObject @($results) | Set-Content -LiteralPath $ResultPath -Encoding utf8
 Write-Output 'Publicacao local E2E: sucesso, falhas, integridade, concorrencia e arquivos pessoais passaram.'

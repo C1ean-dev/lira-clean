@@ -6,12 +6,12 @@ function Write-FixtureFile([string]$Path,[string]$Value='fixture'){
     if(![IO.Path]::GetFullPath($Path).StartsWith($env:LIRA_FIXTURE_ROOT+'\',[StringComparison]::OrdinalIgnoreCase)){
         throw 'Caminho fora do diretorio de teste.'
     }
-    $null=New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
+    $null=[IO.Directory]::CreateDirectory((Split-Path -Parent $Path))
     [IO.File]::WriteAllText($Path,$Value,[Text.Encoding]::ASCII)
 }
 
 function Record-FixtureStep([string]$Name){
-    Add-Content -LiteralPath (Join-Path $env:LIRA_FIXTURE_ROOT 'steps.txt') -Value $Name -Encoding Ascii
+    [IO.File]::AppendAllText((Join-Path $env:LIRA_FIXTURE_ROOT 'steps.txt'),$Name+[Environment]::NewLine,[Text.Encoding]::ASCII)
 }
 
 function Save-ReleaseDownload([string]$Uri,[string]$Path){

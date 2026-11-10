@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, copyFileSync, existsSync} from 'node:fs'
 import {join, resolve, dirname} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {spawnSync} from 'node:child_process'
+import {spawn, spawnSync} from 'node:child_process'
+import {availableParallelism} from 'node:os'
 import {apk, installer, versionPlan, verifyArtifacts} from '../scripts/local-release.mjs'
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..')
@@ -40,13 +41,44 @@ test('release verification requires both packages and their shared checksums',()
   assert.throws(()=>verifyArtifacts(directory),/Checksum/)
 })
 
-test('one-click CLI builds, tests and publishes only verified sources and artifacts', {skip:process.platform!=='win32'},()=>{
+test('one-click CLI builds, tests and publishes only verified sources and artifacts', {skip:process.platform!=='win32'},async t=>{
   const directory=mkdtempSync(join(target,'release-cli with spaces-'))
-  const result=spawnSync('powershell.exe',['-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',join(root,'tests/local-release.e2e.ps1'),'-Repository',root,'-Sandbox',directory],{encoding:'utf8',windowsHide:true,timeout:120000,maxBuffer:4*1024*1024})
-  assert.equal(result.status,0,`${result.stdout}\n${result.stderr}`)
-  const scenarios=JSON.parse(readFileSync(join(directory,'results.json'),'utf8').replace(/^\uFEFF/,''))
-  assert.deepEqual(scenarios.map(item=>item.scenario),['success','test-failure','windows-ui-failure','android-ui-failure','source-change','corrupt-apk','corrupt-installer','build-only','secret'])
+  const args=['-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',join(root,'tests/local-release.e2e.ps1'),'-Repository',root,'-Sandbox',directory]
+  const run=(extra,onReady)=>new Promise((resolve,reject)=>{
+    const child=spawn('powershell.exe',[...args,...extra],{windowsHide:true,timeout:120000})
+    let output=''
+    for(const stream of [child.stdout,child.stderr]){
+      stream.setEncoding('utf8')
+      stream.on('data',data=>{
+        output=(output+data).slice(-4*1024*1024)
+        if(onReady && output.includes('LIRA_RELEASE_FIXTURE_READY')){onReady();onReady=null}
+      })
+    }
+    child.once('error',reject)
+    child.once('close',(code,signal)=>code===0 ? resolve() : reject(new Error(`Fixture exited ${code ?? signal}:\n${output}`)))
+  })
+  const expected=['success','test-failure','windows-ui-failure','android-ui-failure','source-change','corrupt-apk','corrupt-installer','build-only','secret']
+  // The first worker also prepares the seed; give it only the success case.
+  const batches=[['success'],['corrupt-apk','windows-ui-failure'],['corrupt-installer','android-ui-failure'],['source-change','build-only','test-failure','secret']]
+  const workers=Array.from({length:Math.min(batches.length,availableParallelism())},()=>[])
+  batches.forEach((batch,index)=>workers[index%workers.length].push(...batch))
+  // Separate processes isolate the pipeline's environment variables, current
+  // directories, Git repositories and mock state. Await every failure as well.
+  const workerArgs=index=>['-ScenarioList',workers[index].join(','),'-ResultPath',join(directory,`results-${index}.json`)]
+  let signalReady
+  const ready=new Promise(resolve=>{signalReady=resolve})
+  // The first worker prepares the shared seed and continues its own scenarios.
+  // Avoid an extra PowerShell startup devoted only to preparing fixtures.
+  const first=run(workerArgs(0),signalReady)
+  await Promise.race([ready,first.then(()=>{throw new Error('Fixture exited before declaring its seed ready')})])
+  const completed=await Promise.allSettled([first,...workers.slice(1).map((_,index)=>run(workerArgs(index+1)))])
+  assert.ok(completed.every(result=>result.status==='fulfilled'),completed.filter(result=>result.status==='rejected').map(result=>result.reason.stack).join('\n'))
+  const scenarios=workers.flatMap((_,index)=>JSON.parse(readFileSync(join(directory,`results-${index}.json`),'utf8').replace(/^\uFEFF/,'')))
+    .sort((left,right)=>expected.indexOf(left.scenario)-expected.indexOf(right.scenario))
+  assert.deepEqual(scenarios.map(item=>item.scenario),expected)
   assert.ok(scenarios.every(item=>item.passed))
+  writeFileSync(join(directory,'results.json'),JSON.stringify(scenarios,null,2))
+  t.diagnostic(`${expected.length} scenarios; ${workers.length} isolated workers; slowest scenario ${Math.max(...scenarios.map(item=>item.durationMs))} ms`)
 })
 
 test('Publicar Atualizacao installs missing tools and reuses them on the next run', {skip:process.platform!=='win32'},()=>{
