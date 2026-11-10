@@ -8,6 +8,7 @@ param(
     [Parameter(Mandatory=$true)][string]$ReportDirectory
 )
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'android-adb.ps1')
 $root=Split-Path -Parent $PSScriptRoot
 $avdRoot=Join-Path $root 'target/local-release/avds'
 $name='LiraRelease_'+[Guid]::NewGuid().ToString('N')
@@ -17,6 +18,7 @@ $env:ANDROID_AVD_HOME=$avd
 $process=$null
 $serial=$null
 $connected=$false
+$adbServer=$null
 
 function Find-EmulatorPort {
     param([string[]]$Devices)
@@ -34,6 +36,8 @@ function Find-EmulatorPort {
 }
 
 try {
+    Write-Host '[--muted] Preparando servidor ADB com logs separados.'
+    $adbServer=Start-ReleaseAdbServer $Adb $ReportDirectory
     $devices=@(& $Adb devices)
     if($LASTEXITCODE -ne 0){throw 'O adb nao iniciou.'}
     $port=Find-EmulatorPort $devices
@@ -65,14 +69,18 @@ try {
     & $Node (Join-Path $root 'tests/android.e2e.mjs')
     if($LASTEXITCODE -ne 0){throw "A interface Android falhou. Consulte $ReportDirectory."}
 } finally {
-    if($connected){
-        $identity=@(& $Adb -s $serial emu avd name 2>$null)
-        if($identity -contains $name){& $Adb -s $serial emu kill | Out-Null}
-    }
-    if($process -and !$process.HasExited -and !$process.WaitForExit(15000)){$process.Kill();$null=$process.WaitForExit(5000)}
-    $resolved=(Resolve-Path -LiteralPath $avd).Path
-    $parent=(Resolve-Path -LiteralPath $avdRoot).Path
-    if((Split-Path -Parent $resolved) -eq $parent -and (Split-Path -Leaf $resolved) -eq $name -and (!$process -or $process.HasExited)){
-        Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Continue
-    }
+    try {
+        Write-Host '[--muted] Encerrando emulador exclusivo do teste Android.'
+        if($connected){
+            $identity=@(& $Adb -s $serial emu avd name 2>$null)
+            if($identity -contains $name){& $Adb -s $serial emu kill | Out-Null}
+        }
+        if($process -and !$process.HasExited -and !$process.WaitForExit(15000)){$process.Kill();$null=$process.WaitForExit(5000)}
+        $resolved=(Resolve-Path -LiteralPath $avd).Path
+        $parent=(Resolve-Path -LiteralPath $avdRoot).Path
+        if((Split-Path -Parent $resolved) -eq $parent -and (Split-Path -Leaf $resolved) -eq $name -and (!$process -or $process.HasExited)){
+            Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Continue
+        }
+    } finally {Stop-ReleaseAdbServer $adbServer}
 }
+Write-Host '[--muted] Android concluido; seguindo para empacotar o APK ARM64.'

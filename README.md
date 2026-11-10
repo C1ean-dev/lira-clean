@@ -134,3 +134,8 @@ os controles da interface com perfis temporários e usa áudio sintético. Logs 
 caches ficam em `target/`. Pacotes, checksums e relatórios Android ficam em
 `dist/releases/`.
 
+O teste Android usa um servidor ADB próprio em uma porta local temporária e o
+encerra ao terminar, inclusive em falhas. Os logs `adb-server.log` e
+`adb-server.err.log` ficam junto aos relatórios Android; o servidor ADB usado
+fora da publicação permanece independente.
+
