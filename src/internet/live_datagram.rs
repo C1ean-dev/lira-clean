@@ -48,6 +48,7 @@ impl Connection {
         let mut settings = SettingEngine::default();
         settings.set_include_loopback_candidate(true);
         settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
+        settings.set_prflx_acceptance_min_wait(Some(Duration::ZERO));
         settings.set_ice_timeouts(
             Some(Duration::from_secs(3)),
             Some(Duration::from_secs(5)),

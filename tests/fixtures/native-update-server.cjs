@@ -4,21 +4,31 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const directory = process.argv[2];
 const binary = Buffer.from('MZ-Lira-update-fixture-do-not-execute');
+const apkBinary = Buffer.from('PK\x03\x04-Lira-Android-update-fixture-do-not-execute');
 let retryRequests = 0;
 fs.writeFileSync(path.join(directory, 'installer.bin'), binary);
+fs.writeFileSync(path.join(directory, 'apk.bin'), apkBinary);
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (url.pathname === '/updates/lira-clean/latest') {
     const scenario = url.searchParams.get('case');
     fs.writeFileSync(path.join(directory, 'checked-' + scenario), 'checked');
     if (scenario === 'offline' || (scenario === 'retry' && retryRequests++ === 0)) { res.writeHead(503).end(); return; }
-    const version = scenario === 'current' ? '0.1.0' : scenario === 'older' ? '0.0.1' : scenario === 'preview' ? '999.0.0-beta.1' : '999.0.0';
+    const current = url.searchParams.get('installed') || '0.1.0';
+    const version = scenario === 'current' ? current : scenario === 'older' ? '0.0.1' : scenario === 'preview' ? '999.0.0-beta.1' : '999.0.0';
+    const hashFor = data => scenario === 'bad-hash' ? '0'.repeat(64) : createHash('sha256').update(data).digest('hex');
+    const origin = `http://127.0.0.1:${server.address().port}`;
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ version, release_url: `https://github.com/C1ean-dev/lira-clean/releases/tag/v${version}`,
-      installer: { url: `http://127.0.0.1:${server.address().port}/updates/lira-clean/assets/42`, size: binary.length,
-        sha256: scenario === 'bad-hash' ? '0'.repeat(64) : createHash('sha256').update(binary).digest('hex') } }));
+    res.end(JSON.stringify({
+      version,
+      release_url: `https://github.com/C1ean-dev/lira-clean/releases/tag/v${version}`,
+      installer: { url: `${origin}/updates/lira-clean/assets/42`, size: binary.length, sha256: hashFor(binary) },
+      android: { url: `${origin}/updates/lira-clean/assets/43`, size: apkBinary.length, sha256: hashFor(apkBinary) },
+    }));
   } else if (url.pathname === '/updates/lira-clean/assets/42') {
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': binary.length }); res.end(binary);
+  } else if (url.pathname === '/updates/lira-clean/assets/43') {
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': apkBinary.length }); res.end(apkBinary);
   } else res.writeHead(404).end();
 });
 server.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(directory, 'endpoint.txt'), `http://127.0.0.1:${server.address().port}/updates/lira-clean/latest`));

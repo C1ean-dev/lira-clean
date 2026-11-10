@@ -5,6 +5,8 @@ import android.app.Activity;
 import android.app.NotificationManager;
 import android.service.notification.StatusBarNotification;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -31,6 +33,12 @@ public final class LiraJourney extends Instrumentation {
         Bundle report = new Bundle();
         try {
             waitNetwork();
+            String updateCase = arguments.getString("update_case");
+            if (updateCase != null && !updateCase.isEmpty()) {
+                runUpdateJourney(updateCase, report);
+                finish(ActivityResult.OK, report);
+                return;
+            }
             if ("true".equals(arguments.getString("restore"))) {
                 launch(); waitText("Abrir sala geral"); tap("Configurações");
                 waitText("Mika Android"); tap("Voltar aos grupos");
@@ -172,9 +180,26 @@ public final class LiraJourney extends Instrumentation {
             tap("Ativar saída"); waitText("Silenciar saída");
             tap("Silenciar saída"); waitText("Ativar saída");
             if(!CallAudio.usesTestAudio())throw new AssertionError("Alternar a saída abriu dispositivos físicos no teste silenciado.");
+            stage("Confirmar política de distribuição automática na rede");
+            if (LiveNetwork.shouldForward(getTargetContext()) != true)
+                throw new AssertionError("No Wi-Fi/Ethernet do emulador, a distribuição da live deve ficar ativa.");
+            JSONObject localCall = new JSONObject(NativeCore.request("{\"action\":\"call_state\"}")).getJSONObject("data");
+            if (!localCall.optBoolean("live_forwarding"))
+                throw new AssertionError("O núcleo Android deve iniciar distribuindo a live fora de redes móveis.");
+            if (LiveNetwork.shouldForwardTransports(true, false, false)
+                    || !LiveNetwork.shouldForwardTransports(false, true, false)
+                    || !LiveNetwork.shouldForwardTransports(true, true, false))
+                throw new AssertionError("Política de distribuição móvel/Wi-Fi inválida.");
             stage("Assistir à tela compartilhada pelo participante no computador");
             peer(new JSONObject().put("action", "fixture_screen").put("duration_ms", 60000));
+            waitText("Tela de Computador E2E");
+            waitText("Assistir à live");
+            waitGone("Imagem da tela compartilhada");
+            if (find("Tela cheia", false) != null)
+                throw new AssertionError("O botão de tela cheia não deve aparecer antes de assistir à live.");
+            tap("Assistir à live");
             waitText("Imagem da tela compartilhada");
+            waitText("Tela cheia");
             assertInfoPosition();
             tap("Estatísticas da transmissão");
             waitText("JPEG · 96 × 64");
@@ -182,6 +207,19 @@ public final class LiraJourney extends Instrumentation {
             waitText("Som da tela recebido");
             waitText("Relógio comum de áudio e vídeo");
             waitText("DataChannel · sem retransmissão");
+            stage("Alternar modo tela cheia na transmissão");
+            Rect inlineBounds = new Rect();
+            find("Imagem da tela compartilhada", false).getBoundsInScreen(inlineBounds);
+            tap("Tela cheia");
+            waitText("Sair da tela cheia");
+            if (find("Got it", false) != null) tap("Got it");
+            waitText("Imagem da tela compartilhada");
+            Rect fullBounds = new Rect();
+            find("Imagem da tela compartilhada", false).getBoundsInScreen(fullBounds);
+            if (fullBounds.width() <= inlineBounds.width() && fullBounds.height() <= inlineBounds.height())
+                throw new AssertionError("A tela cheia não ampliou a imagem: inline=" + inlineBounds + "; full=" + fullBounds);
+            tap("Sair da tela cheia");
+            waitText("Tela cheia");
             stage("Continuar a transmissão após fechar o transporte UDP");
             peer(new JSONObject().put("action", "fixture_stream_media"));
             waitText("Stream de compatibilidade");
@@ -189,15 +227,23 @@ public final class LiraJourney extends Instrumentation {
             capture("transmissao");
             tap("Estatísticas da transmissão");
             waitGone("JPEG · 96 × 64");
+            tap("Parar de assistir");
+            waitText("Assistir à live");
+            waitGone("Imagem da tela compartilhada");
+            tap("Assistir à live");
+            waitText("Imagem da tela compartilhada");
             peer(new JSONObject().put("action", "fixture_stop_screen"));
             waitGone("Imagem da tela compartilhada");
             waitGone("Tela de Computador E2E");
+            waitGone("Assistir à live");
             waitGone("Som da tela recebido");
             waitGone("Relógio comum de áudio e vídeo");
             if (AvcDecoder.supported()) {
                 stage("Perder um quadro H.264 e pedir um novo IDR");
                 peer(new JSONObject().put("action", "fixture_screen").put("h264", true)
                         .put("interframe", true).put("duration_ms", 60000));
+                waitText("Assistir à live");
+                tap("Assistir à live");
                 waitText("Imagem da tela compartilhada");
                 tap("Estatísticas da transmissão");
                 waitText("H.264 High · 96 × 64");
@@ -211,6 +257,8 @@ public final class LiraJourney extends Instrumentation {
             if (AvcDecoder.svcSupported()) {
                 stage("Ampliar e recolher a transmissão para selecionar camadas SVC");
                 peer(new JSONObject().put("action", "fixture_screen").put("svc", true).put("duration_ms", 60000));
+                waitText("Assistir à live");
+                tap("Assistir à live");
                 waitText("Imagem da tela compartilhada");
                 tap("Estatísticas da transmissão");
                 waitText("VP9 SVC · 64 × 48");
@@ -229,6 +277,8 @@ public final class LiraJourney extends Instrumentation {
             }
             stage("Trocar a fonte e confirmar novas dimensões, sem restaurar o quadro anterior");
             peer(new JSONObject().put("action", "fixture_screen").put("width", 80).put("height", 48).put("duration_ms", 60000));
+            waitText("Assistir à live");
+            tap("Assistir à live");
             waitText("Imagem da tela compartilhada");
             tap("Estatísticas da transmissão");
             waitText("JPEG · 80 × 48");
@@ -240,6 +290,9 @@ public final class LiraJourney extends Instrumentation {
             waitGone("Imagem da tela compartilhada");
             waitGone("Estatísticas da transmissão");
             tap("Entrar na chamada"); waitText("Chamada conectada · 1 pares");
+            waitText("Assistir à live");
+            waitGone("Imagem da tela compartilhada");
+            tap("Assistir à live");
             waitText("Imagem da tela compartilhada");
             tap("Estatísticas da transmissão");
             waitText("JPEG · 80 × 48");
@@ -292,9 +345,65 @@ public final class LiraJourney extends Instrumentation {
         } while (SystemClock.uptimeMillis() < deadline);
         throw new AssertionError("O emulador não disponibilizou uma rede ativa com DNS para o app.");
     }
-    private void launch() {
+    private String installedReleaseVersion() {
+        try {
+            PackageInfo info = android.os.Build.VERSION.SDK_INT >= 33
+                    ? getTargetContext().getPackageManager().getPackageInfo("dev.lira.clean", PackageManager.PackageInfoFlags.of(0))
+                    : getTargetContext().getPackageManager().getPackageInfo("dev.lira.clean", 0);
+            String version = info.versionName == null ? "0.1.0" : info.versionName;
+            return version.endsWith("-preview") ? version.substring(0, version.length() - "-preview".length()) : version;
+        } catch (PackageManager.NameNotFoundException error) {
+            throw new AssertionError(error);
+        }
+    }
+    private void runUpdateJourney(String updateCase, Bundle report) {
+        String endpoint = arguments.getString("updates");
+        if (endpoint == null || endpoint.isEmpty()) throw new AssertionError("Endpoint de atualização de teste ausente.");
+        StringBuilder url = new StringBuilder(endpoint).append("?case=").append(updateCase);
+        if ("current".equals(updateCase)) url.append("&installed=").append(installedReleaseVersion());
+        launch(url.toString());
+        waitText("Abrir sala geral");
+        if ("current".equals(updateCase) || "older".equals(updateCase) || "preview".equals(updateCase) || "offline".equals(updateCase)) {
+            if ("offline".equals(updateCase)) {
+                SystemClock.sleep(1500);
+                if (find("Atualizar para ", false) != null) throw new AssertionError("Botão de atualização apareceu no cenário: " + updateCase);
+                tap("Configurações");
+                waitText("Atualizações");
+            } else {
+                tap("Configurações");
+                waitText("Aplicativo atualizado.");
+            }
+            if (find("Atualizar para ", false) != null) throw new AssertionError("Botão de atualização apareceu no cenário: " + updateCase);
+            tap("Voltar aos grupos");
+            waitText("Abrir sala geral");
+        } else if ("bad-hash".equals(updateCase)) {
+            waitText("Atualizar para 999.0.0");
+            tap("Atualizar para 999.0.0");
+            waitText("Atualizar o Lira");
+            waitText("A verificação da atualização falhou. O instalador não será executado.");
+            if (find("Instalar atualização", false) != null) throw new AssertionError("Instalação liberada mesmo com SHA-256 inválido.");
+            waitText("Tentar baixar novamente");
+            tap("Fechar atualização");
+            waitGone("Atualizar o Lira");
+        } else if ("retry".equals(updateCase) || "new".equals(updateCase)) {
+            waitText("Atualizar para 999.0.0");
+            tap("Atualizar para 999.0.0");
+            waitText("Atualizar o Lira");
+            waitText("Atualização baixada e verificada.");
+            tap("Instalar atualização");
+            waitText("Instalador de teste iniciado.");
+            tap("Fechar atualização");
+            waitGone("Atualizar o Lira");
+        } else {
+            throw new AssertionError("Cenário de atualização desconhecido: " + updateCase);
+        }
+        report.putString("stream", "Android: cenário de atualização '" + updateCase + "' validado.\n");
+    }
+    private void launch() { launch(null); }
+    private void launch(String updateUrl) {
         Intent launch = new Intent(Intent.ACTION_MAIN).setClassName("dev.lira.clean", "dev.lira.clean.MainActivity")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("fixture_catalog", arguments.getString("catalog"));
+        if (updateUrl != null && !updateUrl.isEmpty()) launch.putExtra("fixture_update_url", updateUrl);
         activity = startActivitySync(launch);
     }
     private int callCount() {

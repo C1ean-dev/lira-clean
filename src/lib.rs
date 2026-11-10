@@ -6,5 +6,6 @@ pub mod internet;
 pub mod media;
 pub mod room;
 pub mod social;
+pub mod updates;
 pub mod web;
 pub mod wire;

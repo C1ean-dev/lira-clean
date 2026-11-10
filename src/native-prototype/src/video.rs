@@ -3,8 +3,10 @@ use std::{
     io::Cursor,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
+        mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -14,7 +16,7 @@ use jpeg_encoder::{ColorType, Encoder};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
-    graphics_capture_api::InternalCaptureControl,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
         GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
@@ -88,6 +90,152 @@ where
     })
 }
 
+fn downscale_rgb(
+    source: &[u8],
+    stride: usize,
+    source_width: usize,
+    source_height: usize,
+    width: usize,
+    height: usize,
+    rgb: &mut Vec<u8>,
+) -> bool {
+    rgb.clear();
+    rgb.reserve(width * height * 3);
+    for row in 0..height {
+        let offset = (row * source_height / height) * stride;
+        for column in 0..width {
+            let index = offset + (column * source_width / width) * 4;
+            let Some(pixel) = source.get(index..index + 3) else {
+                return false;
+            };
+            rgb.extend_from_slice(pixel);
+        }
+    }
+    true
+}
+
+fn scaled_dimensions(
+    source_width: usize,
+    source_height: usize,
+    max_width: usize,
+    max_height: usize,
+) -> Option<[usize; 2]> {
+    if source_width == 0 || source_height == 0 || max_width == 0 || max_height == 0 {
+        return None;
+    }
+    let scale = (max_width as f32 / source_width as f32)
+        .min(max_height as f32 / source_height as f32)
+        .min(1.0);
+    let width = ((source_width as f32 * scale) as usize).max(1);
+    let height = ((source_height as f32 * scale) as usize).max(1);
+    Some([width, height])
+}
+
+struct ThumbnailCapture {
+    sender: Option<mpsc::SyncSender<ColorImage>>,
+}
+
+impl GraphicsCaptureApiHandler for ThumbnailCapture {
+    type Flags = mpsc::SyncSender<ColorImage>;
+    type Error = ErrorBox;
+
+    fn new(context: Context<Self::Flags>) -> Result<Self, ErrorBox> {
+        Ok(Self {
+            sender: Some(context.flags),
+        })
+    }
+
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut Frame,
+        capture_control: InternalCaptureControl,
+    ) -> Result<(), ErrorBox> {
+        let mut buffer = frame.buffer()?;
+        let source_width = buffer.width() as usize;
+        let source_height = buffer.height() as usize;
+        if let Some([width, height]) = scaled_dimensions(source_width, source_height, 288, 162) {
+            let stride = buffer.row_pitch() as usize;
+            let mut rgb = Vec::new();
+            if downscale_rgb(
+                buffer.as_raw_buffer(),
+                stride,
+                source_width,
+                source_height,
+                width,
+                height,
+                &mut rgb,
+            ) && let Some(sender) = self.sender.take()
+            {
+                let _ = sender.try_send(ColorImage::from_rgb([width, height], &rgb));
+            }
+        }
+        capture_control.stop();
+        Ok(())
+    }
+}
+
+pub fn capture_thumbnail<T>(
+    source: T,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<ColorImage, String>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+    T::Error: std::fmt::Display,
+{
+    if cancelled.load(Relaxed) {
+        return Err("Cancelado".into());
+    }
+    let detail = Arc::new(Mutex::new(None));
+    let cursor = if GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
+        CursorCaptureSettings::WithoutCursor
+    } else {
+        CursorCaptureSettings::Default
+    };
+    let border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        DrawBorderSettings::Default
+    };
+    let (sender, frames) = mpsc::sync_channel(1);
+    let settings = Settings::new(
+        CaptureSource(source, detail.clone()),
+        cursor,
+        border,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Rgba8,
+        sender,
+    );
+    let session = ThumbnailCapture::start_free_threaded(settings).map_err(|error| {
+        detail
+            .lock()
+            .ok()
+            .and_then(|message| message.clone())
+            .unwrap_or_else(|| error.to_string())
+    })?;
+    let deadline = Instant::now() + timeout;
+    let mut result = Err("Tempo esgotado na prévia.".into());
+    loop {
+        if let Ok(image) = frames.try_recv() {
+            result = Ok(image);
+            break;
+        }
+        if cancelled.load(Relaxed) || session.is_finished() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let _ = session.stop();
+    if result.is_err()
+        && let Ok(image) = frames.try_recv()
+    {
+        return Ok(image);
+    }
+    result
+}
+
 struct CaptureSource<T>(T, Arc<Mutex<Option<String>>>);
 
 impl<T: TryInto<GraphicsCaptureItemType>> TryInto<GraphicsCaptureItemType> for CaptureSource<T>
@@ -138,33 +286,31 @@ impl GraphicsCaptureApiHandler for Capture {
         if source_width == 0 || source_height == 0 {
             return Ok(());
         }
-        let scale = (640.0 / source_width as f32)
-            .min(480.0 / source_height as f32)
-            .min(1.0);
+        let Some([mut width, mut height]) =
+            scaled_dimensions(source_width, source_height, 640, 480)
+        else {
+            return Ok(());
+        };
         let mode = self
             .hardware
             .as_ref()
             .map_or(JPEG, |options| options.mode.load(Relaxed));
-        let mut width = ((source_width as f32 * scale) as usize).max(1);
-        let mut height = ((source_height as f32 * scale) as usize).max(1);
         let hardware = mode != JPEG && width >= 16 && height >= 16;
         if hardware {
             width &= !1;
             height &= !1;
         }
         let stride = buffer.row_pitch() as usize;
-        let source = buffer.as_raw_buffer();
-        self.rgb.clear();
-        self.rgb.reserve(width * height * 3);
-        for row in 0..height {
-            let offset = (row * source_height / height) * stride;
-            for column in 0..width {
-                let index = offset + (column * source_width / width) * 4;
-                let Some(pixel) = source.get(index..index + 3) else {
-                    return Ok(());
-                };
-                self.rgb.extend_from_slice(pixel);
-            }
+        if !downscale_rgb(
+            buffer.as_raw_buffer(),
+            stride,
+            source_width,
+            source_height,
+            width,
+            height,
+            &mut self.rgb,
+        ) {
+            return Ok(());
         }
         if hardware && let Some(options) = &self.hardware {
             let size = [width as u16, height as u16];
@@ -268,5 +414,13 @@ mod tests {
             detail.lock().unwrap().as_deref(),
             Some("Não foi possível capturar a fonte: Windows recusou a fonte (0x80070057)")
         );
+    }
+
+    #[test]
+    fn thumbnail_dimensions_fit_within_bounds_and_preserve_aspect() {
+        assert_eq!(scaled_dimensions(1920, 1080, 288, 162), Some([288, 162]));
+        assert_eq!(scaled_dimensions(1080, 1920, 288, 162), Some([91, 162]));
+        assert_eq!(scaled_dimensions(160, 90, 288, 162), Some([160, 90]));
+        assert_eq!(scaled_dimensions(0, 100, 288, 162), None);
     }
 }

@@ -254,7 +254,7 @@ impl Incoming {
             })
     }
 
-    fn clear_screen(&mut self) {
+    pub fn clear_screen(&mut self) {
         self.screen_datagram = false;
         self.enhancement_at = None;
         self.interframe = false;

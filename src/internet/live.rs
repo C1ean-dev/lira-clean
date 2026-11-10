@@ -606,6 +606,10 @@ impl Hub {
         })
     }
 
+    pub fn forwarding(&self) -> bool {
+        self.forwarding.load(Relaxed)
+    }
+
     pub fn set_forwarding(&self, enabled: bool) {
         self.forwarding.store(enabled, Relaxed);
         if !enabled && let Ok(mut state) = self.state.lock() {
@@ -1007,21 +1011,24 @@ async fn receive_chain(
     let key = libp2p::identity::PublicKey::try_decode_protobuf(&ticket.public_key)
         .map_err(io::Error::other)?;
     let opening = async {
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            open_datagram(control.clone(), hop.parent, &ticket),
-        )
-        .await
-        {
-            Ok(Ok(link)) => Ok(link),
-            _ => {
-                // Let the authenticated signalling socket close its old admission.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok::<_, io::Error>(LiveLink::Stream(
-                    fallback_stream(&mut control, hop.parent, &ticket).await?,
-                ))
+        for attempt in 0..2 {
+            if let Ok(Ok(link)) = tokio::time::timeout(
+                Duration::from_secs(7),
+                open_datagram(control.clone(), hop.parent, &ticket),
+            )
+            .await
+            {
+                return Ok::<_, io::Error>(link);
+            }
+            // Let the authenticated signalling socket close its old admission.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if attempt == 1 {
+                break;
             }
         }
+        Ok::<_, io::Error>(LiveLink::Stream(
+            fallback_stream(&mut control, hop.parent, &ticket).await?,
+        ))
     };
     let mut link = tokio::select! {
         result = opening => result?,

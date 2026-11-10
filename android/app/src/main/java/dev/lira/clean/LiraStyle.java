@@ -21,7 +21,7 @@ final class LiraStyle {
     final int ink, accent, muted, rule;
     final Typeface display, body;
     final int index;
-    enum Icon { BACK, HASH, ADD, SEND, PEOPLE, SHARE, SETTINGS, CALL }
+    enum Icon { BACK, HASH, ADD, SEND, PEOPLE, SHARE, SETTINGS, CALL, FULLSCREEN, EXIT_FULLSCREEN }
     LiraStyle(Context context) {
         index = Math.max(0, Math.min(2, context.getSharedPreferences("appearance", 0).getInt("theme", 0)));
         int[][] palettes = {{0xfff3ecff,0xffd1b5ff,0xffc1b0d2,0xff826998},{0xfffff3df,0xfff5cc85,0xffd2bea0,0xffa18460},{0xffeef8e9,0xffb9e99f,0xffb4c8ad,0xff6b8862}};
@@ -71,6 +71,18 @@ final class LiraStyle {
                         canvas.drawArc(4, 4, 20, 20, 180, 180, false, paint);
                         canvas.drawRoundRect(3, 11, 7, 19, 1.4f, 1.4f, paint);
                         canvas.drawRoundRect(17, 11, 21, 19, 1.4f, 1.4f, paint);
+                    }
+                    case FULLSCREEN -> {
+                        line(canvas, 4, 9, 4, 4); line(canvas, 4, 4, 9, 4);
+                        line(canvas, 15, 4, 20, 4); line(canvas, 20, 4, 20, 9);
+                        line(canvas, 4, 15, 4, 20); line(canvas, 4, 20, 9, 20);
+                        line(canvas, 15, 20, 20, 20); line(canvas, 20, 20, 20, 15);
+                    }
+                    case EXIT_FULLSCREEN -> {
+                        line(canvas, 4, 9, 9, 9); line(canvas, 9, 9, 9, 4);
+                        line(canvas, 15, 4, 15, 9); line(canvas, 15, 9, 20, 9);
+                        line(canvas, 4, 15, 9, 15); line(canvas, 9, 15, 9, 20);
+                        line(canvas, 15, 20, 15, 15); line(canvas, 15, 15, 20, 15);
                     }
                 }
                 canvas.restore();

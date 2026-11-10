@@ -147,7 +147,10 @@ impl Layout {
             let viewport = input.viewport();
             let outer = viewport.outer_rect?;
             let inner = viewport.inner_rect?;
-            (!viewport.minimized.unwrap_or(false) && inner.is_positive()).then_some(Placement {
+            (!viewport.minimized.unwrap_or(false)
+                && !viewport.fullscreen.unwrap_or(false)
+                && inner.is_positive())
+            .then_some(Placement {
                 position_px: outer.min * scale,
                 outer_size_px: outer.size() * scale,
                 inner_size: inner.size(),

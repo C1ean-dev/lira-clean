@@ -4,18 +4,27 @@ import { pipeline } from 'node:stream/promises'
 const REPO = 'C1ean-dev/lira-clean'
 const API = `https://api.github.com/repos/${REPO}`
 export const INSTALLER = 'Lira-Clean-Nativo-Windows-x64-Setup.exe'
+export const APK = 'Lira-Clean-Android-ARM64-preview.apk'
 const MAX_BYTES = 256 * 1024 * 1024
 const VERSION = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
-export function releaseUpdate(release, baseUrl) {
-  if (!release || release.draft || release.prerelease || !VERSION.test(release.tag_name || '')) return null
-  const asset = release.assets?.find(asset => asset.name === INSTALLER && asset.state === 'uploaded')
+function validAsset(release, name, baseUrl) {
+  const asset = release.assets?.find(item => item.name === name && item.state === 'uploaded')
   if (!asset || !Number.isSafeInteger(asset.id) || asset.id < 1 || !Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > MAX_BYTES ||
       !/^sha256:[a-f0-9]{64}$/.test(asset.digest || '')) return null
+  return { url: `${baseUrl}/assets/${asset.id}`, size: asset.size, sha256: asset.digest.slice(7) }
+}
+
+export function releaseUpdate(release, baseUrl) {
+  if (!release || release.draft || release.prerelease || !VERSION.test(release.tag_name || '')) return null
+  const installer = validAsset(release, INSTALLER, baseUrl)
+  if (!installer) return null
+  const android = validAsset(release, APK, baseUrl)
   return {
     version: release.tag_name.replace(/^v/, ''),
     release_url: `https://github.com/${REPO}/releases/tag/${release.tag_name}`,
-    installer: { url: `${baseUrl}/assets/${asset.id}`, size: asset.size, sha256: asset.digest.slice(7) },
+    installer,
+    ...(android ? { android } : {}),
   }
 }
 
@@ -66,7 +75,12 @@ export function createNativeUpdates({ env = process.env, fetch: fetcher = global
     async asset(req, res) {
       try {
         const update = await latest()
-        if (!update || String(req.params?.assetId) !== update.installer.url.split('/').at(-1)) { res.statusCode = 404; res.end(); return }
+        const assetId = String(req.params?.assetId)
+        const target = [
+          update?.installer && { ...update.installer, name: INSTALLER },
+          update?.android && { ...update.android, name: APK },
+        ].find(item => item && item.url.split('/').at(-1) === assetId)
+        if (!target) { res.statusCode = 404; res.end(); return }
         let response = await fetcher(`${API}/releases/assets/${req.params.assetId}`, { headers: headers(true), redirect: 'manual', signal: AbortSignal.timeout(120000) })
         if (response.status === 302) {
           const redirect = new URL(response.headers.get('location'))
@@ -77,18 +91,18 @@ export function createNativeUpdates({ env = process.env, fetch: fetcher = global
         }
         if (!response.ok) throw new Error('download')
         res.setHeader('Content-Type', 'application/octet-stream')
-        res.setHeader('Content-Disposition', `attachment; filename="${INSTALLER}"`)
-        res.setHeader('Content-Length', String(update.installer.size))
+        res.setHeader('Content-Disposition', `attachment; filename="${target.name}"`)
+        res.setHeader('Content-Length', String(target.size))
         res.setHeader('X-Content-Type-Options', 'nosniff')
         res.setHeader('Cache-Control', 'private, max-age=0')
         let bytes = 0
         async function* bounded() {
           for await (const chunk of response.body) {
             bytes += chunk.length
-            if (bytes > update.installer.size) throw new Error('size')
+            if (bytes > target.size) throw new Error('size')
             yield chunk
           }
-          if (bytes !== update.installer.size) throw new Error('incomplete')
+          if (bytes !== target.size) throw new Error('incomplete')
         }
         await pipeline(Readable.from(bounded()), res)
       } catch {

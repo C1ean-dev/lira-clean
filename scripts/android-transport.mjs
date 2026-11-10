@@ -2,10 +2,10 @@ import {spawnSync} from 'node:child_process'
 
 export function createAndroidTransport({adb, serial, avd, execute = spawnSync,
   now = Date.now, sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
-  timeoutMs = 30000, onReconnect = () => {}, trace = () => {}, checkAlive = () => {}}) {
+  timeoutMs = 30000, commandTimeoutMs = 300000, onReconnect = () => {}, trace = () => {}, checkAlive = () => {}}) {
   if (!/^emulator-\d+$/.test(serial)) throw new Error('Selecione somente o emulador exclusivo do teste.')
   let identity, recovering = false
-  function invoke(args, timeout = 180000) {
+  function invoke(args, timeout = commandTimeoutMs) {
     checkAlive()
     const result = execute(adb, ['-s', serial, ...args], {
       encoding: 'utf8', windowsHide: true, timeout, maxBuffer: 4 * 1024 * 1024,

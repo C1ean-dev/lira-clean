@@ -20,6 +20,7 @@ use tokio::{runtime::Runtime, sync::oneshot};
 
 #[cfg(target_os = "android")]
 mod jni_bridge;
+mod updates;
 
 type Result<T> = std::result::Result<T, String>;
 type AudioMixer = Box<dyn Fn(&mut [f32]) + Send>;
@@ -56,6 +57,7 @@ pub struct MobileCore {
     handle: Handle,
     wake: std::sync::Arc<tokio::sync::Notify>,
     failure: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    updater: updates::AndroidUpdater,
 }
 
 #[derive(Clone)]
@@ -113,10 +115,31 @@ enum Request {
     OutputMuted {
         muted: bool,
     },
+    WatchLive {
+        peer: String,
+        watching: bool,
+    },
+    LiveForwarding {
+        enabled: bool,
+    },
     Configure {
         config: directory::Config,
     },
     Sync,
+    ConfigureUpdates {
+        version: String,
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        test_mode: bool,
+    },
+    CheckUpdates,
+    UpdateStatus,
+    DownloadUpdate,
+    MarkUpdateInstalled {
+        #[serde(default)]
+        uri: Option<String>,
+    },
 }
 
 impl MobileCore {
@@ -274,6 +297,7 @@ impl MobileCore {
                 let _=notified.notified().now_or_never();
             }
         });
+        let updater = updates::AndroidUpdater::start(path, test.loopback, &runtime);
         Ok(Self {
             h264: false,
             svc: cfg!(not(target_os = "android")),
@@ -285,6 +309,7 @@ impl MobileCore {
             handle,
             wake,
             failure,
+            updater,
         })
     }
 
@@ -333,6 +358,7 @@ impl MobileCore {
                     "reconnecting": peer.waiting_for_live.load(Relaxed),
                     "level": incoming.voice_level,
                     "sharing": incoming.sharing,
+                    "watching": peer.watching(),
                     "screen_level": incoming.window_level,
                     "common_clock": incoming.screen_uses_common_clock(),
                     "data_channel": incoming.screen_datagram,
@@ -348,22 +374,28 @@ impl MobileCore {
             "group": active.as_ref().map(|value| &value.group),
             "microphone": active.as_ref().is_some_and(|value| value.microphone),
             "output_muted": self.output_muted.load(Relaxed),
+            "live_forwarding": self.media.forwarding(),
             "connected": connected,
             "peers": peers,
         })
     }
 
+    pub fn set_live_forwarding(&self, enabled: bool) {
+        self.media.set_forwarding(enabled);
+    }
+
     #[cfg(target_os = "android")]
     fn take_screen_frame(&self, id: &str, full: bool) -> Option<Vec<u8>> {
         self.media.set_video_detail(id, full);
-        self.media
+        let peer = self
+            .media
             .peers()
             .into_iter()
-            .find(|peer| peer.person.id == id)?
-            .incoming
-            .lock()
-            .ok()?
-            .take_picture()
+            .find(|peer| peer.person.id == id)?;
+        if !peer.watching() {
+            return None;
+        }
+        peer.incoming.lock().ok()?.take_picture()
     }
 
     #[cfg(target_os = "android")]
@@ -645,6 +677,14 @@ impl MobileCore {
                 self.output_muted.store(muted, Relaxed);
                 Ok(self.call_state())
             }
+            Request::WatchLive { peer, watching } => {
+                self.media.set_watching(&peer, watching);
+                Ok(self.call_state())
+            }
+            Request::LiveForwarding { enabled } => {
+                self.media.set_forwarding(enabled);
+                Ok(json!({"live_forwarding": self.media.forwarding()}))
+            }
             Request::Configure { config } => {
                 self.ask(|reply| Command::ConfigureDirectory(config, reply))
                     .await?
@@ -655,6 +695,15 @@ impl MobileCore {
                 self.wake.notify_one();
                 Ok(Value::Null)
             }
+            Request::ConfigureUpdates {
+                version,
+                endpoint,
+                test_mode,
+            } => self.updater.configure(version, endpoint, test_mode),
+            Request::CheckUpdates => self.updater.check_now(),
+            Request::UpdateStatus => self.updater.status(),
+            Request::DownloadUpdate => self.updater.start_download(&self.runtime),
+            Request::MarkUpdateInstalled { uri } => self.updater.mark_test_installed(uri),
         }
     }
 }
@@ -769,5 +818,156 @@ mod tests {
             restored.request(r#"{"action":"catalogs"}"#)["data"]["config"]["offer_relay"],
             false
         );
+        assert_eq!(
+            restored.request(r#"{"action":"call_state"}"#)["data"]["live_forwarding"],
+            true
+        );
+        assert_eq!(
+            restored.request(r#"{"action":"live_forwarding","enabled":false}"#)["data"]["live_forwarding"],
+            false
+        );
+        assert_eq!(
+            restored.request(r#"{"action":"call_state"}"#)["data"]["live_forwarding"],
+            false
+        );
+        assert_eq!(
+            restored.request(r#"{"action":"live_forwarding","enabled":true}"#)["data"]["live_forwarding"],
+            true
+        );
+    }
+
+    #[test]
+    fn mobile_updater_checks_downloads_verifies_sha256_and_records_test_install() {
+        use axum::{Router, body::Body, routing::get};
+        use ring::digest::{Context, SHA256};
+
+        let apk_bytes = b"PK\x03\x04-mobile-core-update-apk".to_vec();
+        let digest = {
+            let mut ctx = Context::new(&SHA256);
+            ctx.update(&apk_bytes);
+            ctx.finish()
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (origin, server_task) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let origin = format!("http://127.0.0.1:{port}");
+            let feed_origin = origin.clone();
+            let body_for_asset = apk_bytes.clone();
+            let app = Router::new()
+                .route(
+                    "/updates/lira-clean/latest",
+                    get(move || {
+                        let feed_origin = feed_origin.clone();
+                        let digest = digest.clone();
+                        let size = apk_bytes.len() as u64;
+                        async move {
+                            axum::Json(json!({
+                                "version": "999.0.0",
+                                "release_url": "https://github.com/C1ean-dev/lira-clean/releases/tag/v999.0.0",
+                                "installer": {
+                                    "url": format!("{feed_origin}/updates/lira-clean/assets/42"),
+                                    "size": 12,
+                                    "sha256": "0".repeat(64)
+                                },
+                                "android": {
+                                    "url": format!("{feed_origin}/updates/lira-clean/assets/43"),
+                                    "size": size,
+                                    "sha256": digest
+                                }
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/updates/lira-clean/assets/43",
+                    get(move || {
+                        let bytes = body_for_asset.clone();
+                        async move { Body::from(bytes) }
+                    }),
+                );
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (origin, task)
+        });
+
+        let profile = tempfile::tempdir().unwrap();
+        let core = MobileCore::start(
+            profile.path(),
+            TestNetwork {
+                loopback: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let configured = core.request(
+            &json!({
+                "action": "configure_updates",
+                "version": "0.1.7-preview",
+                "endpoint": format!("{origin}/updates/lira-clean/latest"),
+                "test_mode": true,
+            })
+            .to_string(),
+        );
+        assert_eq!(configured["ok"], true);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut offered = false;
+        while std::time::Instant::now() < deadline {
+            let status = core.request(r#"{"action":"update_status"}"#);
+            if status["data"]["available"]["version"] == "999.0.0" {
+                offered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(offered, "expected update offer 999.0.0");
+
+        assert_eq!(core.request(r#"{"action":"download_update"}"#)["ok"], true);
+        let mut ready_path = None;
+        while std::time::Instant::now() < deadline {
+            let status = core.request(r#"{"action":"update_status"}"#);
+            if let Some(path) = status["data"]["ready_path"].as_str() {
+                ready_path = Some(path.to_owned());
+                break;
+            }
+            assert_eq!(status["data"]["error"], "");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready_path.is_some());
+        let ready_path = ready_path.unwrap();
+        assert!(Path::new(&ready_path).exists());
+
+        let marked = core.request(
+            &json!({
+                "action": "mark_update_installed",
+                "uri": "content://dev.lira.clean.apk/updates/Lira-Clean-999.0.0.apk",
+            })
+            .to_string(),
+        );
+        assert_eq!(marked["ok"], true);
+        assert_eq!(marked["data"]["test_started"], true);
+        assert!(profile.path().join("update-installer-test.json").exists());
+
+        // Same config re-sent after lifecycle resume must preserve downloaded state.
+        let preserved = core.request(
+            &json!({
+                "action": "configure_updates",
+                "version": "0.1.7-preview",
+                "endpoint": format!("{origin}/updates/lira-clean/latest"),
+                "test_mode": true,
+            })
+            .to_string(),
+        );
+        assert_eq!(preserved["data"]["ready_path"], ready_path);
+
+        server_task.abort();
     }
 }

@@ -25,10 +25,22 @@ public final class BackgroundCallsService extends Service {
 
     static android.content.SharedPreferences preferences(Context context) { return context.getSharedPreferences("background-calls", MODE_PRIVATE); }
     static boolean enabled(Context context) { return preferences(context).getBoolean("enabled", true); }
+    static boolean isDebuggable(Context context) { return (context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0; }
     static String fixtureCatalog(Context context, Intent intent) {
-        if ((context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) return "";
+        if (!isDebuggable(context)) return "";
         String supplied = intent == null ? null : intent.getStringExtra("fixture_catalog");
         return supplied != null ? supplied : preferences(context).getString("fixture", "");
+    }
+    static String fixtureUpdateUrl(Context context, Intent intent) {
+        if (!isDebuggable(context) || intent == null) return "";
+        String supplied = intent.getStringExtra("fixture_update_url");
+        if (supplied == null) return "";
+        String trimmed = supplied.trim();
+        android.net.Uri uri = android.net.Uri.parse(trimmed);
+        if (!"http".equals(uri.getScheme())) return "";
+        String host = uri.getHost();
+        if (!"127.0.0.1".equals(host) && !"::1".equals(host)) return "";
+        return "/updates/lira-clean/latest".equals(uri.getPath()) ? trimmed : "";
     }
     static void begin(Context context, String fixture) {
         if (!enabled(context)) return;
@@ -95,8 +107,9 @@ public final class BackgroundCallsService extends Service {
             String fixture = fixtureCatalog(this, null);
             JSONObject started = new JSONObject(NativeCore.start(getApplicationContext(),
                     new File(getFilesDir(), "profile").getAbsolutePath(), fixture,
-                    AvcDecoder.capabilities()));
+                    AvcDecoder.capabilities(), LiveNetwork.shouldForward(this) ? 1 : 0));
             if (!started.optBoolean("ok")) return;
+            LiveNetwork.monitor(this, worker);
             JSONObject result = new JSONObject(NativeCore.request("{\"action\":\"call_alerts\"}"));
             if (!result.optBoolean("ok")) return;
             JSONArray calls = result.optJSONArray("data");

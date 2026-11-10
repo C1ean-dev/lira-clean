@@ -2,14 +2,19 @@ package dev.lira.clean;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -28,7 +33,7 @@ import java.util.function.Consumer;
 
 /** Platform UI only: validation, crypto, persistence and P2P are implemented in Rust. */
 public final class MainActivity extends Activity {
-    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3;
+    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3, REQUEST_UNKNOWN_SOURCES = 401;
     static volatile boolean visible;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
@@ -59,6 +64,23 @@ public final class MainActivity extends Activity {
     private boolean loadingFrame;
     private final Runnable pollFrame = this::refreshFrame;
     private String pendingCall;
+    private JSONObject updateStatus;
+    private LinearLayout browserUpdateStrip;
+    private Button browserUpdateButton, settingsUpdateButton;
+    private TextView settingsUpdateSummary;
+    private AlertDialog updateDialog;
+    private TextView updateDialogVersions, updateDialogProgressText, updateDialogReadyText, updateDialogReadyHint, updateDialogTestText, updateDialogError;
+    private ProgressBar updateDialogProgressBar;
+    private Button updateDialogInstallButton, updateDialogRetryButton;
+    private boolean pendingInstallAfterPermission;
+    private String localInstallError = "";
+    private final Runnable pollUpdate = new Runnable() {
+        @Override public void run() {
+            if (!active || !ready || updateDialog == null || !updateDialog.isShowing()) return;
+            refreshUpdateStatus();
+            main.postDelayed(this, 250);
+        }
+    };
     private final Runnable poll = new Runnable() {
         @Override public void run() {
             if (!active || !ready || !profileChecked || polling) return;
@@ -73,8 +95,9 @@ public final class MainActivity extends Activity {
                 }
                 if (targetScreen == SETTINGS) updateCatalogSummary(data);
                 else { renderSnapshot(data); refreshCall(); }
+                if (targetScreen != CHAT || (updateDialog != null && updateDialog.isShowing())) refreshUpdateStatus();
                 if (active && requestedNavigation == navigation) main.postDelayed(this, 900);
-            }, () -> { polling = false; if (active) main.postDelayed(this, 2000); });
+            }, () -> { polling = false; if (targetScreen != CHAT || (updateDialog != null && updateDialog.isShowing())) refreshUpdateStatus(); if (active) main.postDelayed(this, 2000); });
         }
     };
 
@@ -83,6 +106,7 @@ public final class MainActivity extends Activity {
         style = new LiraStyle(this);
         if (saved != null) {
             group = saved.getString("group"); channel = saved.getString("channel");
+            pendingInstallAfterPermission = saved.getBoolean("pending_install");
             if (saved.getBoolean("chat")) drafts.put(draftKey(), saved.getString("draft", ""));
         }
         if ((saved == null && openCall(getIntent())) || (saved != null && saved.getBoolean("chat"))) showChat();
@@ -97,12 +121,13 @@ public final class MainActivity extends Activity {
             try {
                 JSONObject result = new JSONObject(NativeCore.start(getApplicationContext(),
                         new File(getFilesDir(), "profile").getAbsolutePath(), fixture == null ? "" : fixture,
-                        AvcDecoder.supported() ? 1 : 0));
+                        AvcDecoder.supported() ? 1 : 0, LiveNetwork.shouldForward(this) ? 1 : 0));
                 main.post(() -> {
                     if (isDestroyed()) return;
                     starting = false;
                     ready = result.optBoolean("ok");
                     if (ready) {
+                        LiveNetwork.monitor(this, network);
                         if (screen == BROWSER || screen == CHAT) status.setText("Rede iniciada");
                         if (active) {
                             try { BackgroundCallsService.begin(this, fixture); }
@@ -113,6 +138,7 @@ public final class MainActivity extends Activity {
                                 requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 2);
                             }
                         }
+                        configureUpdates(getIntent());
                         checkFirstName();
                     }
                     else {
@@ -138,6 +164,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() { super.onStart(); active = true; visible = true; startNetwork(); }
     @Override protected void onStop() {
         active = false; visible = false; main.removeCallbacks(poll);
+        main.removeCallbacks(pollUpdate);
         main.removeCallbacks(pollFrame);
         if (liveScreens != null) liveScreens.reset();
         if (!BackgroundCallsService.enabled(this) && !CallAudio.isRunning()) { ready = false; network.execute(NativeCore::stop); }
@@ -146,17 +173,27 @@ public final class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent); setIntent(intent);
         rememberDraft();
+        if (ready) configureUpdates(intent);
         if (openCall(intent)) showChat();
+    }
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_UNKNOWN_SOURCES) resumePendingInstall();
     }
     private boolean openCall(Intent intent) {
         String selected = intent.getStringExtra("call_group");
         if (selected == null || selected.isEmpty()) return false;
         group = selected; channel = "geral"; return true;
     }
-    @Override protected void onDestroy() { frames.shutdown(); network.shutdown(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        main.removeCallbacks(pollUpdate);
+        if (updateDialog != null && updateDialog.isShowing()) updateDialog.dismiss();
+        frames.shutdown(); network.shutdown(); super.onDestroy();
+    }
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putString("group", group);
         out.putString("channel", channel);
+        out.putBoolean("pending_install", pendingInstallAfterPermission);
         out.putBoolean("chat", screen == CHAT);
         if (screen == CHAT) out.putString("draft", draft.getText().toString());
         super.onSaveInstanceState(out);
@@ -175,14 +212,24 @@ public final class MainActivity extends Activity {
                 backCallback = null;
             }
             if (next == CHAT || next == SETTINGS) {
-                android.window.OnBackInvokedCallback callback = this::showBrowser;
+                android.window.OnBackInvokedCallback callback = this::handleBack;
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
                 backCallback = callback;
             }
         }
+        setFullscreenInsets(false);
+    }
+    private void handleBack() {
+        if (screen == CHAT && liveScreens != null && liveScreens.isFullscreen()) {
+            liveScreens.exitFullscreen();
+            return;
+        }
+        if (screen == CHAT || screen == SETTINGS) showBrowser();
     }
     @Override public void onBackPressed() {
-        if (screen == CHAT || screen == SETTINGS) showBrowser();
+        if (screen == CHAT && liveScreens != null && liveScreens.isFullscreen()) {
+            liveScreens.exitFullscreen();
+        } else if (screen == CHAT || screen == SETTINGS) showBrowser();
         else super.onBackPressed();
     }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -356,6 +403,11 @@ public final class MainActivity extends Activity {
         iconButton(title, LiraStyle.Icon.ADD, "Criar sala", this::createChannel);
         channelRows = column(); page.addView(channelRows, new LinearLayout.LayoutParams(-1, -2));
 
+        browserUpdateStrip = row(); browserUpdateStrip.setPadding(dp(14), dp(6), dp(14), dp(6));
+        browserUpdateStrip.setVisibility(View.GONE);
+        browserUpdateButton = button(browserUpdateStrip, "", this::openUpdateDialog);
+        shell.addView(browserUpdateStrip, new LinearLayout.LayoutParams(-1, -2));
+
         divider(shell);
         LinearLayout footer = row(); footer.setPadding(dp(14), dp(6), dp(8), dp(6));
         profileAvatar = avatar(localName, 38); footer.addView(profileAvatar);
@@ -367,6 +419,7 @@ public final class MainActivity extends Activity {
         shell.addView(footer, new LinearLayout.LayoutParams(-1, -2));
         setContentView(shell);
         renderGroups(); renderChannels();
+        renderUpdateControls();
         refresh();
     }
 
@@ -443,7 +496,14 @@ public final class MainActivity extends Activity {
         iconButton(bar, LiraStyle.Icon.PEOPLE, "Participantes", this::showParticipants);
         shell.addView(bar, new LinearLayout.LayoutParams(-1, -2));
         divider(shell);
-        liveScreens = new LiveScreens(this, style, shell, frames);
+        FrameLayout fullscreenLayer = new FrameLayout(this);
+        fullscreenLayer.setBackgroundColor(Color.BLACK);
+        fullscreenLayer.setClickable(true);
+        fullscreenLayer.setFocusable(true);
+        fullscreenLayer.setVisibility(View.GONE);
+        liveScreens = new LiveScreens(this, style, shell, fullscreenLayer, frames,
+                (peerId, watch) -> call(object("action", "watch_live", "peer", peerId, "watching", watch), this::renderCall),
+                this::setFullscreenInsets);
 
         messageScroll = new ScrollView(this); messageScroll.setFillViewport(true);
         history = column(); history.setPadding(dp(16), dp(14), dp(16), dp(12));
@@ -474,8 +534,39 @@ public final class MainActivity extends Activity {
         composer.addView(draft, new LinearLayout.LayoutParams(0, dp(48), 1));
         sendButton = iconButton(composer, LiraStyle.Icon.SEND, "Enviar mensagem", this::sendMessage);
         shell.setFocusableInTouchMode(true); shell.requestFocus();
-        setContentView(shell);
+        FrameLayout chatRoot = new FrameLayout(this);
+        chatRoot.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+        chatRoot.addView(fullscreenLayer, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(chatRoot);
         renderChat(); renderCall(callState); refresh(); refreshCall();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void setFullscreenInsets(boolean fullscreen) {
+        if (getWindow() == null || getWindow().peekDecorView() == null) return;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                if (fullscreen) {
+                    controller.hide(WindowInsets.Type.systemBars());
+                    controller.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                } else {
+                    controller.show(WindowInsets.Type.systemBars());
+                }
+            }
+        } else {
+            View decor = getWindow().getDecorView();
+            if (fullscreen) {
+                decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            } else {
+                decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+            }
+        }
     }
 
     private void sendMessage() {
@@ -681,6 +772,16 @@ public final class MainActivity extends Activity {
             } else stopService(new Intent(this, BackgroundCallsService.class));
         });
         if (!getSystemService(android.app.NotificationManager.class).areNotificationsEnabled()) button(page, "Permitir notificações", () -> startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())));
+        text(page, "Atualizações", 20);
+        settingsUpdateSummary = text(page, "", 13);
+        LinearLayout updateActions = new LinearLayout(this); updateActions.setOrientation(LinearLayout.HORIZONTAL); page.addView(updateActions);
+        button(updateActions, "Verificar atualizações", () -> call(object("action", "check_updates"), data -> {
+            renderUpdateStatus(data);
+            notice("Consulta de atualização solicitada.");
+        }));
+        settingsUpdateButton = button(updateActions, "", this::openUpdateDialog);
+        settingsUpdateButton.setVisibility(View.GONE);
+        renderUpdateControls();
         text(page, "Rede P2P e catálogos", 20);
         text(page, "A sincronização é automática quando o catálogo muda.", 14);
         catalogSummary = text(page, "Carregando catálogos…", 13);
@@ -793,7 +894,7 @@ public final class MainActivity extends Activity {
     }
     private void refreshFrame() {
         LiveScreens target = liveScreens;
-        if (!active || target == null || loadingFrame) return;
+        if (!active || target == null || loadingFrame || !target.isWatching()) return;
         String id = target.selected();
         int detail = target.detail();
         if (id == null) return;
@@ -844,6 +945,210 @@ public final class MainActivity extends Activity {
             new AlertDialog.Builder(this).setTitle("Licenças de código aberto").setView(scroll).setPositiveButton("Fechar", null).show();
         } catch (java.io.IOException unavailable) { notice("Os avisos de licença não estão disponíveis nesta compilação."); }
     }
+    private String installedVersion() {
+        try {
+            PackageInfo info = android.os.Build.VERSION.SDK_INT >= 33
+                    ? getPackageManager().getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0))
+                    : getPackageManager().getPackageInfo(getPackageName(), 0);
+            return info.versionName == null ? "" : info.versionName;
+        } catch (PackageManager.NameNotFoundException ignored) {
+            return "";
+        }
+    }
+
+    private void configureUpdates(Intent intent) {
+        String catalog = BackgroundCallsService.fixtureCatalog(this, intent);
+        String updateUrl = BackgroundCallsService.fixtureUpdateUrl(this, intent);
+        boolean testMode = !catalog.isEmpty() || !updateUrl.isEmpty();
+        JSONObject request = object("action", "configure_updates", "version", installedVersion(), "test_mode", testMode);
+        if (!updateUrl.isEmpty()) put(request, "endpoint", updateUrl);
+        call(request, data -> {
+            renderUpdateStatus(data);
+            resumePendingInstall();
+        });
+    }
+
+    private void refreshUpdateStatus() {
+        if (!active || !ready) return;
+        call(object("action", "update_status"), this::renderUpdateStatus, () -> {});
+    }
+
+    private void renderUpdateStatus(JSONObject data) {
+        if (data == null || isDestroyed()) return;
+        updateStatus = data;
+        renderUpdateControls();
+        renderUpdateDialog();
+    }
+
+    private static String optText(JSONObject data, String key) {
+        return data == null || data.isNull(key) ? "" : data.optString(key, "");
+    }
+
+    private void renderUpdateControls() {
+        JSONObject data = updateStatus;
+        JSONObject available = data == null || data.isNull("available") ? null : data.optJSONObject("available");
+        String remoteVersion = optText(available, "version");
+        String installedText = optText(data, "installed_version");
+        String installed = installedText.isEmpty() ? installedVersion() : installedText;
+        String error = optText(data, "error");
+        boolean hasOffer = available != null && !remoteVersion.isEmpty();
+        String offerLabel = hasOffer ? "Atualizar para " + remoteVersion : "";
+        if (browserUpdateStrip != null && browserUpdateButton != null) {
+            int nextVisibility = hasOffer ? View.VISIBLE : View.GONE;
+            if (!offerLabel.equals(browserUpdateButton.getText().toString())) {
+                browserUpdateButton.setText(offerLabel);
+                browserUpdateButton.setContentDescription(offerLabel);
+            }
+            if (browserUpdateStrip.getVisibility() != nextVisibility) browserUpdateStrip.setVisibility(nextVisibility);
+        }
+        if (settingsUpdateSummary != null) {
+            String summary;
+            if (hasOffer) summary = "Versão " + installed + " · Nova versão disponível: " + remoteVersion;
+            else if (data != null && data.optBoolean("checking")) summary = "Versão " + installed + " · Verificando atualizações…";
+            else if (!error.isEmpty()) summary = "Versão " + installed + " · " + error;
+            else if (data != null && data.optBoolean("up_to_date")) summary = "Versão " + installed + " · Aplicativo atualizado.";
+            else summary = "Versão " + installed;
+            if (!summary.equals(settingsUpdateSummary.getText().toString())) settingsUpdateSummary.setText(summary);
+        }
+        if (settingsUpdateButton != null) {
+            int nextVisibility = hasOffer ? View.VISIBLE : View.GONE;
+            if (!offerLabel.equals(settingsUpdateButton.getText().toString())) {
+                settingsUpdateButton.setText(offerLabel);
+                settingsUpdateButton.setContentDescription(offerLabel);
+            }
+            if (settingsUpdateButton.getVisibility() != nextVisibility) settingsUpdateButton.setVisibility(nextVisibility);
+        }
+    }
+
+    private void openUpdateDialog() {
+        if (updateStatus == null || updateStatus.isNull("available") || updateStatus.optJSONObject("available") == null) return;
+        localInstallError = "";
+        if (updateDialog == null || !updateDialog.isShowing()) {
+            LinearLayout content = column();
+            content.setPadding(dp(20), dp(12), dp(20), dp(14));
+            updateDialogVersions = text(content, "", 14);
+            updateDialogProgressText = text(content, "", 13);
+            updateDialogProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            updateDialogProgressBar.setMax(1000);
+            content.addView(updateDialogProgressBar, new LinearLayout.LayoutParams(-1, -2));
+            updateDialogReadyText = text(content, "Atualização baixada e verificada.", 14);
+            updateDialogReadyHint = text(content, "A instalação atualizará o aplicativo preservando seus grupos e configurações.", 12);
+            updateDialogInstallButton = button(content, "Instalar atualização", this::installReadyApk);
+            updateDialogTestText = text(content, "Instalador de teste iniciado.", 13);
+            updateDialogError = text(content, "", 13);
+            updateDialogError.setTextColor(Color.rgb(228, 96, 86));
+            updateDialogRetryButton = button(content, "Tentar baixar novamente", () -> {
+                localInstallError = "";
+                call(object("action", "download_update"), this::renderUpdateStatus);
+            });
+            button(content, "Fechar atualização", () -> {
+                if (updateDialog != null) updateDialog.dismiss();
+            });
+            ScrollView scroller = new ScrollView(this); scroller.addView(content);
+            updateDialog = new AlertDialog.Builder(this).setTitle("Atualizar o Lira").setView(scroller).create();
+            updateDialog.setOnDismissListener(ignored -> {
+                updateDialog = null;
+                main.removeCallbacks(pollUpdate);
+            });
+            updateDialog.show();
+        }
+        if (optText(updateStatus, "ready_path").isEmpty() && !updateStatus.optBoolean("downloading")) {
+            call(object("action", "download_update"), this::renderUpdateStatus);
+        }
+        renderUpdateDialog();
+        main.removeCallbacks(pollUpdate);
+        main.postDelayed(pollUpdate, 250);
+    }
+
+    private void renderUpdateDialog() {
+        if (updateDialog == null || !updateDialog.isShowing() || updateStatus == null) return;
+        JSONObject available = updateStatus.isNull("available") ? null : updateStatus.optJSONObject("available");
+        if (available == null) {
+            updateDialog.dismiss();
+            return;
+        }
+        String installedText = optText(updateStatus, "installed_version");
+        String installed = installedText.isEmpty() ? installedVersion() : installedText;
+        String remoteVersion = optText(available, "version");
+        boolean downloading = updateStatus.optBoolean("downloading");
+        long downloadedBytes = updateStatus.optLong("downloaded_bytes");
+        long totalBytes = updateStatus.optLong("total_bytes");
+        String readyPath = optText(updateStatus, "ready_path");
+        String error = localInstallError.isEmpty() ? optText(updateStatus, "error") : localInstallError;
+        boolean testStarted = updateStatus.optBoolean("test_started");
+
+        updateDialogVersions.setText("Versão " + installed + " → " + remoteVersion);
+        updateDialogProgressText.setVisibility(downloading ? View.VISIBLE : View.GONE);
+        updateDialogProgressBar.setVisibility(downloading ? View.VISIBLE : View.GONE);
+        if (downloading) {
+            int percent = totalBytes > 0 ? (int) Math.min(100, (downloadedBytes * 100) / totalBytes) : 0;
+            int barProgress = totalBytes > 0 ? (int) Math.min(1000, (downloadedBytes * 1000) / totalBytes) : 0;
+            updateDialogProgressText.setText("Baixando atualização… (" + percent + "%)");
+            updateDialogProgressBar.setProgress(barProgress);
+        }
+        boolean readyToInstall = !downloading && !readyPath.isEmpty();
+        updateDialogReadyText.setVisibility(readyToInstall ? View.VISIBLE : View.GONE);
+        updateDialogReadyHint.setVisibility(readyToInstall ? View.VISIBLE : View.GONE);
+        updateDialogInstallButton.setVisibility(readyToInstall ? View.VISIBLE : View.GONE);
+        updateDialogTestText.setVisibility(testStarted ? View.VISIBLE : View.GONE);
+        updateDialogError.setVisibility(error.isEmpty() ? View.GONE : View.VISIBLE);
+        updateDialogError.setText(error);
+        updateDialogRetryButton.setVisibility(!downloading && readyPath.isEmpty() && !error.isEmpty() ? View.VISIBLE : View.GONE);
+    }
+
+    private void installReadyApk() {
+        if (updateStatus == null) return;
+        String fileName = optText(updateStatus, "file_name");
+        Uri apkUri = ApkProvider.contentUri(this, fileName);
+        if (apkUri == null || !ApkProvider.verifyOpenable(this, apkUri)) {
+            localInstallError = "Arquivo de atualização indisponível.";
+            renderUpdateDialog();
+            return;
+        }
+        Intent install = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(apkUri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (updateStatus.optBoolean("test_mode")) {
+            if (!"application/vnd.android.package-archive".equals(getContentResolver().getType(apkUri))
+                    || getPackageManager().resolveActivity(install, 0) == null) {
+                localInstallError = "Instalador Android indisponível.";
+                renderUpdateDialog();
+                return;
+            }
+            call(object("action", "mark_update_installed", "uri", apkUri.toString()), this::renderUpdateStatus);
+            return;
+        }
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallAfterPermission = true;
+            try {
+                startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())), REQUEST_UNKNOWN_SOURCES);
+            } catch (ActivityNotFoundException unavailable) {
+                pendingInstallAfterPermission = false;
+                localInstallError = "Permita instalar aplicativos desta fonte nas configurações do Android.";
+                renderUpdateDialog();
+            }
+            return;
+        }
+        try {
+            startActivity(install);
+        } catch (RuntimeException error) {
+            localInstallError = "Não foi possível abrir o instalador. Tente novamente.";
+            renderUpdateDialog();
+        }
+    }
+
+    private void resumePendingInstall() {
+        if (!pendingInstallAfterPermission) return;
+        pendingInstallAfterPermission = false;
+        if (updateStatus == null || optText(updateStatus, "ready_path").isEmpty()) return;
+        if (getPackageManager().canRequestPackageInstalls()) {
+            installReadyApk();
+        } else {
+            localInstallError = "Permita instalar aplicativos desta fonte para concluir a atualização.";
+            renderUpdateDialog();
+        }
+    }
+
     private void notice(String message) { if (!isDestroyed()) Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }
     private void call(JSONObject request, Consumer<JSONObject> success) { call(request, success, () -> {}); }
     private void call(JSONObject request, Consumer<JSONObject> success, Runnable failed) {

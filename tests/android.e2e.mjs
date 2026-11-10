@@ -1,4 +1,5 @@
 import {spawn,spawnSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import {createServer} from 'node:net'
 import {mkdtempSync,mkdirSync,readFileSync,existsSync,openSync,closeSync,writeFileSync,appendFileSync} from 'node:fs'
 import {join,resolve,dirname} from 'node:path'
@@ -49,21 +50,26 @@ try {
   // Reduce rendering work while preserving the Pixel 6's logical viewport.
   android('shell','wm','size','720x1600');android('shell','wm','density','280')
   const relayPort=await port(),apiPort=await port()
+  const updatesDir=join(data,'updates');mkdirSync(updatesDir,{recursive:true})
   start(process.execPath,[join(root,'tests/fixtures/native-catalog-server.cjs'),data,String(relayPort)],'catalog')
+  start(process.execPath,[join(root,'tests/fixtures/native-update-server.cjs'),updatesDir],'updates')
   await wait(()=>existsSync(join(data,'relay-address.txt')),'catálogo local')
+  await wait(()=>existsSync(join(updatesDir,'endpoint.txt')),'servidor de atualizações')
   const catalog=readFileSync(join(data,'endpoint-1.txt'),'utf8'),relayAddress=readFileSync(join(data,'relay-address.txt'),'utf8')
+  const updatesEndpoint=readFileSync(join(updatesDir,'endpoint.txt'),'utf8')
   const node=process.env.LIRA_P2P_NODE || join(root,'target/release/lira-p2p-node'+(process.platform==='win32'?'.exe':''))
   const peer=process.env.LIRA_ANDROID_PEER || join(root,'android/rust/target/release/examples/test_peer'+(process.platform==='win32'?'.exe':''))
   start(node,['--data',join(data,'relay'),'--listen',`/ip4/127.0.0.1/tcp/${relayPort}/ws`,'--advertise',relayAddress,'--catalog-url',catalog],'relay')
   start(peer,[join(data,'peer'),catalog,String(apiPort)],'peer')
   await wait(async()=>{try{return(await fetch(`http://127.0.0.1:${apiPort}/api`,{method:'POST',body:'{"action":"snapshot"}'})).ok}catch{return false}},'participante Rust')
-  for(const value of [new URL(catalog).port,relayAddress.split('/')[4],apiPort]){android('reverse',`tcp:${value}`,`tcp:${value}`);reversed.push(value)}
+  for(const value of [new URL(catalog).port,new URL(updatesEndpoint).port,relayAddress.split('/')[4],apiPort]){android('reverse',`tcp:${value}`,`tcp:${value}`);reversed.push(value)}
   const apk=process.env.LIRA_ANDROID_APK || join(root,'android/app/build/outputs/apk/debug/app-debug.apk')
   const tests=join(root,'android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk')
   android('install','-r',apk);android('install','-r',tests);android('shell','pm','clear','dev.lira.clean')
   android('shell','pm','grant','dev.lira.clean','android.permission.POST_NOTIFICATIONS')
   android('shell','pm','grant','dev.lira.clean','android.permission.RECORD_AUDIO')
   android('shell','input','keyevent','KEYCODE_WAKEUP');android('shell','wm','dismiss-keyguard')
+  android('shell','settings','put','secure','immersive_mode_confirmations','confirmed')
   for(const restore of [false,true]){
     android('shell','am','force-stop','dev.lira.clean')
     const result=android('shell','am','instrument','-w','-r','-e','peer_api',`http://127.0.0.1:${apiPort}/api`,'-e','catalog',catalog,'-e','restore',String(restore),'dev.lira.clean.test/dev.lira.clean.LiraJourney')
@@ -72,6 +78,25 @@ try {
     if(!restore)for(const name of ['grupos','conversa','transmissao','transmissao-svc']){
       const capture=spawnSync(adb,['-s',device,'exec-out','run-as','dev.lira.clean','cat',`cache/${name}.png`],{windowsHide:true,timeout:10000,maxBuffer:4*1024*1024})
       if(capture.status===0 && capture.stdout.subarray(0,4).toString('hex')==='89504e47')writeFileSync(join(data,`${name}.png`),capture.stdout)
+    }
+    console.log(result.trim())
+  }
+  const expectedApk=readFileSync(join(updatesDir,'apk.bin'))
+  const expectedSha=createHash('sha256').update(expectedApk).digest('hex')
+  for(const scenario of ['current','older','preview','offline','bad-hash','retry','new']){
+    android('shell','am','force-stop','dev.lira.clean')
+    android('shell','run-as','dev.lira.clean','rm','-rf','files/profile/updates','files/profile/update-installer-test.json')
+    const result=android('shell','am','instrument','-w','-r','-e','peer_api',`http://127.0.0.1:${apiPort}/api`,'-e','catalog',catalog,'-e','updates',updatesEndpoint,'-e','update_case',scenario,'dev.lira.clean.test/dev.lira.clean.LiraJourney')
+    writeFileSync(join(data,`updates-${scenario}.txt`),result)
+    if(!result.includes('INSTRUMENTATION_CODE: -1') || result.includes('FAIL:'))throw new Error(result)
+    if(!existsSync(join(updatesDir,`checked-${scenario}`)))throw new Error(`O aplicativo Android não consultou o cenário de atualização: ${scenario}`)
+    if(scenario==='retry' || scenario==='new'){
+      const downloaded=spawnSync(adb,['-s',device,'exec-out','run-as','dev.lira.clean','cat','files/profile/updates/Lira-Clean-999.0.0.apk'],{windowsHide:true,timeout:10000,maxBuffer:4*1024*1024})
+      if(downloaded.status!==0 || !downloaded.stdout.equals(expectedApk))throw new Error(`O APK baixado difere da release no cenário ${scenario}.`)
+      const marker=JSON.parse(android('shell','run-as','dev.lira.clean','cat','files/profile/update-installer-test.json'))
+      if(marker.version!=='999.0.0' || marker.sha256!==expectedSha || marker.uri!=='content://dev.lira.clean.apk/updates/Lira-Clean-999.0.0.apk'){
+        throw new Error(`Marcador de instalação inválido no cenário ${scenario}: ${JSON.stringify(marker)}`)
+      }
     }
     console.log(result.trim())
   }

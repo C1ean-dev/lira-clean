@@ -93,14 +93,14 @@ configuração separada.
 
 ## Botão de atualização
 
-O Nativo consulta as releases em segundo plano na abertura e a cada seis horas. Após falha de rede, tenta novamente em um minuto, inclusive quando a Render está iniciando. O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável, publicada e com versão maior que a instalada, contendo o instalador Windows completo e SHA-256. Sem release nova, offline, em rascunhos ou prévias, o botão fica oculto.
+O Nativo e o aplicativo Android consultam as releases em segundo plano na abertura e a cada seis horas. Após falha de rede, tentam novamente em um minuto, inclusive quando a Render está iniciando. O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável, publicada e com versão maior que a instalada (ignorando `-preview` na versão local Android), contendo o pacote da plataforma com tamanho e SHA-256 válidos. Sem release nova, offline, em rascunhos ou prévias, o botão fica oculto.
 
-Ao clicar, baixa o instalador e confere tamanho e SHA-256. **Instalar atualização** só fica disponível depois da verificação. O botão abre o instalador e fecha a janela atual; o processo a aguardar é passado pelo parâmetro `/WAITPID`.
+Ao clicar, baixa o pacote, confere tamanho, cabeçalho e SHA-256 no núcleo Rust e libera **Instalar atualização** somente após a verificação. No Windows, o botão abre o instalador com `/WAITPID` e fecha a janela atual; no Android, solicita `REQUEST_INSTALL_PACKAGES` quando necessário e abre o instalador do sistema via `ApkProvider` (`content://`).
 
 Como o repositório é privado, os clientes não acessam sua API com um token. O serviço `lira-signaling` disponibiliza:
 
-- `GET /updates/lira-clean/latest`: versão e URL pública de download, ou 204 quando não há release estável válida.
-- `GET /updates/lira-clean/assets/:assetId`: transmite apenas o instalador selecionado da release válida.
+- `GET /updates/lira-clean/latest`: versão e URLs públicas de download (`installer` para Windows e `android` quando o APK de prévia está presente com SHA-256), ou 204 quando não há release estável válida.
+- `GET /updates/lira-clean/assets/:assetId`: transmite apenas o instalador ou APK selecionado da release válida.
 
 O token fica no servidor: `GITHUB_RELEASES_TOKEN`, com fallback para `GITHUB_REPORT_TOKEN` ou `GITHUB_TOKEN`. Ele precisa de `Contents: read` em `C1ean-dev/lira-clean`. A credencial não é enviada ao cliente nem ao host de download para o qual o GitHub redireciona. O serviço guarda o resultado da consulta por um minuto.
 

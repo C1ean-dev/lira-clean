@@ -99,7 +99,7 @@ fn playback<'local>(
 #[allow(deprecated)]
 const _: jni::NativeMethod = native_method! {
     java_type = "dev.lira.clean.NativeCore",
-    static extern fn start(context: JObject, path: JString, catalog: JString, h264: int) -> JString,
+    static extern fn start(context: JObject, path: JString, catalog: JString, h264: int, live_forwarding: int) -> JString,
 };
 #[allow(deprecated)]
 const _: jni::NativeMethod = native_method! {
@@ -126,6 +126,7 @@ fn start<'local>(
     path: JString<'local>,
     catalog: JString<'local>,
     h264: i32,
+    live_forwarding: i32,
 ) -> jni::errors::Result<JString<'local>> {
     let context = env.new_global_ref(context)?;
     let vm = env.get_java_vm()?;
@@ -139,9 +140,11 @@ fn start<'local>(
     });
     let path = path.to_string();
     let catalog = catalog.to_string();
+    let forwarding = live_forwarding != 0;
     let result = match CORE.lock() {
         Ok(mut core) => {
-            if core.is_some() {
+            if let Some(existing) = core.as_ref() {
+                existing.set_live_forwarding(forwarding);
                 json!({"ok":true})
             } else {
                 match MobileCore::start(
@@ -154,6 +157,7 @@ fn start<'local>(
                     Ok(mut value) => {
                         value.h264 = h264 & 1 != 0;
                         value.svc = h264 & 2 != 0;
+                        value.set_live_forwarding(forwarding);
                         *core = Some(value);
                         json!({"ok":true})
                     }

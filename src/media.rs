@@ -48,6 +48,7 @@ pub struct Peer {
     activity: AtomicU32,
     wants_voice: AtomicBool,
     request_voice: watch::Sender<bool>,
+    wants_live: AtomicBool,
     live: Mutex<BTreeMap<u8, watch::Sender<bool>>>,
     live_generation: AtomicU64,
     video_detail: Mutex<Option<(Instant, bool)>>,
@@ -66,6 +67,7 @@ impl Peer {
             activity: AtomicU32::new(0),
             wants_voice: AtomicBool::new(true),
             request_voice: watch::channel(true).0,
+            wants_live: AtomicBool::new(false),
             live: Mutex::new(BTreeMap::new()),
             live_generation: AtomicU64::new(0),
             video_detail: Mutex::new(None),
@@ -73,10 +75,15 @@ impl Peer {
             stop: watch::channel(false).0,
         }
     }
+
+    pub fn watching(&self) -> bool {
+        self.wants_live.load(Relaxed)
+    }
 }
 
 struct Scope {
     session: String,
+    invite: Option<Invite>,
     peers: BTreeMap<PeerId, Arc<Peer>>,
     bus: Bus,
 }
@@ -193,7 +200,7 @@ impl Media {
         identity: libp2p::identity::Keypair,
         forwarders: Vec<PeerId>,
     ) -> io::Result<Self> {
-        let hub = Arc::new(Hub::new(&runtime, identity, control.clone(), false)?);
+        let hub = Arc::new(Hub::new(&runtime, identity, control.clone(), true)?);
         hub.set_public_forwarders(forwarders);
         let mut incoming = control.accept(PROTOCOL).map_err(io::Error::other)?;
         let mut legacy = control.accept(LEGACY_PROTOCOL).map_err(io::Error::other)?;
@@ -372,6 +379,7 @@ impl Media {
                 .map(Arc::new);
             *scope = Some(Scope {
                 session: session.to_owned(),
+                invite: invite.clone(),
                 peers: BTreeMap::new(),
                 bus: Bus {
                     packets: broadcast::channel(24).0,
@@ -385,6 +393,7 @@ impl Media {
         let Some(current) = scope.as_mut() else {
             return Err(io::Error::other("A chamada está indisponível."));
         };
+        current.invite = invite.clone();
         let wanted: BTreeMap<PeerId, Participant> = people
             .into_iter()
             .filter_map(|person| {
@@ -448,19 +457,57 @@ impl Media {
         self.hub.clear();
     }
 
+    pub fn forwarding(&self) -> bool {
+        self.hub.forwarding()
+    }
+
     pub fn set_forwarding(&self, enabled: bool) {
+        if self.hub.forwarding() == enabled {
+            return;
+        }
         self.hub.set_forwarding(enabled);
         if let Ok(scope) = self.scope.lock()
             && let Some(scope) = scope.as_ref()
         {
-            for peer in scope.peers.values() {
+            for (id, peer) in &scope.peers {
                 if let Ok(mut subscriptions) = peer.live.lock() {
                     peer.live_generation.fetch_add(1, Relaxed);
                     for (_, stop) in std::mem::take(&mut *subscriptions) {
                         stop.send_replace(true);
                     }
                 }
+                if let Some(invite) = &scope.invite {
+                    self.subscribe_live(*id, peer, invite);
+                }
             }
+        }
+    }
+
+    pub fn set_watching(&self, id: &str, watching: bool) {
+        let Ok(scope) = self.scope.lock() else {
+            return;
+        };
+        let Some(scope) = scope.as_ref() else {
+            return;
+        };
+        let Some((peer_id, peer)) = scope.peers.iter().find(|(_, peer)| peer.person.id == id)
+        else {
+            return;
+        };
+        peer.wants_live.store(watching, Relaxed);
+        if !watching {
+            peer.live_generation.fetch_add(1, Relaxed);
+            if let Ok(mut subscriptions) = peer.live.lock() {
+                for (_, stop) in std::mem::take(&mut *subscriptions) {
+                    stop.send_replace(true);
+                }
+            }
+            peer.waiting_for_live.store(false, Relaxed);
+            if let Ok(mut incoming) = peer.incoming.lock() {
+                incoming.clear_screen();
+            }
+        } else if let Some(invite) = &scope.invite {
+            self.subscribe_live(*peer_id, peer, invite);
         }
     }
 
@@ -474,23 +521,31 @@ impl Media {
         };
         let (sharing, request_keyframe) =
             peer.incoming.lock().map_or((false, false), |mut incoming| {
+                let watching = peer.wants_live.load(Relaxed);
                 (
                     incoming.sharing,
-                    incoming.sharing && incoming.take_keyframe_request(Instant::now()),
+                    incoming.sharing && watching && incoming.take_keyframe_request(Instant::now()),
                 )
             });
+        if !sharing {
+            peer.wants_live.store(false, Relaxed);
+        }
+        let watching = peer.wants_live.load(Relaxed);
         if request_keyframe {
             self.hub
                 .request_keyframe(&self.runtime, id, &peer.person.session, invite);
         }
-        if !sharing {
-            peer.live_generation.fetch_add(1, Relaxed);
-            for track in [2, 3, 4] {
-                if let Some(stop) = subscriptions.remove(&track) {
-                    stop.send_replace(true);
+        if !sharing || !watching {
+            if !subscriptions.is_empty() || !sharing {
+                peer.live_generation.fetch_add(1, Relaxed);
+                for track in [2, 3, 4] {
+                    if let Some(stop) = subscriptions.remove(&track) {
+                        stop.send_replace(true);
+                    }
                 }
             }
             peer.waiting_for_live.store(false, Relaxed);
+            return;
         }
         let detail = peer.person.svc
             && peer.video_detail.lock().ok().is_some_and(|detail| {
@@ -794,6 +849,23 @@ async fn read(
         if matches!(kind, Kind::MuteMic | Kind::Leave) {
             peer.activity.store(0, Relaxed);
         }
+        if matches!(kind, Kind::StopShare | Kind::Leave) {
+            peer.wants_live.store(false, Relaxed);
+            peer.live_generation.fetch_add(1, Relaxed);
+            if let Ok(mut subscriptions) = peer.live.lock() {
+                for (_, stop) in std::mem::take(&mut *subscriptions) {
+                    stop.send_replace(true);
+                }
+            }
+            peer.waiting_for_live.store(false, Relaxed);
+        }
+        if matches!(
+            kind,
+            Kind::WindowSound | Kind::Picture | Kind::PictureEnhanced
+        ) && !peer.wants_live.load(Relaxed)
+        {
+            continue;
+        }
         if compressed {
             let mut pcm = [0_i16; 480];
             let count = decoder
@@ -1056,7 +1128,12 @@ mod tests {
                 })
                 .collect::<Vec<u8>>()
         };
+        assert!(actors[0].0.forwarding());
+        assert!(actors[1].0.forwarding());
+        let source_id = actors[0].0.local.to_string();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut watching_started = false;
+        let mut quiet_ticks = 0_u8;
         let mut microphone_muted = false;
         loop {
             for (index, (media, handle, _, session)) in actors.iter().enumerate() {
@@ -1092,7 +1169,20 @@ mod tests {
             outgoing.media(Kind::Picture, jpeg.clone());
             if let Some(peer) = actors[1].0.peers().first() {
                 let mut incoming = peer.incoming.lock().unwrap();
-                if incoming.take_picture().is_some_and(|picture| {
+                if !watching_started {
+                    assert!(!peer.watching());
+                    assert!(incoming.take_picture().is_none());
+                    assert_eq!(incoming.window_level, 0.0);
+                    if incoming.sharing {
+                        quiet_ticks += 1;
+                        if quiet_ticks >= 8 {
+                            drop(incoming);
+                            watching_started = true;
+                            actors[1].0.set_watching(&source_id, true);
+                            continue;
+                        }
+                    }
+                } else if incoming.take_picture().is_some_and(|picture| {
                     jpeg_decoder::Decoder::new(std::io::Cursor::new(picture))
                         .decode()
                         .is_ok()
@@ -1115,6 +1205,8 @@ mod tests {
             sleep(Duration::from_millis(30)).await;
         }
         let viewer = actors[1].0.peers().remove(0);
+        // Redundant forwarding confirmation must not tear down an active stream.
+        actors[1].0.set_forwarding(true);
         {
             let incoming = viewer.incoming.lock().unwrap();
             let (frames, bytes) = incoming.picture_rates();
@@ -1131,6 +1223,7 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(!viewer.watching());
         {
             let mut incoming = viewer.incoming.lock().unwrap();
             assert!(incoming.take_picture().is_none());
@@ -1140,7 +1233,7 @@ mod tests {
             assert_eq!(incoming.next_sample(), 0.0);
         }
         // Drive subscription teardown, then start again with the same peer ID.
-        // Re-entering must establish media rather than retaining a stopped track.
+        // Re-entering must require opting in again before establishing media.
         for (media, _, _, session) in &actors {
             let people = media
                 .peers()
@@ -1150,6 +1243,7 @@ mod tests {
             media.sync(session, people, Some(invite.clone())).unwrap();
         }
         outgoing.control(Kind::Share).unwrap();
+        let mut re_watched = false;
         timeout(Duration::from_secs(15), async {
             loop {
                 for (media, _, _, session) in &actors {
@@ -1164,7 +1258,16 @@ mod tests {
                 outgoing.media(Kind::WindowSound, tone(0.23));
                 {
                     let mut incoming = viewer.incoming.lock().unwrap();
-                    if incoming.take_picture().is_some() && incoming.window_level > 0.01 {
+                    if !re_watched {
+                        assert!(!viewer.watching());
+                        assert!(incoming.take_picture().is_none());
+                        assert_eq!(incoming.window_level, 0.0);
+                        if incoming.sharing {
+                            drop(incoming);
+                            re_watched = true;
+                            actors[1].0.set_watching(&source_id, true);
+                        }
+                    } else if incoming.take_picture().is_some() && incoming.window_level > 0.01 {
                         break;
                     }
                 }

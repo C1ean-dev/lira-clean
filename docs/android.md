@@ -47,12 +47,16 @@ para transmitir. O áudio pode continuar com a tela fechada enquanto a chamada
 estiver ativa. Sair da chamada libera os dispositivos e restaura o modo de áudio.
 O Android aplica as restrições de permissão e foco de áudio do sistema. A saída
 inicial usa o modo de comunicação do aparelho, incluindo fones conectados.
-O Android pode assistir às telas compartilhadas pelos participantes da chamada,
-com vídeo JPEG e áudio da fonte recebidos pelo mesmo núcleo Rust do desktop.
+O Android pode assistir às telas compartilhadas pelos participantes da chamada:
+toque em **Assistir à live** para começar a receber o vídeo e o áudio da fonte
+pelo mesmo núcleo Rust do desktop, e use o botão **Tela cheia** para ampliar a
+reprodução por toda a tela (ou **Parar de assistir** para encerrar a recepção).
 O botão **i** no canto superior esquerdo mostra a resolução decodificada, FPS e
 bitrate de vídeo recebidos no último segundo, codec e estado de reconexão.
 Parar a transmissão, trocar a fonte ou sair da chamada limpa a imagem e as
 estatísticas; quadros de uma decodificação anterior são descartados.
+A distribuição da live pela árvore P2P permanece ativa automaticamente fora de
+redes móveis (Wi-Fi/Ethernet) e é desativada automaticamente em dados móveis.
 Arquivos, câmera, iniciar uma transmissão de tela e chamadas privadas Android
 ficam fora desta versão. Ao entrar em um grupo, o Android recebe o histórico que os outros
 participantes atualizados ainda têm em memória, com até 100 mensagens por sala
@@ -108,7 +112,10 @@ O teste de ponta a ponta exige um emulador isolado; recusa dispositivos físicos
 pois limpa os dados de `dev.lira.clean` nesse emulador. Usa os controles reais da
 interface para salvar nome, criar sala, copiar convite, entrar na sala de outro
 participante Rust e trocar mensagens nos dois sentidos por relay WS. Reinicia o
-processo e confirma o perfil e as salas restaurados. Fecha a tela e remove a
+processo e confirma o perfil e as salas restaurados. Também valida a verificação
+automática de atualizações contra um servidor local em cenários atual, antigo,
+prévia, offline, SHA-256 inválido, nova tentativa após falha e download válido
+com acionamento da interface **Instalar atualização**. Fecha a tela e remove a
 tarefa dos recentes, inicia uma chamada real pelo participante Rust, verifica
 o aviso sem duplicação e abre a sala tocando na notificação. Entra na chamada,
 mede áudio sintético nos dois sentidos antes da saída física silenciada, testa
@@ -158,6 +165,16 @@ Veja [Publicação local](releases.md) para os pré-requisitos e logs.
 As prévias usam a chave de depuração persistente da máquina local. Preserve a
 chave para atualizar instalações sem troca de assinatura. Para distribuição
 definitiva, configure uma chave de assinatura própria.
+
+Quando há internet, o aplicativo consulta as releases em segundo plano ao
+abrir e a cada seis horas (repetindo em um minuto após falha de rede), exibindo
+**Atualizar para X.Y.Z** na tela inicial e em **Configurações → Atualizações**
+apenas para uma release estável maior que a instalada (desconsiderando o sufixo
+`-preview` da compilação local) com APK ARM64 e SHA-256 válidos. O download é
+gravado de forma atômica, conferido por tamanho, cabeçalho APK (`PK`) e SHA-256
+no núcleo Rust e entregue ao instalador do Android por `ApkProvider`,
+solicitando permissão de fontes desconhecidas (`REQUEST_INSTALL_PACKAGES`)
+quando necessária.
 
 O empacotamento inclui os avisos de licença das dependências e o fonte original
 de `attohttpc 0.30.1`, usado pelo UPnP sob MPL-2.0. Os avisos podem ser consultados

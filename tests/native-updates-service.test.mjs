@@ -4,42 +4,79 @@ import { createServer } from 'node:http'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { apk } from '../scripts/local-release.mjs'
-import { createNativeUpdates, releaseUpdate, INSTALLER } from '../services/native-updates.mjs'
+import { createNativeUpdates, releaseUpdate, INSTALLER, APK } from '../services/native-updates.mjs'
 
 const binary = Buffer.from('MZ-installer-fixture')
+const apkBinary = Buffer.from('PK\x03\x04-apk-fixture')
 const release = () => ({ tag_name: 'v0.1.1', draft: false, prerelease: false, assets: [
   { id: 42, state: 'uploaded', name: INSTALLER,
     size: binary.length, digest: `sha256:${createHash('sha256').update(binary).digest('hex')}` },
   { id: 43, state: 'uploaded', name: apk },
   { id: 44, state: 'uploaded', name: 'SHA256SUMS.txt' },
 ] })
+const releaseWithApk = () => {
+  const item = release()
+  item.assets[1] = { id: 43, state: 'uploaded', name: APK,
+    size: apkBinary.length, digest: `sha256:${createHash('sha256').update(apkBinary).digest('hex')}` }
+  return item
+}
 
 test('only complete stable releases with the native Windows installer are offered', () => {
+  assert.equal(APK, apk)
   assert.equal(releaseUpdate(release(), 'https://updates.test').version, '0.1.1')
+  assert.equal(releaseUpdate(release(), 'https://updates.test').android, undefined)
+  const withApk = releaseWithApk()
+  const offered = releaseUpdate(withApk, 'https://updates.test')
+  assert.deepEqual(offered.android, {
+    url: 'https://updates.test/assets/43',
+    size: apkBinary.length,
+    sha256: createHash('sha256').update(apkBinary).digest('hex'),
+  })
   for (const change of [{ draft: true }, { prerelease: true }, { tag_name: 'v0.1.1-beta' }, { assets: [] }]) {
     assert.equal(releaseUpdate({ ...release(), ...change }, 'https://updates.test'), null)
   }
   const malformed = release(); malformed.assets[0].digest = null
   assert.equal(releaseUpdate(malformed, 'https://updates.test'), null)
+  const malformedApk = releaseWithApk(); malformedApk.assets[1].digest = null
+  assert.equal(releaseUpdate(malformedApk, 'https://updates.test').android, undefined)
 })
 
-test('private release metadata and installer are proxied without disclosing the bot token', async t => {
+async function startUpdateProxy(t, getRelease, now = Date.now) {
   let rawHeaders
-  const service = createNativeUpdates({ env: { GITHUB_RELEASES_TOKEN: 'private-token' }, baseUrl: 'https://updates.test', fetch: async (url, options) => {
-    if (url.includes('/releases?')) return new Response(JSON.stringify([release()]))
-    if (url.includes('/releases/assets/')) return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/file.exe?signature=abc' } })
-    rawHeaders = options.headers
-    return new Response(binary)
-  } })
+  const service = createNativeUpdates({
+    env: { GITHUB_RELEASES_TOKEN: 'private-token' },
+    baseUrl: 'https://updates.test',
+    now,
+    fetch: async (url, options) => {
+      if (url.includes('/releases?')) return new Response(JSON.stringify([getRelease()]))
+      if (url.includes('/releases/assets/42')) return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/file.exe?signature=abc' } })
+      if (url.includes('/releases/assets/43')) return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/file.apk?signature=abc' } })
+      rawHeaders = options.headers
+      return new Response(url.includes('file.apk') ? apkBinary : binary)
+    },
+  })
   const server = createServer((req, res) => {
     if (req.url === '/latest') return service.latest(req, res)
     req.params = { assetId: req.url.slice(1) }; return service.asset(req, res)
   }).listen(0, '127.0.0.1')
   await once(server, 'listening'); t.after(() => server.close())
-  const origin = `http://127.0.0.1:${server.address().port}`
-  const metadata = await (await fetch(origin + '/latest')).json()
+  return { origin: `http://127.0.0.1:${server.address().port}`, lastRawHeaders: () => rawHeaders }
+}
+
+test('private release metadata and installer are proxied without disclosing the bot token', async t => {
+  const withoutApk = await startUpdateProxy(t, release)
+  const metadata = await (await fetch(withoutApk.origin + '/latest')).json()
   assert.equal(JSON.stringify(metadata).includes('private-token'), false)
-  assert.deepEqual(Buffer.from(await (await fetch(origin + '/42')).arrayBuffer()), binary)
-  assert.equal(rawHeaders, undefined)
-  assert.equal((await fetch(origin + '/43')).status, 404)
+  assert.deepEqual(Buffer.from(await (await fetch(withoutApk.origin + '/42')).arrayBuffer()), binary)
+  assert.equal(withoutApk.lastRawHeaders(), undefined)
+  assert.equal((await fetch(withoutApk.origin + '/43')).status, 404)
+
+  const withApk = await startUpdateProxy(t, releaseWithApk, () => Date.now() + 120000)
+  const apkMeta = await (await fetch(withApk.origin + '/latest')).json()
+  assert.equal(apkMeta.android.url, 'https://updates.test/assets/43')
+  const apkResponse = await fetch(withApk.origin + '/43')
+  assert.equal(apkResponse.status, 200)
+  assert.equal(apkResponse.headers.get('content-disposition'), `attachment; filename="${APK}"`)
+  assert.deepEqual(Buffer.from(await apkResponse.arrayBuffer()), apkBinary)
+  assert.equal(withApk.lastRawHeaders(), undefined)
 })

@@ -5,7 +5,7 @@ final class NativeCore {
     private NativeCore() {}
     // The JNI JObject signature is java.lang.Object. Callers supply the
     // application Context, retained by Rust for Android's DNS integration.
-    static native String start(Object application, String profilePath, String fixtureCatalog, int h264);
+    static native String start(Object application, String profilePath, String fixtureCatalog, int h264, int liveForwarding);
     static native String request(String json);
     static native void stop();
     static native void capture(short[] pcm);

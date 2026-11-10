@@ -685,6 +685,8 @@ function Test-InternetSession {
         Click-Control $mika 'Entrar na chamada'
         Click-Control $nara 'Entrar na chamada'
         $null = Wait-InternetControl $mika 'Chamada conectada · 1 pares'
+        Wait-Absent $mika 'Ajudar a distribuir a live (usa upload)'
+        Wait-Absent $nara 'Ajudar a distribuir a live (usa upload)'
         Click-Control $mika 'Ativar microfone'
         $null = Wait-InternetControl $nara 'Voz de Mika recebida'
         Click-Control $mika 'Silenciar microfone'
@@ -693,6 +695,7 @@ function Test-InternetSession {
             foreach ($withAudio in @($false, $true)) {
                 Click-Control $mika 'Compartilhar tela'
                 Click-Control $mika 'Atualizar janelas'
+                $null = Wait-Control $mika 'Tela 1'
                 Click-Control $mika 'Janelas'
                 Click-Control $mika 'Fonte nativa de teste'
                 $null = Wait-Control $mika 'Prévia da fonte pronta'
@@ -700,6 +703,11 @@ function Test-InternetSession {
                 Click-Control $mika 'Iniciar compartilhamento'
                 Assert-NativeCaptureStarted $mika
                 $null = Wait-InternetControl $nara 'Tela de Mika'
+                $null = Wait-InternetControl $nara 'Assistir à live'
+                Wait-Absent $nara 'Tela cheia'
+                Wait-Absent $nara 'Som da janela recebido'
+                Click-Control $nara 'Assistir à live'
+                $null = Wait-InternetControl $nara 'Tela cheia'
                 Click-Control $nara 'i'
                 if ($withAudio) {
                     $null = Wait-InternetControl $nara 'Som da janela recebido'
@@ -712,8 +720,13 @@ function Test-InternetSession {
                     Wait-Absent $nara 'Reconectando à transmissão'
                 }
                 Assert-ReceivedVideoRates $nara
+                Click-Control $nara 'Tela cheia'
+                $null = Wait-Control $nara 'Sair da tela cheia'
+                Click-Control $nara 'Sair da tela cheia'
+                $null = Wait-Control $nara 'Tela cheia'
                 Click-Control $mika 'Parar compartilhamento'
                 Wait-Absent $nara 'Tela de Mika'
+                Wait-Absent $nara 'Assistir à live'
             }
         }
         Close-Prototype $script:app
@@ -1021,6 +1034,11 @@ try {
     Assert-NativeCaptureStarted $mika
     Wait-Absent $mika 'Iniciar compartilhamento'
     $null = Wait-Control $nara 'Tela de Mika'
+    $null = Wait-Control $nara 'Assistir à live'
+    Wait-Absent $nara 'Tela cheia'
+    Wait-Absent $nara 'Som da janela recebido'
+    Click-Control $nara 'Assistir à live'
+    $null = Wait-Control $nara 'Tela cheia'
     Click-Control $nara 'i'
     $null = Wait-Control $nara 'Estatísticas da transmissão'
     Assert-ReceivedVideoRates $nara
@@ -1030,10 +1048,23 @@ try {
     $null = Wait-Control $nara 'Microfone de Mika silenciado'
     Click-Control $nara 'Ativar áudio'
     $null = Wait-Control $nara 'Desativar áudio'
+    Click-Control $nara 'Tela cheia'
+    $null = Wait-Control $nara 'Sair da tela cheia'
+    Click-Control $nara 'i'
+    $null = Wait-Control $nara 'Estatísticas da transmissão'
+    Click-Control $nara 'Sair da tela cheia'
+    $null = Wait-Control $nara 'Tela cheia'
+    Click-Control $nara 'Parar de assistir'
+    $null = Wait-Control $nara 'Assistir à live'
+    Wait-Absent $nara 'Estatísticas da transmissão'
+    Wait-Absent $nara 'Som da janela recebido'
+    Click-Control $nara 'Assistir à live'
+    $null = Wait-Control $nara 'Som da janela recebido'
     Click-Control $nara 'i'
     $null = Wait-Control $nara 'Estatísticas da transmissão'
     Click-Control $mika 'Parar compartilhamento'
     Wait-Absent $nara 'Tela de Mika'
+    Wait-Absent $nara 'Assistir à live'
     Wait-Absent $nara 'Estatísticas da transmissão'
     Wait-Absent $nara 'Som da janela recebido'
 

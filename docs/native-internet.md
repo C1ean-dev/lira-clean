@@ -104,10 +104,7 @@ continuamente imagens antes do horário previsto quando a trilha de áudio abre
 com um pacote atrasado. O painel **i** indica quando o relógio comum está ativo. Clientes e
 pacotes antigos continuam usando a reprodução anterior.
 
-Marque **Ajudar a distribuir a live (usa upload)** para autorizar o uso do seu
-upload. Nós públicos com a função `media` também podem encaminhar. Sem uma vaga
-na árvore, o espectador aguarda. Os microfones usam streams autenticados entre
-os participantes e cada receptor sinaliza quais vozes deseja receber.
+Quando um participante inicia uma live, os demais clicam em **Assistir à live** para começar a receber vídeo e áudio da tela (e podem ampliar para **Tela cheia** ou usar **Parar de assistir**). A redistribuição na árvore da live fica sempre ativa no desktop e no Wi-Fi/Ethernet do celular, desativando-se automaticamente quando o celular usa redes móveis. Nós públicos com a função `media` também podem encaminhar. Sem uma vaga na árvore, o espectador aguarda. Os microfones usam streams autenticados entre os participantes e cada receptor sinaliza quais vozes deseja receber.
 
 ## Entrada pelo criador ou por outro participante
 

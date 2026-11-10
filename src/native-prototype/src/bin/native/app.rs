@@ -1,16 +1,19 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed},
         mpsc::{self, Receiver, Sender},
     },
+    thread,
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
+use eframe::egui::{
+    self, Color32, RichText, StrokeKind, TextureHandle, TextureOptions, WidgetInfo, WidgetType,
+};
 use lira_clean::media::video::AvcPicture;
 use lira_clean::{
     call::{self, Action as CallAction},
@@ -76,6 +79,37 @@ impl ShareSource {
             Self::Display(_) => Ok(audio::Source::System),
         }
     }
+
+    fn thumbnail(
+        self,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<egui::ColorImage, String> {
+        match self {
+            Self::Window(window) => video::capture_thumbnail(window, timeout, cancelled),
+            Self::Display(display) => video::capture_thumbnail(display, timeout, cancelled),
+        }
+    }
+}
+
+#[derive(Default)]
+enum SourcePreview {
+    #[default]
+    Pending,
+    Ready(TextureHandle),
+    Unavailable,
+}
+
+struct PreviewJob {
+    cancelled: Arc<AtomicBool>,
+    active_windows: Arc<AtomicBool>,
+    results: Receiver<(usize, Option<egui::ColorImage>)>,
+}
+
+impl Drop for PreviewJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Relaxed);
+    }
 }
 
 struct Recording {
@@ -139,6 +173,8 @@ pub struct App {
     playback: Option<(audio::Job, Receiver<String>)>,
     output_muted: Arc<AtomicBool>,
     sources: Vec<(ShareSource, String)>,
+    source_previews: Vec<SourcePreview>,
+    preview_job: Option<PreviewJob>,
     selected_source: Option<usize>,
     preview: Option<(video::Session, Receiver<Vec<u8>>)>,
     preview_image: Option<TextureHandle>,
@@ -148,6 +184,8 @@ pub struct App {
     pictures: BTreeMap<String, (TextureHandle, u8)>,
     decoders: BTreeMap<String, avc::Decoder>,
     picture_info: Option<String>,
+    fullscreen_peer: Option<String>,
+    fullscreen_active: bool,
     own_avatar: avatar::Preview,
     friend_avatar: avatar::Preview,
     draft_avatar: avatar::Preview,
@@ -159,7 +197,6 @@ pub struct App {
     files: files::Files,
     file_job: Option<(Receiver<Result<(), String>>, &'static str)>,
     file_status: &'static str,
-    forward_upload: bool,
     reports: Arc<reports::Reports>,
     report_panel: reports::Panel,
     last_notice: String,
@@ -212,6 +249,8 @@ impl App {
             playback: None,
             output_muted: Arc::new(AtomicBool::new(false)),
             sources: Vec::new(),
+            source_previews: Vec::new(),
+            preview_job: None,
             selected_source: None,
             preview: None,
             preview_image: None,
@@ -221,6 +260,8 @@ impl App {
             pictures: Default::default(),
             decoders: Default::default(),
             picture_info: None,
+            fullscreen_peer: None,
+            fullscreen_active: false,
             own_avatar: Default::default(),
             friend_avatar: Default::default(),
             draft_avatar: Default::default(),
@@ -232,7 +273,6 @@ impl App {
             files,
             file_job: None,
             file_status: "",
-            forward_upload: false,
             reports,
             report_panel: Default::default(),
             last_notice: String::new(),
@@ -285,7 +325,7 @@ impl App {
     fn diagnostic_state(&self) -> String {
         let audio = self.profile_audio();
         format!(
-            "p2p={}; known_groups={}; participants={}; call_participants={}; private_conversation={}; call_active={}; microphone_active={}; screen_active={}; screen_audio_active={}; playback_active={}; download_or_upload_active={}; forward_upload={}; muted_test={}; rnnoise={}; echo={}; output_volume={}; microphone_gain={}",
+            "p2p={}; known_groups={}; participants={}; call_participants={}; private_conversation={}; call_active={}; microphone_active={}; screen_active={}; screen_audio_active={}; playback_active={}; download_or_upload_active={}; live_forwarding={}; muted_test={}; rnnoise={}; echo={}; output_volume={}; microphone_gain={}",
             self.snapshot.internet_status.unwrap_or("indisponível"),
             self.snapshot.groups.len(),
             self.snapshot.members.len(),
@@ -297,7 +337,7 @@ impl App {
             self.shared_audio.as_ref().is_some_and(|audio| audio.active),
             self.playback.is_some(),
             self.file_job.is_some(),
-            self.forward_upload,
+            self.media.forwarding(),
             self.quiet,
             audio.noise,
             audio.echo,
@@ -409,7 +449,6 @@ impl App {
             )?;
             self.sync_media(&session, view.peers)?;
             self.call = Some(session);
-            self.sources();
             self.start_playback(true);
             Ok(())
         });
@@ -456,7 +495,9 @@ impl App {
         self.pictures.clear();
         self.decoders.clear();
         self.picture_info = None;
+        self.fullscreen_peer = None;
         self.show_share = false;
+        self.clear_all_previews();
         if let Some(session) = self.call.take() {
             let _ = self.call_action(session, CallAction::Leave);
         }
@@ -498,7 +539,7 @@ impl App {
     }
 
     fn sources(&mut self) {
-        self.clear_preview();
+        self.clear_all_previews();
         self.sources.clear();
         if let Ok(displays) = Monitor::enumerate() {
             self.sources.extend(
@@ -523,6 +564,62 @@ impl App {
             }
             Err(error) => self.notice = error.to_string(),
         }
+        self.start_source_previews();
+    }
+
+    fn start_source_previews(&mut self) {
+        self.source_previews = std::iter::repeat_with(SourcePreview::default)
+            .take(self.sources.len())
+            .collect();
+        if self.sources.is_empty() {
+            return;
+        }
+        let queue: VecDeque<_> = self
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(index, (source, _))| (index, *source, matches!(source, ShareSource::Window(_))))
+            .collect();
+        let queue = Arc::new(Mutex::new(queue));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let active_windows = Arc::new(AtomicBool::new(self.share_windows));
+        let (sender, results) = mpsc::channel();
+        let workers = self.sources.len().min(2);
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let cancelled = Arc::clone(&cancelled);
+            let active_windows = Arc::clone(&active_windows);
+            let sender = sender.clone();
+            thread::spawn(move || {
+                while !cancelled.load(Relaxed) {
+                    let next = {
+                        let Ok(mut pending) = queue.lock() else {
+                            break;
+                        };
+                        let prefer_windows = active_windows.load(Relaxed);
+                        let position = pending
+                            .iter()
+                            .position(|(_, _, is_window)| *is_window == prefer_windows)
+                            .unwrap_or(0);
+                        pending.remove(position)
+                    };
+                    let Some((index, source, _)) = next else {
+                        break;
+                    };
+                    let image = source
+                        .thumbnail(Duration::from_millis(400), &cancelled)
+                        .ok();
+                    if cancelled.load(Relaxed) || sender.send((index, image)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        self.preview_job = Some(PreviewJob {
+            cancelled,
+            active_windows,
+            results,
+        });
     }
 
     fn clear_preview(&mut self) {
@@ -531,6 +628,12 @@ impl App {
         }
         self.preview_image = None;
         self.selected_source = None;
+    }
+
+    fn clear_all_previews(&mut self) {
+        self.clear_preview();
+        self.preview_job = None;
+        self.source_previews.clear();
     }
 
     fn select_source(&mut self, index: usize) {
@@ -568,7 +671,7 @@ impl App {
             target.audio().map(Some)
         };
         let target = *target;
-        self.clear_preview();
+        self.clear_all_previews();
         let outgoing = self.media.outgoing();
         let _ = outgoing.control(Kind::Share);
         match target.video(
@@ -1740,25 +1843,276 @@ impl App {
 
     fn call_ui(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         style::panel(style::CHAT, 20, 8).show(ui, |ui| self.call_controls(ui, theme));
-        if self.call.is_some() && !self.friends && self.snapshot.internet_status.is_some() {
-            if ui
-                .checkbox(
-                    &mut self.forward_upload,
-                    "Ajudar a distribuir a live (usa upload)",
-                )
-                .changed()
-            {
-                self.media.set_forwarding(self.forward_upload);
-            }
-            if self
+        if self.call.is_some()
+            && !self.friends
+            && self.snapshot.internet_status.is_some()
+            && self
                 .media
                 .peers()
                 .iter()
                 .any(|peer| peer.waiting_for_live.load(Relaxed))
-            {
-                ui.label("Aguardando capacidade da live");
+        {
+            ui.label("Aguardando capacidade da live");
+        }
+    }
+
+    fn sync_fullscreen_viewport(&mut self, ctx: &egui::Context, active: bool) {
+        if self.fullscreen_active != active {
+            self.fullscreen_active = active;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(active));
+        }
+    }
+
+    fn process_call_video(&mut self, ctx: &egui::Context) {
+        let peers = self.media.peers();
+        self.pictures
+            .retain(|id, _| peers.iter().any(|peer| &peer.person.id == id));
+        self.decoders
+            .retain(|id, _| peers.iter().any(|peer| &peer.person.id == id));
+        for peer in &peers {
+            let watching = peer.watching();
+            let (sharing, picture) = {
+                let Ok(mut incoming) = peer.incoming.lock() else {
+                    continue;
+                };
+                (
+                    incoming.sharing,
+                    if incoming.sharing && watching {
+                        incoming.take_picture()
+                    } else {
+                        None
+                    },
+                )
+            };
+            if !sharing || !watching {
+                self.pictures.remove(&peer.person.id);
+                self.decoders.remove(&peer.person.id);
+                continue;
+            }
+            let mut decoded = None;
+            if let Some(packet) = picture {
+                if let Some(frame) = AvcPicture::read(&packet) {
+                    if self
+                        .decoders
+                        .get(&peer.person.id)
+                        .is_none_or(|decoder| !decoder.accepts(&frame))
+                    {
+                        self.decoders.remove(&peer.person.id);
+                        if frame.keyframe
+                            && let Some(decoder) = if frame.temporal_layer.is_some() {
+                                avc::Decoder::new_svc(frame.width, frame.height)
+                            } else {
+                                avc::Decoder::new(frame.width, frame.height)
+                            }
+                        {
+                            self.decoders.insert(peer.person.id.clone(), decoder);
+                        }
+                    }
+                    if self
+                        .decoders
+                        .get(&peer.person.id)
+                        .is_none_or(|decoder| !decoder.submit(&frame))
+                        && let Ok(mut incoming) = peer.incoming.lock()
+                    {
+                        incoming.invalidate_video();
+                    }
+                } else {
+                    self.decoders.remove(&peer.person.id);
+                    decoded = video::decode(packet).map(|image| (image, 0));
+                }
+            }
+            if let Some(decoder) = self.decoders.get(&peer.person.id) {
+                match decoder.picture() {
+                    Ok(image) => decoded = image.map(|image| (image, decoder.codec())),
+                    Err(_) => {
+                        self.decoders.remove(&peer.person.id);
+                        if let Ok(mut incoming) = peer.incoming.lock() {
+                            incoming.invalidate_video();
+                        }
+                    }
+                }
+            }
+            if let Some((image, h264)) = decoded {
+                if let Some((texture, codec)) = self.pictures.get_mut(&peer.person.id) {
+                    texture.set(image, TextureOptions::LINEAR);
+                    *codec = h264;
+                } else {
+                    self.pictures.insert(
+                        peer.person.id.clone(),
+                        (
+                            ctx.load_texture(&peer.person.id, image, TextureOptions::LINEAR),
+                            h264,
+                        ),
+                    );
+                }
             }
         }
+        if let Some(active) = &self.fullscreen_peer {
+            let valid = peers.iter().any(|peer| {
+                &peer.person.id == active
+                    && peer.watching()
+                    && peer.incoming.lock().is_ok_and(|incoming| incoming.sharing)
+            });
+            if !valid {
+                self.fullscreen_peer = None;
+            }
+        }
+        if let Some(info_id) = &self.picture_info {
+            let valid = peers.iter().any(|peer| {
+                &peer.person.id == info_id
+                    && peer.watching()
+                    && self.pictures.contains_key(&peer.person.id)
+            });
+            if !valid {
+                self.picture_info = None;
+            }
+        }
+    }
+
+    fn render_peer_stats(
+        ui: &mut egui::Ui,
+        peer: &lira_clean::media::Peer,
+        texture: &TextureHandle,
+        h264: u8,
+        rates: (usize, usize),
+        common_clock: bool,
+        datagram: bool,
+    ) {
+        let [width, height] = texture.size();
+        let codec = match h264 {
+            2 => "VP9 SVC",
+            1 => "H.264 High",
+            _ => "JPEG",
+        };
+        ui.group(|ui| {
+            ui.strong("Estatísticas da transmissão");
+            if h264 == 2 {
+                ui.small(
+                    if peer
+                        .incoming
+                        .lock()
+                        .is_ok_and(|incoming| incoming.receiving_enhancement())
+                    {
+                        "Camadas temporais: base + adicional"
+                    } else {
+                        "Camadas temporais: base"
+                    },
+                );
+            }
+            ui.label(format!(
+                "{codec} · {width} × {height} · {} FPS · {} kbps recebidos",
+                rates.0,
+                rates.1 * 8 / 1000
+            ));
+            ui.small(if peer.waiting_for_live.load(Relaxed) {
+                "Reconectando à transmissão"
+            } else if peer.online.load(Relaxed) {
+                "Chamada conectada"
+            } else {
+                "Reconectando à chamada"
+            });
+            if common_clock {
+                ui.small("Relógio comum de áudio e vídeo");
+            }
+            ui.small(if datagram {
+                "DataChannel · sem retransmissão"
+            } else {
+                "Stream de compatibilidade"
+            });
+            if peer
+                .incoming
+                .lock()
+                .is_ok_and(|incoming| incoming.waiting_for_keyframe())
+            {
+                ui.small("Aguardando quadro-chave");
+            }
+        });
+    }
+
+    fn fullscreen_live_view(&mut self, ui: &mut egui::Ui, peer_id: &str) -> bool {
+        let peers = self.media.peers();
+        let Some(peer) = peers.into_iter().find(|peer| peer.person.id == peer_id) else {
+            return false;
+        };
+        let (sharing, rates, window_level, common_clock, datagram) = {
+            let Ok(incoming) = peer.incoming.lock() else {
+                return false;
+            };
+            (
+                incoming.sharing,
+                incoming.picture_rates(),
+                incoming.window_level,
+                incoming.screen_uses_common_clock(),
+                incoming.screen_datagram,
+            )
+        };
+        if !sharing || !peer.watching() {
+            return false;
+        }
+        self.media.set_video_detail(&peer.person.id, true);
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.fullscreen_peer = None;
+            return false;
+        }
+        self.sync_fullscreen_viewport(ui.ctx(), true);
+        egui::CentralPanel::default()
+            .frame(style::panel(style::RAIL, 14, 10))
+            .show_inside(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("Tela de {}", peer.person.name));
+                    let expanded = self.picture_info.as_ref() == Some(&peer.person.id);
+                    if ui
+                        .add(egui::Button::new("i").selected(expanded))
+                        .on_hover_text("Estatísticas da transmissão")
+                        .clicked()
+                    {
+                        self.picture_info = if expanded {
+                            None
+                        } else {
+                            Some(peer.person.id.clone())
+                        };
+                    }
+                    if ui.button("Sair da tela cheia").clicked() {
+                        self.fullscreen_peer = None;
+                        ui.ctx().request_repaint();
+                    }
+                    if ui.button("Parar de assistir").clicked() {
+                        self.fullscreen_peer = None;
+                        if self.picture_info.as_ref() == Some(&peer.person.id) {
+                            self.picture_info = None;
+                        }
+                        self.pictures.remove(&peer.person.id);
+                        self.decoders.remove(&peer.person.id);
+                        self.media.set_watching(&peer.person.id, false);
+                        ui.ctx().request_repaint();
+                    }
+                    if window_level > 0.02 {
+                        ui.small("Som da janela recebido");
+                    }
+                });
+                if let Some((texture, h264)) = self.pictures.get(&peer.person.id) {
+                    if self.picture_info.as_ref() == Some(&peer.person.id) {
+                        Self::render_peer_stats(
+                            ui,
+                            &peer,
+                            texture,
+                            *h264,
+                            rates,
+                            common_clock,
+                            datagram,
+                        );
+                    }
+                    let available = ui.available_size();
+                    ui.centered_and_justified(|ui| {
+                        ui.add(egui::Image::new(texture).max_size(available));
+                    });
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Aguardando imagem…");
+                    });
+                }
+            });
+        true
     }
 
     fn call_controls(&mut self, ui: &mut egui::Ui, theme: &Theme) {
@@ -1821,25 +2175,24 @@ impl App {
                 self.show_share = true;
             }
         });
-        self.pictures
-            .retain(|id, _| peers.iter().any(|peer| &peer.person.id == id));
-        self.decoders
-            .retain(|id, _| peers.iter().any(|peer| &peer.person.id == id));
         for peer in peers {
-            self.media
-                .set_video_detail(&peer.person.id, ui.available_width() >= 480.0);
+            let watching = peer.watching();
+            let in_fullscreen = self.fullscreen_peer.as_ref() == Some(&peer.person.id);
+            self.media.set_video_detail(
+                &peer.person.id,
+                in_fullscreen || ui.available_width() >= 480.0,
+            );
             let (
                 joined,
                 microphone,
                 voice_level,
                 sharing,
-                picture,
                 rates,
                 window_level,
                 common_clock,
                 datagram,
             ) = {
-                let Ok(mut incoming) = peer.incoming.lock() else {
+                let Ok(incoming) = peer.incoming.lock() else {
                     continue;
                 };
                 (
@@ -1847,7 +2200,6 @@ impl App {
                     incoming.microphone,
                     incoming.voice_level,
                     incoming.sharing,
-                    incoming.take_picture(),
                     incoming.picture_rates(),
                     incoming.window_level,
                     incoming.screen_uses_common_clock(),
@@ -1861,70 +2213,48 @@ impl App {
                 ui.small(format!("Voz de {} recebida", peer.person.name));
             }
             if !sharing {
-                self.pictures.remove(&peer.person.id);
-                self.decoders.remove(&peer.person.id);
                 continue;
             }
-            let mut decoded = None;
-            if let Some(packet) = picture {
-                if let Some(frame) = AvcPicture::read(&packet) {
-                    if self
-                        .decoders
-                        .get(&peer.person.id)
-                        .is_none_or(|decoder| !decoder.accepts(&frame))
-                    {
-                        self.decoders.remove(&peer.person.id);
-                        if frame.keyframe
-                            && let Some(decoder) = if frame.temporal_layer.is_some() {
-                                avc::Decoder::new_svc(frame.width, frame.height)
-                            } else {
-                                avc::Decoder::new(frame.width, frame.height)
-                            }
-                        {
-                            self.decoders.insert(peer.person.id.clone(), decoder);
+            if !watching {
+                ui.group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!("Tela de {}", peer.person.name));
+                        if ui.button("Assistir à live").clicked() {
+                            self.media.set_watching(&peer.person.id, true);
                         }
-                    }
-                    if self
-                        .decoders
-                        .get(&peer.person.id)
-                        .is_none_or(|decoder| !decoder.submit(&frame))
-                        && let Ok(mut incoming) = peer.incoming.lock()
-                    {
-                        incoming.invalidate_video();
-                    }
-                } else {
-                    self.decoders.remove(&peer.person.id);
-                    decoded = video::decode(packet).map(|image| (image, 0));
-                }
+                    });
+                });
+                continue;
             }
-            if let Some(decoder) = self.decoders.get(&peer.person.id) {
-                match decoder.picture() {
-                    Ok(image) => decoded = image.map(|image| (image, decoder.codec())),
-                    Err(_) => {
-                        self.decoders.remove(&peer.person.id);
-                        if let Ok(mut incoming) = peer.incoming.lock() {
-                            incoming.invalidate_video();
-                        }
-                    }
-                }
-            }
-            if let Some((image, h264)) = decoded {
-                if let Some((texture, codec)) = self.pictures.get_mut(&peer.person.id) {
-                    texture.set(image, TextureOptions::LINEAR);
-                    *codec = h264;
-                } else {
-                    self.pictures.insert(
-                        peer.person.id.clone(),
-                        (
-                            ui.ctx()
-                                .load_texture(&peer.person.id, image, TextureOptions::LINEAR),
-                            h264,
-                        ),
-                    );
-                }
-            }
-            if let Some((texture, h264)) = self.pictures.get(&peer.person.id) {
+            ui.horizontal_wrapped(|ui| {
                 ui.small(format!("Tela de {}", peer.person.name));
+                if ui
+                    .button(if in_fullscreen {
+                        "Sair da tela cheia"
+                    } else {
+                        "Tela cheia"
+                    })
+                    .clicked()
+                {
+                    self.fullscreen_peer = if in_fullscreen {
+                        None
+                    } else {
+                        Some(peer.person.id.clone())
+                    };
+                }
+                if ui.button("Parar de assistir").clicked() {
+                    if in_fullscreen {
+                        self.fullscreen_peer = None;
+                    }
+                    if self.picture_info.as_ref() == Some(&peer.person.id) {
+                        self.picture_info = None;
+                    }
+                    self.pictures.remove(&peer.person.id);
+                    self.decoders.remove(&peer.person.id);
+                    self.media.set_watching(&peer.person.id, false);
+                }
+            });
+            if let Some((texture, h264)) = self.pictures.get(&peer.person.id) {
                 let video = ui.add(
                     egui::Image::new(texture)
                         .max_width(ui.available_width())
@@ -1946,77 +2276,129 @@ impl App {
                         Some(peer.person.id.clone())
                     };
                 }
-                if self.picture_info.as_ref() == Some(&peer.person.id) {
-                    let [width, height] = texture.size();
-                    let codec = match *h264 {
-                        2 => "VP9 SVC",
-                        1 => "H.264 High",
-                        _ => "JPEG",
-                    };
-                    ui.group(|ui| {
-                        ui.strong("Estatísticas da transmissão");
-                        if *h264 == 2 {
-                            ui.small(
-                                if peer
-                                    .incoming
-                                    .lock()
-                                    .is_ok_and(|incoming| incoming.receiving_enhancement())
-                                {
-                                    "Camadas temporais: base + adicional"
-                                } else {
-                                    "Camadas temporais: base"
-                                },
-                            );
-                        }
-                        ui.label(format!(
-                            "{codec} · {width} × {height} · {} FPS · {} kbps recebidos",
-                            rates.0,
-                            rates.1 * 8 / 1000
-                        ));
-                        ui.small(if peer.waiting_for_live.load(Relaxed) {
-                            "Reconectando à transmissão"
-                        } else if peer.online.load(Relaxed) {
-                            "Chamada conectada"
-                        } else {
-                            "Reconectando à chamada"
-                        });
-                        if common_clock {
-                            ui.small("Relógio comum de áudio e vídeo");
-                        }
-                        ui.small(if datagram {
-                            "DataChannel · sem retransmissão"
-                        } else {
-                            "Stream de compatibilidade"
-                        });
-                        if peer
-                            .incoming
-                            .lock()
-                            .is_ok_and(|incoming| incoming.waiting_for_keyframe())
-                        {
-                            ui.small("Aguardando quadro-chave");
-                        }
-                    });
+                if expanded {
+                    Self::render_peer_stats(
+                        ui,
+                        &peer,
+                        texture,
+                        *h264,
+                        rates,
+                        common_clock,
+                        datagram,
+                    );
                 }
+            } else {
+                ui.small("Aguardando imagem…");
             }
             if window_level > 0.02 {
                 ui.small("Som da janela recebido");
             }
         }
-        if self
-            .picture_info
-            .as_ref()
-            .is_some_and(|id| !self.pictures.contains_key(id))
-        {
-            self.picture_info = None;
-        }
     }
 
-    fn share_picker(&mut self, ctx: &egui::Context) {
+    fn source_card(&self, ui: &mut egui::Ui, index: usize, width: f32, theme: &Theme) -> bool {
+        let title = &self.sources[index].1;
+        let selected = self.selected_source == Some(index);
+        let thumb_height = 128.0;
+        let height = thumb_height + 34.0;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
+        let hovered = response.hovered() || response.has_focus();
+        let fill = if selected || hovered {
+            style::CONTROL
+        } else {
+            style::CHAT
+        };
+        let stroke = if selected {
+            egui::Stroke::new(2.0_f32, theme.accent)
+        } else if hovered {
+            egui::Stroke::new(1.5_f32, theme.accent.gamma_multiply(0.75))
+        } else {
+            egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.65))
+        };
+        let painter = ui.painter();
+        painter.rect(rect, 8.0, fill, stroke, StrokeKind::Inside);
+        let inner = rect.shrink(6.0);
+        let thumb_rect =
+            egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), thumb_height));
+        painter.rect_filled(thumb_rect, 6.0, style::RAIL);
+        let preview = self.source_previews.get(index);
+        let texture = if selected {
+            self.preview_image.as_ref().or(match preview {
+                Some(SourcePreview::Ready(tex)) => Some(tex),
+                _ => None,
+            })
+        } else if let Some(SourcePreview::Ready(tex)) = preview {
+            Some(tex)
+        } else {
+            None
+        };
+        if let Some(tex) = texture {
+            let size = tex.size_vec2();
+            if size.x > 0.0 && size.y > 0.0 {
+                let scale = (thumb_rect.width() / size.x).min(thumb_rect.height() / size.y);
+                let drawn = egui::vec2(size.x * scale, size.y * scale);
+                let fit = egui::Rect::from_center_size(thumb_rect.center(), drawn);
+                painter.image(
+                    tex.id(),
+                    fit,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        } else {
+            let status = if matches!(preview, Some(SourcePreview::Unavailable)) {
+                "Prévia indisponível"
+            } else {
+                "Carregando prévia…"
+            };
+            painter.text(
+                thumb_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                status,
+                egui::FontId::proportional(11.0),
+                theme.muted,
+            );
+        }
+        let title_rect = egui::Rect::from_min_max(
+            egui::pos2(inner.left() + 2.0, thumb_rect.bottom() + 4.0),
+            egui::pos2(inner.right() - 2.0, inner.bottom()),
+        );
+        painter.with_clip_rect(title_rect).text(
+            egui::pos2(title_rect.left(), title_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            title,
+            egui::FontId::proportional(12.0),
+            if selected { theme.accent } else { theme.ink },
+        );
+        response.on_hover_text(title).clicked()
+    }
+
+    fn share_picker(&mut self, ctx: &egui::Context, theme: &Theme) {
         if !self.show_share || self.call.is_none() {
-            if self.preview.is_some() {
-                self.clear_preview();
+            if self.preview.is_some()
+                || self.preview_job.is_some()
+                || !self.source_previews.is_empty()
+            {
+                self.clear_all_previews();
             }
             return;
+        }
+        if let Some(job) = &self.preview_job {
+            job.active_windows.store(self.share_windows, Relaxed);
+            while let Ok((index, image)) = job.results.try_recv() {
+                if let Some(slot) = self.source_previews.get_mut(index) {
+                    *slot = match image {
+                        Some(image) => SourcePreview::Ready(ctx.load_texture(
+                            format!("source-preview-{index}"),
+                            image,
+                            TextureOptions::LINEAR,
+                        )),
+                        None => SourcePreview::Unavailable,
+                    };
+                }
+            }
         }
         if let Some((capture, frames)) = &self.preview {
             if capture.is_finished() {
@@ -2033,12 +2415,20 @@ impl App {
                 }
             }
         }
+        if self
+            .source_previews
+            .iter()
+            .any(|preview| matches!(preview, SourcePreview::Pending))
+            || (self.preview.is_some() && self.preview_image.is_none())
+        {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
         let mut open = true;
         egui::Window::new("Compartilhar tela")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(560.0)
+            .default_width(620.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -2058,55 +2448,50 @@ impl App {
                 });
                 ui.separator();
                 let mut selected = None;
-                ui.columns(2, |columns| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("sources")
-                        .max_height(208.0)
-                        .show(&mut columns[0], |ui| {
-                            let mut has_source = false;
-                            for (index, (source, title)) in self.sources.iter().enumerate() {
-                                if matches!(source, ShareSource::Window(_)) != self.share_windows {
-                                    continue;
+                let matching: Vec<usize> = self
+                    .sources
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (source, _))| {
+                        matches!(source, ShareSource::Window(_)) == self.share_windows
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                egui::ScrollArea::vertical()
+                    .id_salt("sources")
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        if matching.is_empty() {
+                            ui.label("Nenhuma fonte disponível.");
+                            return;
+                        }
+                        let spacing = ui.spacing().item_spacing.x;
+                        let card_width = ((ui.available_width() - spacing) / 2.0).max(200.0);
+                        for row in matching.chunks(2) {
+                            ui.horizontal(|ui| {
+                                for &index in row {
+                                    if self.source_card(ui, index, card_width, theme) {
+                                        selected = Some(index);
+                                    }
                                 }
-                                has_source = true;
-                                if ui
-                                    .add_sized(
-                                        [ui.available_width(), 32.0],
-                                        egui::Button::new(title)
-                                            .truncate()
-                                            .selected(self.selected_source == Some(index)),
-                                    )
-                                    .on_hover_text(title)
-                                    .clicked()
-                                {
-                                    selected = Some(index);
-                                }
-                            }
-                            if !has_source {
-                                ui.label("Nenhuma fonte disponível.");
-                            }
-                        });
-                    let ui = &mut columns[1];
-                    ui.strong("Prévia local");
-                    if let Some(texture) = &self.preview_image {
-                        ui.add(
-                            egui::Image::new(texture)
-                                .max_width(ui.available_width())
-                                .max_height(164.0),
-                        );
-                        ui.small("Prévia da fonte pronta");
-                    } else {
-                        ui.small(if self.preview.is_some() {
-                            "Aguardando imagem…"
-                        } else {
-                            "Selecione uma fonte para conferir a imagem."
-                        });
-                    }
-                });
+                            });
+                        }
+                    });
                 if let Some(index) = selected {
                     self.select_source(index);
                 }
                 ui.separator();
+                if self.selected_source.is_some() {
+                    ui.small(if self.preview_image.is_some() {
+                        "Prévia da fonte pronta"
+                    } else if self.preview.is_some() {
+                        "Aguardando imagem…"
+                    } else {
+                        "Selecione uma fonte para conferir a imagem."
+                    });
+                } else {
+                    ui.small("Clique em uma fonte para selecionar.");
+                }
                 ui.small("Resolução automática · FPS automático");
                 ui.checkbox(&mut self.share_sound, "Compartilhar áudio da fonte");
                 let online = self
@@ -2130,7 +2515,7 @@ impl App {
             });
         self.show_share &= open;
         if !self.show_share {
-            self.clear_preview();
+            self.clear_all_previews();
         }
     }
 
@@ -2534,6 +2919,18 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         let theme = &THEMES[self.theme];
+        if self.call.is_some() {
+            self.process_call_video(&ctx);
+            if let Some(peer_id) = self.fullscreen_peer.clone()
+                && self.fullscreen_live_view(ui, &peer_id)
+            {
+                style::update_pointer(&ctx);
+                return;
+            }
+        } else {
+            self.fullscreen_peer = None;
+        }
+        self.sync_fullscreen_viewport(&ctx, false);
         const RAIL_WIDTH: f32 = 66.0;
         const CHANNELS_WIDTH: f32 = 208.0;
         egui::Panel::left("navigation")
@@ -2638,7 +3035,7 @@ impl eframe::App for App {
                     }
                 });
             });
-        self.share_picker(&ctx);
+        self.share_picker(&ctx, theme);
         self.forms(&ctx, frame);
         self.report_panel
             .show(&ctx, frame, &self.reports, &self.diagnostic_state());
@@ -2659,12 +3056,9 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
 
-    #[test]
-    fn profile_saves_after_avatar_selection_without_a_native_dialog_or_audio_devices() {
-        use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
-        use std::cell::Cell;
-        let data = tempfile::tempdir().unwrap();
+    fn test_app(directory: &std::path::Path) -> App {
         let options = crate::Options {
             name: "Mika".into(),
             peers: vec![],
@@ -2673,7 +3067,7 @@ mod tests {
             relay_only: false,
             p2p_config: None,
             listen: "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
-            directory: data.path().into(),
+            directory: directory.into(),
             local_pair: false,
             second: false,
             quiet: true,
@@ -2701,7 +3095,7 @@ mod tests {
         .unwrap();
         let files = files::Files::new(
             core.runtime.handle(),
-            data.path().join("attachments"),
+            directory.join("attachments"),
             streams,
             core.handle.clone(),
             local,
@@ -2709,8 +3103,6 @@ mod tests {
         )
         .unwrap();
         let social = core.ask(|reply| Command::SocialView(None, reply)).unwrap();
-        let mut profile = social.profile.clone();
-        profile.card.bio = "Perfil editado pela janela nativa".into();
         let mut app = App::new(
             core,
             media,
@@ -2721,6 +3113,36 @@ mod tests {
             files,
         );
         app.social = Some(social);
+        app
+    }
+
+    fn accesskit_button(output: &egui::FullOutput, label: &str) -> Option<NodeId> {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()?
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && !node.is_disabled())
+            .map(|(id, _)| *id)
+    }
+
+    fn accesskit_click(target: NodeId) -> egui::Event {
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            target_tree: TreeId::ROOT,
+            target_node: target,
+            action: Action::Click,
+            data: None,
+        })
+    }
+
+    #[test]
+    fn profile_saves_after_avatar_selection_without_a_native_dialog_or_audio_devices() {
+        use std::cell::Cell;
+        let data = tempfile::tempdir().unwrap();
+        let mut app = test_app(data.path());
+        let mut profile = app.social.as_ref().unwrap().profile.clone();
+        profile.card.bio = "Perfil editado pela janela nativa".into();
         app.dialog = Some(Dialog::Profile {
             profile,
             audio_tab: false,
@@ -2751,31 +3173,11 @@ mod tests {
                 },
             )
         };
-        let button = |output: &egui::FullOutput, label: &str| -> NodeId {
-            output
-                .platform_output
-                .accesskit_update
-                .as_ref()
-                .unwrap()
-                .nodes
-                .iter()
-                .find(|(_, node)| node.label() == Some(label) && !node.is_disabled())
-                .unwrap_or_else(|| panic!("Enabled control absent: {label}"))
-                .0
-        };
-        let click = |target| {
-            egui::Event::AccessKitActionRequest(ActionRequest {
-                target_tree: TreeId::ROOT,
-                target_node: target,
-                action: Action::Click,
-                data: None,
-            })
-        };
         let _ = frame(vec![]);
         let output = frame(vec![]);
-        let save = button(&output, "Salvar configurações");
-        let choose = button(&output, "Escolher avatar");
-        let _ = frame(vec![click(choose)]);
+        let save = accesskit_button(&output, "Salvar configurações").unwrap();
+        let choose = accesskit_button(&output, "Escolher avatar").unwrap();
+        let _ = frame(vec![accesskit_click(choose)]);
         let output = frame(vec![]);
         assert_eq!(
             choices.get(),
@@ -2783,11 +3185,11 @@ mod tests {
             "A single action must open the picker once"
         );
         assert_eq!(
-            button(&output, "Salvar configurações"),
-            save,
+            accesskit_button(&output, "Salvar configurações"),
+            Some(save),
             "Save must retain its action target after adding avatar controls"
         );
-        let _ = frame(vec![click(save)]);
+        let _ = frame(vec![accesskit_click(save)]);
         drop(frame);
         assert!(
             app.dialog.is_none(),
@@ -2801,5 +3203,150 @@ mod tests {
             .profile;
         assert_eq!(saved.card.bio, "Perfil editado pela janela nativa");
         assert!(saved.avatar.is_some());
+    }
+
+    #[test]
+    fn live_watch_fullscreen_and_source_previews_follow_user_controls() {
+        let data = tempfile::tempdir().unwrap();
+        let mut app = test_app(data.path());
+        assert!(app.media.forwarding());
+        let remote_peer: libp2p::PeerId = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let remote_id = remote_peer.to_string();
+        let local_peer = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let session = "a".repeat(32);
+        let mut call = call::Call::default();
+        let _ = call.update(
+            "Mika",
+            call::Request {
+                group: "grupo".into(),
+                session: session.clone(),
+                channel: None,
+                action: call::Action::JoinNative {
+                    h264: false,
+                    interframe: false,
+                    svc: false,
+                },
+            },
+        );
+        call.receive(
+            &local_peer,
+            remote_peer,
+            call::Event::Presence {
+                session: "b".repeat(32),
+                name: "Nara".into(),
+                active: true,
+                channel: "geral".into(),
+                sharing: true,
+                screen_audio: false,
+                native: true,
+                h264: false,
+                interframe: false,
+                svc: false,
+            },
+        );
+        let (view, _) = call
+            .update(
+                "Mika",
+                call::Request {
+                    group: "grupo".into(),
+                    session: session.clone(),
+                    channel: None,
+                    action: call::Action::Sync {
+                        sharing: false,
+                        screen_audio: false,
+                        after: 0,
+                    },
+                },
+            )
+            .unwrap();
+        app.call = Some(session.clone());
+        app.media.sync(&session, view.peers, None).unwrap();
+        let peer = app.media.peers().remove(0);
+        {
+            let mut incoming = peer.incoming.lock().unwrap();
+            incoming.receive(Kind::Join, Vec::new(), true, true);
+            incoming.receive(Kind::Share, Vec::new(), true, true);
+        }
+
+        let ctx = egui::Context::default();
+        configure_ui(&ctx);
+        ctx.enable_accesskit();
+        let run_app = |app: &mut App, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(820.0, 680.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.process_call_video(&ctx);
+                    if let Some(peer_id) = app.fullscreen_peer.clone()
+                        && app.fullscreen_live_view(ui, &peer_id)
+                    {
+                        return;
+                    }
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        app.call_ui(ui, &THEMES[0]);
+                    });
+                    app.share_picker(&ctx, &THEMES[0]);
+                },
+            )
+        };
+
+        let _ = run_app(&mut app, vec![]);
+        let output = run_app(&mut app, vec![]);
+        assert!(accesskit_button(&output, "Ajudar a distribuir a live (usa upload)").is_none());
+        let watch = accesskit_button(&output, "Assistir à live").expect("Watch button required");
+        assert!(accesskit_button(&output, "Tela cheia").is_none());
+        assert!(!peer.watching());
+
+        let _ = run_app(&mut app, vec![accesskit_click(watch)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(peer.watching());
+        let fullscreen =
+            accesskit_button(&output, "Tela cheia").expect("Fullscreen button required");
+        assert!(accesskit_button(&output, "Parar de assistir").is_some());
+
+        let _ = run_app(&mut app, vec![accesskit_click(fullscreen)]);
+        let output = run_app(&mut app, vec![]);
+        assert_eq!(app.fullscreen_peer.as_deref(), Some(remote_id.as_str()));
+        let exit =
+            accesskit_button(&output, "Sair da tela cheia").expect("Exit fullscreen required");
+
+        let _ = run_app(&mut app, vec![accesskit_click(exit)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(app.fullscreen_peer.is_none());
+        let stop = accesskit_button(&output, "Parar de assistir").unwrap();
+
+        let _ = run_app(&mut app, vec![accesskit_click(stop)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(!peer.watching());
+        assert!(accesskit_button(&output, "Assistir à live").is_some());
+
+        if let Ok(displays) = Monitor::enumerate()
+            && let Some(first) = displays.into_iter().next()
+        {
+            app.sources = vec![(ShareSource::Display(first), "Tela 1".into())];
+            let tex = ctx.load_texture(
+                "test-thumb",
+                egui::ColorImage::filled([16, 9], Color32::from_rgb(40, 120, 200)),
+                TextureOptions::LINEAR,
+            );
+            app.source_previews = vec![SourcePreview::Ready(tex)];
+            app.show_share = true;
+            let _ = run_app(&mut app, vec![]);
+            let output = run_app(&mut app, vec![]);
+            assert!(accesskit_button(&output, "Tela 1").is_some());
+            app.show_share = false;
+            let _ = run_app(&mut app, vec![]);
+            assert!(app.source_previews.is_empty());
+        }
     }
 }
