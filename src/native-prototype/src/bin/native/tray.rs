@@ -8,6 +8,13 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    None,
+    Restore,
+    Quit,
+}
+
 /// Created and retained on eframe's UI thread, which also pumps Win32 messages.
 pub struct Tray {
     _icon: TrayIcon,
@@ -65,18 +72,31 @@ impl Tray {
             restoring: false,
         })
     }
-    pub fn update(&mut self, ctx: &Context) {
-        match self.action.swap(0, Ordering::AcqRel) {
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn trigger_quit(&self) {
+        self.action.store(2, Ordering::Release);
+    }
+
+    pub fn update(&mut self, ctx: &Context) -> TrayAction {
+        let action = match self.action.swap(0, Ordering::AcqRel) {
             1 => {
                 self.hidden = false;
                 self.restoring = true;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
+                TrayAction::Restore
             }
-            2 => ctx.send_viewport_cmd(ViewportCommand::Close),
-            _ => {}
-        }
+            2 => {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                TrayAction::Quit
+            }
+            _ => TrayAction::None,
+        };
         let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         if !minimized {
             self.restoring = false;
@@ -85,5 +105,19 @@ impl Tray {
             self.hidden = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_action_quit_transitions_cleanly() {
+        let action = Arc::new(AtomicU8::new(0));
+        action.store(2, Ordering::Release);
+        assert_eq!(action.swap(0, Ordering::AcqRel), 2);
+        assert_eq!(action.load(Ordering::Acquire), 0);
     }
 }

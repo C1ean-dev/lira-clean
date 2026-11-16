@@ -57,6 +57,7 @@ struct Options {
     report_endpoint: Option<String>,
     update_endpoint: Option<String>,
     catalog_endpoint: Option<String>,
+    test_tray_quit: bool,
 }
 
 impl Options {
@@ -83,6 +84,7 @@ impl Options {
             report_endpoint: None,
             update_endpoint: None,
             catalog_endpoint: None,
+            test_tray_quit: false,
         };
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -171,6 +173,7 @@ impl Options {
                             .into_owned(),
                     );
                 }
+                Some("--test-tray-quit") => result.test_tray_quit = true,
                 _ => return Err(io::Error::other("Argumento do Lira Nativo inválido").into()),
             }
         }
@@ -539,7 +542,7 @@ fn main() -> Result<(), ErrorBox> {
 }
 
 fn window_icon() -> Option<egui::IconData> {
-    let ico = include_bytes!("../../../../desktop/lira.ico");
+    let ico = include_bytes!("../../assets/icons/lira.ico");
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
     let entries = ico.get(6..6 + count * 16)?;
     let entry = entries
@@ -661,6 +664,7 @@ fn run() -> Result<(), ErrorBox> {
                 options.fixture,
                 window::Layout::load(context.storage),
                 files,
+                options.test_tray_quit,
             )))
         }),
     )

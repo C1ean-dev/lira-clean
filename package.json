@@ -3,10 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node --check ui/room.js && node --check ui/call.js && node --check ui/rtc.js && node --check ui/settings.js && node --check ui/audio.js && node --check ui/assets/rnnoise-worklet.js && node --check desktop/main.cjs && node --check desktop/picker-preload.cjs && node --check desktop/picker.js && node --check scripts/windows-resources.cjs",
+    "check": "node --check ui/room.js && node --check ui/call.js && node --check ui/rtc.js && node --check ui/settings.js && node --check ui/audio.js && node --check ui/assets/rnnoise-worklet.js && node --check scripts/windows-resources.cjs",
     "test": "playwright test",
-    "desktop": "electron .",
-    "test:desktop": "node --test tests/desktop.smoke.cjs",
     "test:native-lira": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-lira.e2e.ps1",
     "test:native-context": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-context.e2e.ps1",
     "test:native-reports": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-reports.e2e.ps1",
@@ -16,14 +14,11 @@
     "test:native-internet": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-lira.e2e.ps1 -InternetOnly",
     "test:native-room-host": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-room-host.e2e.ps1",
     "test:native-catalogs": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-catalogs.e2e.ps1",
-    "test:native-prototype": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-prototype.e2e.ps1",
-    "dist:win": "install-electron && cargo build --release --locked && node scripts/windows-resources.cjs && electron-builder --win nsis --x64"
+    "test:native-prototype": "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tests/native-prototype.e2e.ps1"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.0",
-    "@playwright/test": "1.64.1",
-    "electron": "45.2.3",
-    "electron-builder": "26.18.0"
+    "@playwright/test": "1.64.1"
   },
   "version": "0.1.2",
   "productName": "Lira Clean",

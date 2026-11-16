@@ -176,8 +176,6 @@ pub struct App {
     source_previews: Vec<SourcePreview>,
     preview_job: Option<PreviewJob>,
     selected_source: Option<usize>,
-    preview: Option<(video::Session, Receiver<Vec<u8>>)>,
-    preview_image: Option<TextureHandle>,
     share_windows: bool,
     show_share: bool,
     share_sound: bool,
@@ -203,6 +201,7 @@ pub struct App {
     last_diagnostic_state: String,
     updater: updates::Updater,
     network: crate::network::Panel,
+    test_tray_quit: bool,
 }
 
 impl App {
@@ -214,6 +213,7 @@ impl App {
         fixture: bool,
         window: window::Layout,
         files: files::Files,
+        test_tray_quit: bool,
     ) -> Self {
         let (action_results, actions) = mpsc::channel();
         let reports = core.reports.clone();
@@ -252,8 +252,6 @@ impl App {
             source_previews: Vec::new(),
             preview_job: None,
             selected_source: None,
-            preview: None,
-            preview_image: None,
             share_windows: false,
             show_share: false,
             share_sound: false,
@@ -279,6 +277,7 @@ impl App {
             last_diagnostic_state: String::new(),
             updater,
             network: Default::default(),
+            test_tray_quit,
         }
     }
 
@@ -623,10 +622,6 @@ impl App {
     }
 
     fn clear_preview(&mut self) {
-        if let Some((capture, _)) = self.preview.take() {
-            let _ = capture.stop();
-        }
-        self.preview_image = None;
         self.selected_source = None;
     }
 
@@ -637,23 +632,8 @@ impl App {
     }
 
     fn select_source(&mut self, index: usize) {
-        self.clear_preview();
+        self.selected_source = Some(index);
         self.notice.clear();
-        let source = self.sources[index].0;
-        let (send, frames) = mpsc::sync_channel(1);
-        let local = lira_native_prototype::link::Outgoing::new(move |kind, bytes, _| {
-            if matches!(kind, Kind::Picture) {
-                let _ = send.try_send(bytes);
-            }
-            Ok(())
-        });
-        match source.video(local, None) {
-            Ok(capture) => {
-                self.preview = Some((capture, frames));
-                self.selected_source = Some(index);
-            }
-            Err(error) => self.notice = error,
-        }
     }
 
     fn share(&mut self) {
@@ -2324,15 +2304,9 @@ impl App {
             egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), thumb_height));
         painter.rect_filled(thumb_rect, 6.0, style::RAIL);
         let preview = self.source_previews.get(index);
-        let texture = if selected {
-            self.preview_image.as_ref().or(match preview {
-                Some(SourcePreview::Ready(tex)) => Some(tex),
-                _ => None,
-            })
-        } else if let Some(SourcePreview::Ready(tex)) = preview {
-            Some(tex)
-        } else {
-            None
+        let texture = match preview {
+            Some(SourcePreview::Ready(tex)) => Some(tex),
+            _ => None,
         };
         if let Some(tex) = texture {
             let size = tex.size_vec2();
@@ -2377,10 +2351,7 @@ impl App {
 
     fn share_picker(&mut self, ctx: &egui::Context, theme: &Theme) {
         if !self.show_share || self.call.is_none() {
-            if self.preview.is_some()
-                || self.preview_job.is_some()
-                || !self.source_previews.is_empty()
-            {
+            if self.preview_job.is_some() || !self.source_previews.is_empty() {
                 self.clear_all_previews();
             }
             return;
@@ -2400,26 +2371,10 @@ impl App {
                 }
             }
         }
-        if let Some((capture, frames)) = &self.preview {
-            if capture.is_finished() {
-                self.clear_preview();
-                self.notice = "A fonte deixou de estar disponível.".into();
-            } else if let Ok(bytes) = frames.try_recv()
-                && let Some(image) = video::decode(bytes)
-            {
-                if let Some(texture) = &mut self.preview_image {
-                    texture.set(image, TextureOptions::LINEAR);
-                } else {
-                    self.preview_image =
-                        Some(ctx.load_texture("prévia local", image, TextureOptions::LINEAR));
-                }
-            }
-        }
         if self
             .source_previews
             .iter()
             .any(|preview| matches!(preview, SourcePreview::Pending))
-            || (self.preview.is_some() && self.preview_image.is_none())
         {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
@@ -2481,27 +2436,25 @@ impl App {
                     self.select_source(index);
                 }
                 ui.separator();
+                let preview_ready = self
+                    .selected_source
+                    .and_then(|index| self.source_previews.get(index))
+                    .is_some_and(|preview| matches!(preview, SourcePreview::Ready(_)));
                 if self.selected_source.is_some() {
-                    ui.small(if self.preview_image.is_some() {
+                    ui.small(if preview_ready {
                         "Prévia da fonte pronta"
-                    } else if self.preview.is_some() {
-                        "Aguardando imagem…"
                     } else {
-                        "Selecione uma fonte para conferir a imagem."
+                        "Carregando prévia da fonte…"
                     });
                 } else {
                     ui.small("Clique em uma fonte para selecionar.");
                 }
                 ui.small("Resolução automática · FPS automático");
                 ui.checkbox(&mut self.share_sound, "Compartilhar áudio da fonte");
-                let online = self
-                    .media
-                    .peers()
-                    .iter()
-                    .any(|peer| peer.online.load(Relaxed));
+                let can_share = self.selected_source.is_some();
                 if ui
                     .add_enabled(
-                        online && self.preview_image.is_some(),
+                        can_share,
                         egui::Button::new("Iniciar compartilhamento"),
                     )
                     .clicked()
@@ -2786,6 +2739,19 @@ impl App {
         self.next_refresh = Instant::now();
         self.report(result)
     }
+
+    pub fn quit(&mut self, frame: &mut eframe::Frame) {
+        self.tray = None;
+        if let Some(storage) = frame.storage_mut() {
+            self.window.save(storage);
+            storage.flush();
+        }
+        self.leave();
+        self.reports
+            .record("INFO", "shutdown", "Aplicativo encerrado.");
+        #[cfg(not(test))]
+        std::process::exit(0);
+    }
 }
 
 fn field(ui: &mut egui::Ui, name: &str, value: &mut String, multiline: bool) -> egui::Response {
@@ -2876,18 +2842,34 @@ impl eframe::App for App {
         self.window.save(storage);
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if !self.tray_attempted {
             self.tray_attempted = true;
             let marker = if self.quiet { " [--muted]" } else { "" };
             let title = format!("Lira Clean Nativo — {}{marker}", self.snapshot.local.name);
-            match crate::tray::Tray::new(ctx,&title) {
-                Ok(tray)=>self.tray=Some(tray),
-                Err(_)=>self.notice="A bandeja não pôde ser criada. A janela continuará acessível pela barra de tarefas.".into(),
+            match crate::tray::Tray::new(ctx, &title) {
+                Ok(tray) => self.tray = Some(tray),
+                Err(_) => {
+                    self.notice =
+                        "A bandeja não pôde ser criada. A janela continuará acessível pela barra de tarefas.".into()
+                }
             }
         }
         if let Some(tray) = &mut self.tray {
-            tray.update(ctx);
+            if tray.update(ctx) == crate::tray::TrayAction::Quit {
+                self.quit(frame);
+                return;
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.quit(frame);
+            return;
+        }
+        if self.test_tray_quit && self.tray.as_ref().is_some_and(|tray| tray.is_hidden()) {
+            if let Some(tray) = &self.tray {
+                tray.trigger_quit();
+                ctx.request_repaint();
+            }
         }
         self.updater.poll(ctx);
         self.window.update(ctx);
@@ -3077,6 +3059,7 @@ mod tests {
             report_endpoint: None,
             update_endpoint: None,
             catalog_endpoint: None,
+            test_tray_quit: false,
         };
         let reports = reports::Reports::open(&options.profile_path(), None);
         let (core, streams) = Core::start(&options, None, reports).unwrap();
@@ -3111,9 +3094,19 @@ mod tests {
             true,
             window::Layout::load(None),
             files,
+            false,
         );
         app.social = Some(social);
         app
+    }
+
+    #[test]
+    fn tray_quit_invokes_cleanup() {
+        let data = tempfile::tempdir().unwrap();
+        let mut app = test_app(data.path());
+        let mut frame = eframe::Frame::_new_kittest();
+        app.quit(&mut frame);
+        assert!(app.tray.is_none());
     }
 
     fn accesskit_button(output: &egui::FullOutput, label: &str) -> Option<NodeId> {
