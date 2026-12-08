@@ -8,7 +8,7 @@ test('stable published releases build and attach the Windows installer and Andro
   assert.match(workflow, /pull_request:/)
   assert.match(workflow, /release:\s*\r?\n\s+types:\s*\[published\]/)
   assert.match(workflow, /run: node --test tests\/release-workflow\.test\.mjs/)
-  assert.match(workflow, /if:\s*github\.event\.release\.prerelease == false/)
+  assert.equal([...workflow.matchAll(/if:\s*github\.event_name == 'release' && github\.event\.release\.prerelease == false/g)].length, 3)
   assert.match(workflow, /Lira-Clean-Nativo-Windows-x64-Setup\.exe/)
   assert.match(workflow, /Lira-Clean-Android-ARM64-preview\.apk/)
   assert.match(workflow, /SHA256SUMS\.txt/)
