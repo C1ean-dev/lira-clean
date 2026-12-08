@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -22,9 +22,12 @@ use lira_clean::{
     wire,
 };
 use lira_native_prototype::{FIXTURE_TITLE, audio, avc, link::Kind, video};
+#[cfg(windows)]
 use windows_capture::{monitor::Monitor, window::Window};
 
-use crate::{Core, context, files, id, media::Media, reports, room_error, updates, window};
+use crate::{
+    Core, context, files, id, lira_room, media::Media, reports, room_error, updates, window,
+};
 
 #[path = "avatar.rs"]
 mod avatar;
@@ -54,29 +57,57 @@ enum Dialog {
 
 #[derive(Clone, Copy)]
 enum ShareSource {
+    #[cfg(windows)]
     Window(Window),
+    #[cfg(windows)]
     Display(Monitor),
+    /// Fora do Windows não há captura de tela/janela (ver video_stub.rs);
+    /// a variante existe para o tipo ser o mesmo nos dois sistemas.
+    #[cfg(not(windows))]
+    #[allow(dead_code)]
+    Unavailable,
 }
 
 impl ShareSource {
+    fn is_window(self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self, Self::Window(_))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     fn video(
         self,
         outgoing: lira_native_prototype::link::Outgoing,
         hardware: Option<video::VideoOptions>,
     ) -> Result<video::Session, String> {
         match self {
+            #[cfg(windows)]
             Self::Window(window) => video::start_with_codecs(window, outgoing, hardware),
+            #[cfg(windows)]
             Self::Display(display) => video::start_with_codecs(display, outgoing, hardware),
+            #[cfg(not(windows))]
+            Self::Unavailable => video::start_with_codecs((), outgoing, hardware),
         }
     }
 
     fn audio(self) -> Result<audio::Source, String> {
         match self {
+            #[cfg(windows)]
             Self::Window(window) => window
                 .process_id()
                 .map(audio::Source::Window)
                 .map_err(|error| error.to_string()),
+            #[cfg(windows)]
             Self::Display(_) => Ok(audio::Source::System),
+            #[cfg(not(windows))]
+            Self::Unavailable => {
+                Err("Compartilhamento de tela indisponível nesta plataforma.".into())
+            }
         }
     }
 
@@ -86,8 +117,12 @@ impl ShareSource {
         cancelled: &AtomicBool,
     ) -> Result<egui::ColorImage, String> {
         match self {
+            #[cfg(windows)]
             Self::Window(window) => video::capture_thumbnail(window, timeout, cancelled),
+            #[cfg(windows)]
             Self::Display(display) => video::capture_thumbnail(display, timeout, cancelled),
+            #[cfg(not(windows))]
+            Self::Unavailable => video::capture_thumbnail((), timeout, cancelled),
         }
     }
 }
@@ -125,9 +160,18 @@ impl Recording {
         profile: social::Audio,
         level: Arc<AtomicU32>,
     ) -> Self {
+        Self::with_outgoing(source, media.outgoing(), profile, level)
+    }
+
+    fn with_outgoing(
+        source: audio::Source,
+        outgoing: lira_native_prototype::link::Outgoing,
+        profile: social::Audio,
+        level: Arc<AtomicU32>,
+    ) -> Self {
         let (result, rx) = mpsc::channel();
         Self {
-            _job: audio::capture_with(source, media.outgoing(), result, profile, level),
+            _job: audio::capture_with(source, outgoing, result, profile, level),
             result: rx,
             active: false,
         }
@@ -203,6 +247,25 @@ pub struct App {
     last_diagnostic_state: String,
     updater: updates::Updater,
     network: crate::network::Panel,
+    /// Sala do Lira normal (compat, sem mapa 2D) dentro da mesma UI.
+    compat: lira_room::Session,
+    show_compat: bool,
+    compat_channel: String,
+    compat_message: String,
+    compat_texture: Option<TextureHandle>,
+    compat_decoder: Option<avc::Decoder>,
+    compat_mic: Option<Recording>,
+    compat_playback: Option<(audio::Job, Receiver<String>)>,
+    /// O seletor de fontes está aberto para a sala do Lira (e não para
+    /// a chamada do grupo) / a tela está sendo enviada para ela.
+    compat_picker: bool,
+    compat_sharing: bool,
+    compat_video_mode: Arc<AtomicU8>,
+    compat_keyframes: Arc<AtomicU64>,
+    fixture_invite: Option<(String, Option<String>)>,
+    fixture_join_attempted: bool,
+    fixture_chat_sent: bool,
+    last_compat_error: String,
 }
 
 impl App {
@@ -214,6 +277,8 @@ impl App {
         fixture: bool,
         window: window::Layout,
         files: files::Files,
+        compat: lira_room::Session,
+        fixture_invite: Option<(String, Option<String>)>,
     ) -> Self {
         let (action_results, actions) = mpsc::channel();
         let reports = core.reports.clone();
@@ -279,6 +344,22 @@ impl App {
             last_diagnostic_state: String::new(),
             updater,
             network: Default::default(),
+            compat,
+            show_compat: false,
+            compat_channel: String::new(),
+            compat_message: String::new(),
+            compat_texture: None,
+            compat_decoder: None,
+            compat_mic: None,
+            compat_playback: None,
+            compat_picker: false,
+            compat_sharing: false,
+            compat_video_mode: Arc::new(AtomicU8::new(video::AVC_INTERFRAME)),
+            compat_keyframes: Arc::new(AtomicU64::new(0)),
+            fixture_invite,
+            fixture_join_attempted: false,
+            fixture_chat_sent: false,
+            last_compat_error: String::new(),
         }
     }
 
@@ -343,7 +424,7 @@ impl App {
             audio.echo,
             audio.volume,
             audio.microphone
-        )
+        ) + &format!("; lira_room={}", self.compat.active())
     }
 
     fn record_diagnostics(&mut self) {
@@ -488,7 +569,9 @@ impl App {
     }
 
     fn leave(&mut self) {
-        self.stop_share();
+        if !self.compat_sharing {
+            self.stop_share();
+        }
         self.stop_mic();
         self.playback = None;
         self.media.clear();
@@ -541,28 +624,29 @@ impl App {
     fn sources(&mut self) {
         self.clear_all_previews();
         self.sources.clear();
-        if let Ok(displays) = Monitor::enumerate() {
-            self.sources.extend(
-                displays
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, display)| (ShareSource::Display(display), format!("Tela {}", i + 1))),
-            );
-        }
-        match Window::enumerate() {
-            Ok(windows) => {
+        #[cfg(windows)]
+        {
+            if let Ok(displays) = Monitor::enumerate() {
                 self.sources
-                    .extend(windows.into_iter().filter_map(|window| {
-                        let title = window.title().ok()?;
-                        (!title.is_empty() && !title.starts_with("Lira Clean Nativo — "))
-                            .then_some((ShareSource::Window(window), title))
+                    .extend(displays.into_iter().enumerate().map(|(i, display)| {
+                        (ShareSource::Display(display), format!("Tela {}", i + 1))
                     }));
-                if self.fixture {
-                    self.sources
-                        .sort_by_key(|(_, title)| title != FIXTURE_TITLE);
-                }
             }
-            Err(error) => self.notice = error.to_string(),
+            match Window::enumerate() {
+                Ok(windows) => {
+                    self.sources
+                        .extend(windows.into_iter().filter_map(|window| {
+                            let title = window.title().ok()?;
+                            (!title.is_empty() && !title.starts_with("Lira Clean Nativo — "))
+                                .then_some((ShareSource::Window(window), title))
+                        }));
+                    if self.fixture {
+                        self.sources
+                            .sort_by_key(|(_, title)| title != FIXTURE_TITLE);
+                    }
+                }
+                Err(error) => self.notice = error.to_string(),
+            }
         }
         self.start_source_previews();
     }
@@ -578,7 +662,7 @@ impl App {
             .sources
             .iter()
             .enumerate()
-            .map(|(index, (source, _))| (index, *source, matches!(source, ShareSource::Window(_))))
+            .map(|(index, (source, _))| (index, *source, source.is_window()))
             .collect();
         let queue = Arc::new(Mutex::new(queue));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -657,6 +741,10 @@ impl App {
     }
 
     fn share(&mut self) {
+        if self.compat_picker {
+            self.share_compat();
+            return;
+        }
         let Some((target, title)) = self
             .selected_source
             .and_then(|index| self.sources.get(index))
@@ -711,6 +799,10 @@ impl App {
             let _ = screen.stop();
         }
         let _ = self.media.outgoing().control(Kind::StopShare);
+        if self.compat_sharing {
+            self.compat_sharing = false;
+            self.compat.set_sharing(self.core.runtime.handle(), false);
+        }
     }
 
     fn check_media(&mut self) {
@@ -754,6 +846,18 @@ impl App {
             self.playback = None;
             self.notice = format!("Falha na saída de áudio: {error}");
         }
+        if let Some(mic) = &mut self.compat_mic
+            && let Err(error) = mic.check()
+        {
+            self.stop_compat_mic();
+            self.notice = format!("Falha no microfone: {error}");
+        }
+        if let Some((_, errors)) = &self.compat_playback
+            && let Ok(error) = errors.try_recv()
+        {
+            self.compat_playback = None;
+            self.notice = format!("Falha na saída de áudio: {error}");
+        }
         while let Ok(result) = self.actions.try_recv() {
             self.report(result);
             self.next_refresh = Instant::now();
@@ -776,6 +880,7 @@ impl App {
     }
 
     fn select(&mut self, group: String, channel: String) {
+        self.show_compat = false;
         self.save_draft();
         if self.friends || self.group != group {
             self.leave();
@@ -790,6 +895,7 @@ impl App {
     }
 
     fn open_friends(&mut self, peer: Option<String>) {
+        self.show_compat = false;
         self.save_draft();
         if !self.friends || self.friend != peer {
             self.leave();
@@ -882,6 +988,7 @@ impl App {
 
     fn chat_drop(&mut self, ui: &egui::Ui, theme: &Theme) {
         if self.report_panel.open
+            || self.show_compat
             || (self.friends && self.friend.is_none())
             || self.dialog.is_some()
             || self.show_share
@@ -970,6 +1077,521 @@ impl App {
                     .await
                     .map_err(|error| error.to_string())
             });
+        }
+    }
+
+    /// Entra numa sala do Lira normal pelo convite colado (ou pelo
+    /// convite de fixture). Devolve `true` para fechar o diálogo.
+    fn join_compat(&mut self, invite: &str) -> bool {
+        let name = self.snapshot.local.name.clone();
+        match self.compat.join(self.core.runtime.handle(), invite, &name) {
+            Ok(()) => {
+                self.notice.clear();
+                self.friends = false;
+                self.friend = None;
+                self.show_compat = true;
+                self.compat_channel.clear();
+                self.start_compat_playback();
+                true
+            }
+            Err(error) => {
+                self.notice = error;
+                false
+            }
+        }
+    }
+
+    fn leave_compat(&mut self) {
+        self.stop_compat_mic();
+        if self.compat_sharing {
+            self.stop_share();
+        }
+        self.compat.leave(self.core.runtime.handle());
+        self.compat_playback = None;
+        self.compat_texture = None;
+        self.compat_decoder = None;
+        self.show_compat = false;
+    }
+
+    fn start_compat_playback(&mut self) {
+        if self.quiet {
+            return;
+        }
+        self.compat_playback = None;
+        let (status, errors) = mpsc::channel();
+        let job = audio::play_mixed(
+            self.profile_audio(),
+            Arc::clone(&self.level),
+            status,
+            self.compat.mixer(Arc::clone(&self.output_muted)),
+        );
+        self.compat_playback = Some((job, errors));
+    }
+
+    fn start_compat_mic(&mut self) {
+        let voice = self.compat.voice_source();
+        let outgoing = lira_native_prototype::link::Outgoing::new(move |kind, bytes, _| {
+            if matches!(kind, Kind::Mic) {
+                let samples: Vec<i16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| i16::from_le_bytes(*pair))
+                    .collect();
+                voice.push(&samples);
+            }
+            Ok(())
+        });
+        self.compat_mic = Some(Recording::with_outgoing(
+            if self.fixture {
+                audio::Source::FixtureMicrophone
+            } else {
+                audio::Source::Microphone
+            },
+            outgoing,
+            self.profile_audio(),
+            Arc::clone(&self.level),
+        ));
+        self.compat.set_microphone(self.core.runtime.handle(), true);
+    }
+
+    fn stop_compat_mic(&mut self) {
+        if self.compat_mic.take().is_some() {
+            self.compat
+                .set_microphone(self.core.runtime.handle(), false);
+        }
+        self.level.store(0, Relaxed);
+    }
+
+    /// Compartilha a fonte escolhida no seletor com a sala do Lira:
+    /// mesma captura/encode da chamada do grupo, pacotes H.264
+    /// Annex-B enviados pela sessão compat.
+    fn share_compat(&mut self) {
+        let Some((target, _title)) = self
+            .selected_source
+            .and_then(|index| self.sources.get(index))
+        else {
+            return;
+        };
+        let target = *target;
+        self.clear_all_previews();
+        let Some(sink) = self.compat.screen_sink(self.core.runtime.handle()) else {
+            self.notice = "Entre numa sala do Lira primeiro.".into();
+            return;
+        };
+        let outgoing = lira_native_prototype::link::Outgoing::new(move |kind, bytes, _| {
+            if matches!(kind, Kind::Picture) {
+                sink(bytes);
+            }
+            Ok(())
+        });
+        match target.video(
+            outgoing,
+            Some(video::VideoOptions {
+                mode: Arc::clone(&self.compat_video_mode),
+                keyframes: Some(Arc::clone(&self.compat_keyframes)),
+            }),
+        ) {
+            Ok(session) => {
+                self.screen = Some(session);
+                self.compat_sharing = true;
+                self.compat_picker = false;
+                self.notice.clear();
+                self.compat.set_sharing(self.core.runtime.handle(), true);
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    /// Decodifica os frames H.264 recebidos da sala do Lira para a
+    /// textura da prévia (FFmpeg, como na chamada do grupo).
+    fn process_compat_video(&mut self, ctx: &egui::Context) {
+        let frames: Vec<_> = {
+            let mut state = self.compat.state();
+            state.pending_frames.drain(..).collect()
+        };
+        for frame in frames {
+            if !frame.codec.to_ascii_lowercase().contains("h264") {
+                continue;
+            }
+            if frame.keyframe
+                && let Some([width, height]) =
+                    lira_native_prototype::avc::h264_dimensions(&frame.data)
+                && self
+                    .compat_decoder
+                    .as_ref()
+                    .is_none_or(|decoder| decoder.source_size() != [width, height])
+            {
+                self.compat_decoder = avc::Decoder::new_annex_b(width, height);
+            }
+            if let Some(decoder) = &self.compat_decoder {
+                decoder.submit_annex_b(&frame.data);
+            }
+        }
+        if let Some(decoder) = &self.compat_decoder {
+            match decoder.picture() {
+                Ok(Some(image)) => {
+                    if let Some(texture) = &mut self.compat_texture {
+                        texture.set(image, TextureOptions::LINEAR);
+                    } else {
+                        self.compat_texture =
+                            Some(ctx.load_texture("tela do Lira", image, TextureOptions::LINEAR));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.compat_decoder = None;
+                }
+            }
+        }
+        if !self.compat.active() {
+            self.compat_texture = None;
+            self.compat_decoder = None;
+        }
+    }
+
+    fn compat_sidebar(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        let (channels, roster, connecting, error) = {
+            let state = self.compat.state();
+            (
+                state.channels.clone(),
+                state.roster.clone(),
+                state.connecting,
+                state.error.clone(),
+            )
+        };
+        if self.compat_channel.is_empty()
+            && let Some(first) = channels.first()
+        {
+            self.compat_channel = first.id.clone();
+        }
+        ui.label(
+            RichText::new("Canais de texto")
+                .color(theme.muted)
+                .size(11.0),
+        );
+        if connecting {
+            ui.label("Conectando à sala do Lira…");
+        }
+        for channel in &channels {
+            let selected = channel.id == self.compat_channel;
+            let response = ui.push_id(("lira-channel", &channel.id), |ui| {
+                ui.add_sized(
+                    [ui.available_width(), 34.0],
+                    egui::Button::new(format!("# {}", channel.name))
+                        .truncate()
+                        .frame_when_inactive(selected)
+                        .selected(selected),
+                )
+            });
+            if response.inner.clicked() {
+                self.compat_channel = channel.id.clone();
+            }
+        }
+        ui.add_space(6.0);
+        theme.rule(ui);
+        ui.label(RichText::new("Participantes").color(theme.muted).size(11.0));
+        for player in &roster {
+            ui.horizontal(|ui| {
+                style::avatar(ui, &player.name, 21.0, theme);
+                let mut label = player.name.clone();
+                if player.is_host {
+                    label.push_str(" (host)");
+                }
+                if player.is_screen_sharing {
+                    label.push_str(" · tela");
+                }
+                ui.add(egui::Label::new(label).truncate());
+            });
+        }
+        ui.add_space(6.0);
+        theme.rule(ui);
+        if ui.button("Sair da sala do Lira").clicked() {
+            self.leave_compat();
+        }
+        if let Some(error) = error {
+            ui.colored_label(style::ERROR, error);
+        }
+    }
+
+    fn compat_center(&mut self, ui: &mut egui::Ui, theme: &Theme, _frame: &eframe::Frame) {
+        let (
+            channels,
+            roster,
+            messages,
+            connecting,
+            active,
+            error,
+            screen_peer,
+            screen_codec,
+            voice_levels,
+            sas,
+        ) = {
+            let state = self.compat.state();
+            (
+                state.channels.clone(),
+                state.roster.clone(),
+                state.messages.clone(),
+                state.connecting,
+                state.active,
+                state.error.clone(),
+                state.screen_peer.clone(),
+                state.screen_codec.clone(),
+                state.voice_levels.clone(),
+                state.sas_code.clone(),
+            )
+        };
+        if self.compat_channel.is_empty()
+            && let Some(first) = channels.first()
+        {
+            self.compat_channel = first.id.clone();
+        }
+        let channel_name = channels
+            .iter()
+            .find(|channel| channel.id == self.compat_channel)
+            .map(|channel| channel.name.clone())
+            .unwrap_or_else(|| "general".into());
+        egui::Panel::top("lira_chat_header")
+            .exact_size(59.0)
+            .show_separator_line(false)
+            .frame(style::panel(style::CHAT, 20, 0))
+            .show_inside(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Enviar logs")
+                        .on_hover_text("Reportar um problema com os logs do Nativo")
+                        .clicked()
+                    {
+                        self.report_panel.open = true;
+                    }
+                    let label = format!("Tema · {}", theme.name);
+                    if Icon::Theme(self.theme)
+                        .button(ui, &label, 38.0, true, theme)
+                        .clicked()
+                    {
+                        self.theme = (self.theme + 1) % THEMES.len();
+                        THEMES[self.theme].apply(ui.ctx());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("# {channel_name}")).font(style::pixel(29.0)),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            RichText::new("Sala do Lira normal")
+                                .small()
+                                .color(theme.muted),
+                        );
+                    });
+                });
+            });
+        theme.rule(ui);
+        // Controles da sala (equivalente ao call_ui do grupo).
+        style::panel(style::CHAT, 20, 8).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if connecting {
+                    "Conectando à sala do Lira…".to_owned()
+                } else if active {
+                    format!("Na sala do Lira · {} participantes", roster.len() + 1)
+                } else {
+                    "Fora da sala do Lira".to_owned()
+                });
+                if let Some(sas) = &sas {
+                    ui.small(format!("Host verificado · SAS {sas}"));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let mic_label = if self.compat_mic.is_some() {
+                    "Silenciar microfone"
+                } else {
+                    "Ativar microfone"
+                };
+                if ui
+                    .add_enabled(active, egui::Button::new(mic_label))
+                    .clicked()
+                {
+                    if self.compat_mic.is_some() {
+                        self.stop_compat_mic();
+                    } else {
+                        self.start_compat_mic();
+                    }
+                }
+                if self.compat_sharing {
+                    if ui.button("Parar compartilhamento").clicked() {
+                        self.stop_share();
+                    }
+                } else if ui
+                    .add_enabled(active, egui::Button::new("Compartilhar tela"))
+                    .clicked()
+                {
+                    self.sources();
+                    self.compat_picker = true;
+                    self.show_share = true;
+                }
+                if ui.button("Sair da sala").clicked() {
+                    self.leave_compat();
+                }
+            });
+            ui.small(if self.compat_mic.is_some() {
+                "Microfone ativo"
+            } else {
+                "Microfone silenciado"
+            });
+            for (peer_id, (rms, at)) in &voice_levels {
+                if *rms > 0.02 && at.elapsed() < Duration::from_secs(2) {
+                    let name = roster
+                        .iter()
+                        .find(|player| &player.id == peer_id)
+                        .map(|player| player.name.as_str())
+                        .unwrap_or("Participante");
+                    ui.small(format!("Voz de {name} recebida"));
+                }
+            }
+            ui.small(
+                RichText::new(
+                    "Chat cifrado de ponta a ponta; voz/tela sem E2EE (sem SFrame), só WebRTC.",
+                )
+                .color(theme.muted),
+            );
+            if let Some(peer_id) = &screen_peer {
+                let name = roster
+                    .iter()
+                    .find(|player| &player.id == peer_id)
+                    .map(|player| player.name.as_str())
+                    .unwrap_or("Participante");
+                ui.small(format!("Tela de {name}"));
+                if let Some(texture) = &self.compat_texture {
+                    ui.add(
+                        egui::Image::new(texture)
+                            .max_width(ui.available_width())
+                            .max_height(210.0),
+                    );
+                } else if screen_codec
+                    .as_deref()
+                    .is_some_and(|codec| !codec.to_ascii_lowercase().contains("h264"))
+                {
+                    ui.small("Prévia indisponível para o codec recebido.");
+                } else {
+                    ui.small("Aguardando imagem…");
+                }
+            }
+            if let Some(error) = &error {
+                ui.colored_label(style::ERROR, error);
+            }
+        });
+        theme.rule(ui);
+        egui::Panel::bottom("lira_composer")
+            .show_separator_line(false)
+            .frame(style::panel(style::CHAT, 20, 12))
+            .show_inside(ui, |ui| self.compat_composer(ui, &channel_name, theme));
+        let visible: Vec<_> = messages
+            .iter()
+            .filter(|message| {
+                self.compat_channel.is_empty() || message.channel_id == self.compat_channel
+            })
+            .collect();
+        if visible.is_empty() {
+            style::empty(
+                ui,
+                "Ainda sem mensagens",
+                "Dê um oi para começar a conversa.",
+                Icon::Chat,
+                theme,
+            );
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("lira-messages")
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                style::panel(style::CHAT, 20, 12).show(ui, |ui| {
+                    for message in visible {
+                        let sender = if message.mine {
+                            format!("{} (você)", message.sender_name)
+                        } else {
+                            message.sender_name.clone()
+                        };
+                        ui.push_id(("lira-message", &message.id), |ui| {
+                            Self::message_row(
+                                ui,
+                                &sender,
+                                &wire::Content::text(message.content.clone()),
+                                false,
+                                None,
+                                theme,
+                                false,
+                            )
+                        });
+                    }
+                });
+            });
+    }
+
+    fn compat_composer(&mut self, ui: &mut egui::Ui, channel_name: &str, theme: &Theme) {
+        theme.rule(ui);
+        let mut send = false;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 48.0).max(40.0);
+            let entry = edit(ui, "Mensagem", &mut self.compat_message, false, |editor| {
+                editor
+                    .hint_text(format!("Mensagem em #{channel_name}"))
+                    .desired_width(width)
+                    .margin(egui::Margin::symmetric(10, 10))
+            });
+            send = entry.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                && !context::blocks_send(ui.ctx());
+            let valid = wire::chat_text(&self.compat_message).is_ok();
+            send |= ui
+                .add_enabled_ui(valid, |ui| {
+                    Icon::Send
+                        .button(ui, "Enviar mensagem", 38.0, false, theme)
+                        .clicked()
+                })
+                .inner;
+            send &= valid;
+        });
+        if send {
+            let text = std::mem::take(&mut self.compat_message);
+            let channel = if self.compat_channel.is_empty() {
+                self.compat.state().default_channel()
+            } else {
+                self.compat_channel.clone()
+            };
+            if let Err(error) = self
+                .compat
+                .send(self.core.runtime.handle(), &text, &channel)
+            {
+                self.compat_message = text;
+                self.notice = error;
+            } else {
+                self.notice.clear();
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Enter para enviar")
+                    .color(theme.muted)
+                    .small(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let count = self.compat_message.chars().count();
+                let color = if count > wire::MAX_MESSAGE {
+                    style::ERROR
+                } else {
+                    theme.muted
+                };
+                ui.label(
+                    RichText::new(format!("{count}/{}", wire::MAX_MESSAGE))
+                        .color(color)
+                        .small(),
+                );
+            });
+        });
+        if !self.notice.is_empty() {
+            ui.colored_label(style::ERROR, &self.notice);
         }
     }
 
@@ -1063,6 +1685,36 @@ impl App {
                     self.select(group.code, channel);
                 }
             }
+            if self.compat.active() {
+                theme.rule(ui);
+                let selected = self.show_compat;
+                let fill = if selected {
+                    theme.accent
+                } else {
+                    style::CONTROL
+                };
+                let ink = if selected { style::RAIL } else { theme.accent };
+                let response = ui.add_sized(
+                    [44.0, 44.0],
+                    egui::Button::new(RichText::new("LN").font(style::pixel(17.0)).color(ink))
+                        .fill(fill)
+                        .corner_radius(22)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.rule)),
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        true,
+                        selected,
+                        "Sala do Lira normal",
+                    )
+                });
+                if response.on_hover_text("Sala do Lira normal").clicked() {
+                    self.show_compat = true;
+                    self.friends = false;
+                    self.friend = None;
+                }
+            }
             theme.rule(ui);
             for (icon, label, joining) in [
                 (Icon::Plus, "Criar grupo", false),
@@ -1081,6 +1733,10 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        if self.show_compat {
+            self.compat_sidebar(ui, theme);
+            return;
+        }
         if self.friends {
             self.friends_list(ui);
             return;
@@ -1244,20 +1900,30 @@ impl App {
                 },
             );
 
-            let mic_muted = self.microphone.is_none();
+            let mic_muted = if self.show_compat {
+                self.compat_mic.is_none()
+            } else {
+                self.microphone.is_none()
+            };
             let mic_label = if mic_muted {
                 "Ativar microfone"
             } else {
                 "Silenciar microfone"
             };
             if ui
-                .add_enabled_ui(self.call.is_some(), |ui| {
+                .add_enabled_ui(self.call.is_some() || self.show_compat, |ui| {
                     Icon::Microphone(mic_muted).dock_button(ui, mic_label, theme)
                 })
                 .inner
                 .clicked()
             {
-                if mic_muted {
+                if self.show_compat {
+                    if mic_muted {
+                        self.start_compat_mic();
+                    } else {
+                        self.stop_compat_mic();
+                    }
+                } else if mic_muted {
                     self.start_mic();
                 } else {
                     self.stop_mic();
@@ -1488,6 +2154,10 @@ impl App {
     }
 
     fn center(&mut self, ui: &mut egui::Ui, theme: &Theme, frame: &eframe::Frame) {
+        if self.show_compat {
+            self.compat_center(ui, theme, frame);
+            return;
+        }
         let contact = self.friend.as_ref().and_then(|peer| {
             self.social
                 .as_ref()?
@@ -2376,7 +3046,7 @@ impl App {
     }
 
     fn share_picker(&mut self, ctx: &egui::Context, theme: &Theme) {
-        if !self.show_share || self.call.is_none() {
+        if !self.show_share || (self.call.is_none() && !self.compat_picker) {
             if self.preview.is_some()
                 || self.preview_job.is_some()
                 || !self.source_previews.is_empty()
@@ -2452,9 +3122,7 @@ impl App {
                     .sources
                     .iter()
                     .enumerate()
-                    .filter(|(_, (source, _))| {
-                        matches!(source, ShareSource::Window(_)) == self.share_windows
-                    })
+                    .filter(|(_, (source, _))| source.is_window() == self.share_windows)
                     .map(|(index, _)| index)
                     .collect();
                 egui::ScrollArea::vertical()
@@ -2494,11 +3162,14 @@ impl App {
                 }
                 ui.small("Resolução automática · FPS automático");
                 ui.checkbox(&mut self.share_sound, "Compartilhar áudio da fonte");
-                let online = self
-                    .media
-                    .peers()
-                    .iter()
-                    .any(|peer| peer.online.load(Relaxed));
+                let online = if self.compat_picker {
+                    self.compat.active()
+                } else {
+                    self.media
+                        .peers()
+                        .iter()
+                        .any(|peer| peer.online.load(Relaxed))
+                };
                 if ui
                     .add_enabled(
                         online && self.preview_image.is_some(),
@@ -2565,7 +3236,7 @@ impl App {
                             field(ui, "Nome do grupo", name, false);
                         }
                         if *joining {
-                            ui.label(RichText::new("Cole o convite recebido do grupo.").weak());
+                            ui.label(RichText::new("Cole o convite do grupo — ou o convite de uma sala do Lira normal.").weak());
                             field(ui, "Link de convite", code, false);
                         }
                         save = ui.button("Confirmar grupo").clicked();
@@ -2731,6 +3402,9 @@ impl App {
                 code,
                 joining,
             } => {
+                if *joining && lira_room::is_lira_invite(code) {
+                    return self.join_compat(code);
+                }
                 let invite = if *joining {
                     lira_clean::internet::Invite::parse(code)
                 } else {
@@ -2891,14 +3565,42 @@ impl eframe::App for App {
         }
         self.updater.poll(ctx);
         self.window.update(ctx);
+        if let Some((invite, _)) = self.fixture_invite.clone()
+            && !self.fixture_join_attempted
+        {
+            // Convite direto é de uso único: uma tentativa só.
+            self.fixture_join_attempted = true;
+            self.join_compat(&invite);
+        }
+        if let Some(error) = self.compat.state().error.clone()
+            && error != self.last_compat_error
+        {
+            self.last_compat_error = error.clone();
+            self.notice = error;
+        }
+        if let Some((_, Some(chat))) = self.fixture_invite.clone()
+            && !self.fixture_chat_sent
+            && self.compat.state().peer_id.is_some()
+        {
+            let channel = self.compat.state().default_channel();
+            if self
+                .compat
+                .send(self.core.runtime.handle(), &chat, &channel)
+                .is_ok()
+            {
+                self.fixture_chat_sent = true;
+            }
+        }
         self.check_media();
         self.refresh();
         self.record_diagnostics();
-        ctx.request_repaint_after(Duration::from_millis(if self.decoders.is_empty() {
-            80
-        } else {
-            32
-        }));
+        ctx.request_repaint_after(Duration::from_millis(
+            if self.decoders.is_empty() && !self.show_compat {
+                80
+            } else {
+                32
+            },
+        ));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2919,6 +3621,9 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         let theme = &THEMES[self.theme];
+        if self.show_compat {
+            self.process_compat_video(&ctx);
+        }
         if self.call.is_some() {
             self.process_call_video(&ctx);
             if let Some(peer_id) = self.fullscreen_peer.clone()
@@ -2975,7 +3680,13 @@ impl eframe::App for App {
                                         .iter()
                                         .find(|group| group.code == self.group)
                                         .map_or(self.group.as_str(), |group| &group.name);
-                                    let title = if self.friends { "Amizades" } else { group_name };
+                                    let title = if self.show_compat {
+                                        "Lira normal"
+                                    } else if self.friends {
+                                        "Amizades"
+                                    } else {
+                                        group_name
+                                    };
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(title)
@@ -3049,6 +3760,11 @@ impl Drop for App {
     fn drop(&mut self) {
         self.reports
             .record("INFO", "shutdown", "Aplicativo encerrado.");
+        self.stop_compat_mic();
+        if self.compat_sharing {
+            self.stop_share();
+        }
+        self.compat.leave(self.core.runtime.handle());
         self.leave();
     }
 }
@@ -3077,6 +3793,13 @@ mod tests {
             report_endpoint: None,
             update_endpoint: None,
             catalog_endpoint: None,
+            lira_invite: None,
+            lira_chat: None,
+            lira_signaling: None,
+            lira_turn: None,
+            lira_turn_user: None,
+            lira_turn_pass: None,
+            lira_relay_only: false,
         };
         let reports = reports::Reports::open(&options.profile_path(), None);
         let (core, streams) = Core::start(&options, None, reports).unwrap();
@@ -3111,6 +3834,8 @@ mod tests {
             true,
             window::Layout::load(None),
             files,
+            lira_room::Session::new(directory.into(), lira_room::Overrides::default()),
+            None,
         );
         app.social = Some(social);
         app
@@ -3330,6 +4055,7 @@ mod tests {
         assert!(!peer.watching());
         assert!(accesskit_button(&output, "Assistir à live").is_some());
 
+        #[cfg(windows)]
         if let Ok(displays) = Monitor::enumerate()
             && let Some(first) = displays.into_iter().next()
         {

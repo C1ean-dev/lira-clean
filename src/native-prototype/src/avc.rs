@@ -1,8 +1,10 @@
-//! Optional Windows FFmpeg bridge. Only the source uses a hardware encoder.
+//! Optional FFmpeg bridge. Only the source uses a hardware encoder
+//! (Windows); the decoder also runs elsewhere when `ffmpeg` is present.
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
@@ -18,6 +20,7 @@ use eframe::egui::ColorImage;
 use lira_clean::media::video::AvcPicture;
 
 const MAX_TAG: usize = 1024 * 1024;
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ENCODERS: &[(&str, &[&str])] = &[
     ("h264_amf", &["-profile:v", "high", "-usage", "lowlatency"]),
@@ -40,8 +43,13 @@ const ENCODERS: &[(&str, &[&str])] = &[
 ];
 
 fn executable() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|path| path.join("ffmpeg.exe"))
+        .map(|path| path.join(name))
         .find(|path| path.is_file())
 }
 
@@ -74,8 +82,9 @@ fn command() -> io::Result<Command> {
         executable()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "FFmpeg indisponível"))?,
     );
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     command
-        .creation_flags(CREATE_NO_WINDOW)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -514,6 +523,7 @@ fn append_access_unit(output: &mut Vec<u8>, mut input: &[u8]) -> Option<bool> {
 
 pub struct Decoder {
     _process: Process,
+    /// Dimensões da fonte (antes da escala de saída).
     size: [u16; 2],
     svc: bool,
     input: SyncSender<Vec<u8>>,
@@ -531,8 +541,41 @@ impl Decoder {
         if self.svc { 2 } else { 1 }
     }
 
+    /// Decoder para H.264 Annex-B recebido de fora (tela do Lira normal):
+    /// a fonte pode ser maior que a prévia, então a saída é reduzida para
+    /// caber em 960×540 mantendo a proporção. As dimensões da fonte vêm
+    /// do SPS (ver [`h264_dimensions`]).
+    pub fn new_annex_b(width: u16, height: u16) -> Option<Self> {
+        if !(16..=3840).contains(&width) || !(16..=2160).contains(&height) {
+            return None;
+        }
+        let scale = (960.0 / f32::from(width))
+            .min(540.0 / f32::from(height))
+            .min(1.0);
+        let out_width = ((f32::from(width) * scale) as u16 & !1).max(2);
+        let out_height = ((f32::from(height) * scale) as u16 & !1).max(2);
+        let max_pixels = u32::from(width) * u32::from(height);
+        Self::start_scaled(width, height, out_width, out_height, false, max_pixels)
+    }
+
+    pub fn source_size(&self) -> [u16; 2] {
+        self.size
+    }
+
     fn start(width: u16, height: u16, svc: bool) -> Option<Self> {
-        let scale = OsString::from(format!("scale={width}:{height}"));
+        Self::start_scaled(width, height, width, height, svc, 327_680)
+    }
+
+    fn start_scaled(
+        width: u16,
+        height: u16,
+        out_width: u16,
+        out_height: u16,
+        svc: bool,
+        max_pixels: u32,
+    ) -> Option<Self> {
+        let scale = OsString::from(format!("scale={out_width}:{out_height}"));
+        let max_pixels = max_pixels.to_string();
         let mut process = Process(
             command()
                 .ok()?
@@ -542,7 +585,7 @@ impl Decoder {
                     "-threads",
                     "1",
                     "-max_pixels",
-                    "327680",
+                    &max_pixels,
                     "-probesize",
                     "32",
                     "-analyzeduration",
@@ -586,7 +629,7 @@ impl Decoder {
             }
         });
         thread::spawn(move || {
-            let size = [usize::from(width), usize::from(height)];
+            let size = [usize::from(out_width), usize::from(out_height)];
             let mut pixels = vec![0; size[0] * size[1] * 3];
             while stdout.read_exact(&mut pixels).is_ok() {
                 let _ = pictures.try_send(ColorImage::from_rgb(size, &pixels));
@@ -622,6 +665,18 @@ impl Decoder {
         self.input.try_send(bytes).is_ok()
     }
 
+    /// Envia uma unidade de acesso Annex-B crua (sem o envelope
+    /// `AvcPicture` do transporte próprio).
+    pub fn submit_annex_b(&self, annex_b: &[u8]) -> bool {
+        if self.svc || annex_b.is_empty() || annex_b.len() > MAX_TAG {
+            return false;
+        }
+        let mut bytes = Vec::with_capacity(annex_b.len() + 6);
+        bytes.extend_from_slice(annex_b);
+        bytes.extend_from_slice(&[0, 0, 0, 1, 9, 0xf0]);
+        self.input.try_send(bytes).is_ok()
+    }
+
     pub fn picture(&self) -> io::Result<Option<ColorImage>> {
         match self.output.try_recv() {
             Ok(frame) => Ok(Some(frame)),
@@ -632,6 +687,182 @@ impl Decoder {
             )),
         }
     }
+}
+
+/// Dimensões de um fluxo H.264 Annex-B, lidas do SPS do primeiro
+/// keyframe. Devolve `None` para SPS ausente/malformado ou dimensões
+/// fora de 16×16..=3840×2160 (teto do decoder de prévia).
+pub fn h264_dimensions(annex_b: &[u8]) -> Option<[u16; 2]> {
+    let sps = annex_b_nals(annex_b).find(|nal| nal.first().is_some_and(|b| b & 31 == 7))?;
+    parse_sps_dimensions(sps)
+}
+
+fn annex_b_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut starts = Vec::new();
+    let mut index = 0;
+    while index + 3 <= data.len() {
+        if data[index..].starts_with(&[0, 0, 0, 1]) {
+            starts.push((index, index + 4));
+            index += 4;
+        } else if data[index..].starts_with(&[0, 0, 1]) {
+            starts.push((index, index + 3));
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    let bounds: Vec<(usize, usize)> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, from))| {
+            let to = starts.get(i + 1).map_or(data.len(), |&(at, _)| at);
+            (from, to)
+        })
+        .collect();
+    bounds
+        .into_iter()
+        .filter_map(move |(from, to)| data.get(from..to))
+}
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    bit: usize,
+}
+
+impl BitReader<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.bytes.get(self.bit / 8)?;
+        let value = u32::from(byte >> (7 - self.bit % 8) & 1);
+        self.bit += 1;
+        Some(value)
+    }
+
+    fn bits(&mut self, count: usize) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..count {
+            value = value << 1 | self.bit()?;
+        }
+        Some(value)
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1_u32 << zeros) - 1 + self.bits(zeros)?)
+    }
+
+    fn se(&mut self) -> Option<i32> {
+        let code = self.ue()? as i32;
+        Some(if code % 2 == 0 {
+            -code / 2
+        } else {
+            (code + 1) / 2
+        })
+    }
+}
+
+fn parse_sps_dimensions(nal: &[u8]) -> Option<[u16; 2]> {
+    // RBSP: remove os bytes de emulação (00 00 03 -> 00 00).
+    let mut rbsp = Vec::with_capacity(nal.len());
+    let mut zeros = 0;
+    for &byte in nal.get(1..)? {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        rbsp.push(byte);
+    }
+    let mut reader = BitReader {
+        bytes: &rbsp,
+        bit: 0,
+    };
+    let profile = reader.bits(8)?;
+    reader.bits(8)?; // constraint flags
+    reader.bits(8)?; // level
+    reader.ue()?; // sps id
+    let mut chroma_format = 1;
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format = reader.ue()?;
+        if chroma_format == 3 {
+            reader.bit()?; // separate_colour_plane
+        }
+        reader.ue()?; // bit_depth_luma_minus8
+        reader.ue()?; // bit_depth_chroma_minus8
+        reader.bit()?; // qpprime_y_zero_transform_bypass
+        if reader.bit()? == 1 {
+            // seq_scaling_matrix_present: pula as listas presentes.
+            let lists = if chroma_format == 3 { 12 } else { 8 };
+            for list in 0..lists {
+                if reader.bit()? == 1 {
+                    let size = if list < 6 { 16 } else { 64 };
+                    let mut last = 8;
+                    let mut next = 8;
+                    for _ in 0..size {
+                        if next != 0 {
+                            next = (last + reader.se()?).rem_euclid(256);
+                        }
+                        if next != 0 {
+                            last = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reader.ue()?; // log2_max_frame_num_minus4
+    match reader.ue()? {
+        // pic_order_cnt_type
+        0 => {
+            reader.ue()?;
+        }
+        1 => {
+            reader.bit()?;
+            reader.se()?;
+            reader.se()?;
+            for _ in 0..reader.ue()? {
+                reader.se()?;
+            }
+        }
+        _ => {}
+    }
+    reader.ue()?; // max_num_ref_frames
+    reader.bit()?; // gaps_in_frame_num_value_allowed
+    let width_mbs = reader.ue()?.checked_add(1)?;
+    let height_map = reader.ue()?.checked_add(1)?;
+    let frame_mbs_only = reader.bit()? == 1;
+    if !frame_mbs_only {
+        reader.bit()?; // mb_adaptive_frame_field
+    }
+    reader.bit()?; // direct_8x8_inference
+    let (mut crop_x, mut crop_y) = (0_u32, 0_u32);
+    if reader.bit()? == 1 {
+        let (left, right, top, bottom) = (reader.ue()?, reader.ue()?, reader.ue()?, reader.ue()?);
+        let (sub_x, sub_y) = match chroma_format {
+            0 => (1, 1),
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        crop_x = (left + right) * sub_x;
+        crop_y = (top + bottom) * sub_y * if frame_mbs_only { 1 } else { 2 };
+    }
+    let width = width_mbs.checked_mul(16)?.checked_sub(crop_x)?;
+    let height = height_map
+        .checked_mul(16 * if frame_mbs_only { 1 } else { 2 })?
+        .checked_sub(crop_y)?;
+    if !(16..=3840).contains(&width) || !(16..=2160).contains(&height) {
+        return None;
+    }
+    Some([width as u16, height as u16])
 }
 
 #[cfg(test)]
@@ -654,6 +885,22 @@ mod tests {
             append_access_unit(&mut Vec::new(), &[0, 0, 0, 9, 0x65]),
             None
         );
+    }
+
+    #[test]
+    fn sps_dimensions_from_real_encoder_output() {
+        // SPS gerado pelo libx264 para 1280x720 (High profile).
+        let sps: [u8; 26] = [
+            0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00, 0x00,
+            0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x00, 0x20, 0xf1, 0x83, 0x19, 0x60,
+        ];
+        let mut annex_b = vec![0, 0, 0, 1];
+        annex_b.extend_from_slice(&sps);
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+        assert_eq!(h264_dimensions(&annex_b), Some([1280, 720]));
+        assert_eq!(h264_dimensions(&[]), None);
+        assert_eq!(h264_dimensions(&[0, 0, 0, 1, 0x65, 0x88]), None);
+        assert_eq!(h264_dimensions(&[0, 0, 0, 1, 0x67, 0x64]), None);
     }
 
     #[test]

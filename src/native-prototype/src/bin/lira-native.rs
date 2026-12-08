@@ -6,13 +6,16 @@ mod app;
 mod context;
 #[path = "native/files.rs"]
 mod files;
+#[path = "native/lira_room.rs"]
+mod lira_room;
 #[path = "native/media.rs"]
 mod media;
 #[path = "native/network.rs"]
 mod network;
 #[path = "native/reports.rs"]
 mod reports;
-#[path = "native/tray.rs"]
+#[cfg_attr(windows, path = "native/tray.rs")]
+#[cfg_attr(not(windows), path = "native/tray_stub.rs")]
 mod tray;
 #[path = "native/updates.rs"]
 mod updates;
@@ -57,6 +60,29 @@ struct Options {
     report_endpoint: Option<String>,
     update_endpoint: Option<String>,
     catalog_endpoint: Option<String>,
+    /// Teste local da sala do Lira normal (exige --fixture-audio
+    /// --mute-audio): convite para entrar ao abrir, chat opcional após
+    /// conectar e overrides de signaling/TURN em loopback.
+    lira_invite: Option<String>,
+    lira_chat: Option<String>,
+    lira_signaling: Option<String>,
+    lira_turn: Option<String>,
+    lira_turn_user: Option<String>,
+    lira_turn_pass: Option<String>,
+    lira_relay_only: bool,
+}
+
+/// Pasta de dados padrão: `%APPDATA%\Lira Nativo` no Windows;
+/// `~/.local/share/Lira Nativo` fora dele (a UI também abre no Linux,
+/// sem captura WASAPI/Graphics Capture — ver os stubs de plataforma).
+fn data_directory() -> Result<PathBuf, ErrorBox> {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Ok(PathBuf::from(appdata).join("Lira Nativo"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return Ok(PathBuf::from(home).join(".local/share/Lira Nativo"));
+    }
+    Err(io::Error::other("Pasta de dados indisponível").into())
 }
 
 impl Options {
@@ -70,10 +96,7 @@ impl Options {
             relay_only: false,
             p2p_config: None,
             listen: "/ip4/0.0.0.0/udp/0/quic-v1".parse()?,
-            directory: std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .ok_or_else(|| io::Error::other("Pasta de dados do Windows indisponível"))?
-                .join("Lira Nativo"),
+            directory: data_directory()?,
             local_pair: false,
             second: false,
             quiet: false,
@@ -83,6 +106,13 @@ impl Options {
             report_endpoint: None,
             update_endpoint: None,
             catalog_endpoint: None,
+            lira_invite: None,
+            lira_chat: None,
+            lira_signaling: None,
+            lira_turn: None,
+            lira_turn_user: None,
+            lira_turn_pass: None,
+            lira_relay_only: false,
         };
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -171,6 +201,55 @@ impl Options {
                             .into_owned(),
                     );
                 }
+                Some("--fixture-lira-invite") => {
+                    result.lira_invite = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe o convite do Lira."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-chat") => {
+                    result.lira_chat = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe a mensagem de teste."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-signaling") => {
+                    result.lira_signaling = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe o signaling local do Lira."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-turn") => {
+                    result.lira_turn = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe o TURN local."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-turn-user") => {
+                    result.lira_turn_user = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe o usuário do TURN local."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-turn-pass") => {
+                    result.lira_turn_pass = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe a senha do TURN local."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-relay-only") => result.lira_relay_only = true,
                 _ => return Err(io::Error::other("Argumento do Lira Nativo inválido").into()),
             }
         }
@@ -191,6 +270,27 @@ impl Options {
                 || url.password().is_some()
             {
                 return Err(io::Error::other("O servidor de relatórios de teste exige --fixture-audio, --mute-audio e endereço HTTP 127.0.0.1.").into());
+            }
+        }
+        if (result.lira_invite.is_some()
+            || result.lira_chat.is_some()
+            || result.lira_signaling.is_some()
+            || result.lira_turn.is_some()
+            || result.lira_relay_only)
+            && !result.fixture
+        {
+            return Err(io::Error::other(
+                "O teste da sala do Lira exige --fixture-audio e --mute-audio.",
+            )
+            .into());
+        }
+        if let Some(signaling) = &result.lira_signaling {
+            let url = url::Url::parse(signaling)?;
+            if url.scheme() != "ws" || url.host_str() != Some("127.0.0.1") {
+                return Err(io::Error::other(
+                    "O signaling de teste do Lira precisa ser ws://127.0.0.1.",
+                )
+                .into());
             }
         }
         if result.file_rate.is_some() && !result.fixture {
@@ -214,6 +314,7 @@ impl Options {
 
 pub struct Core {
     pub runtime: Runtime,
+    pub profile: PathBuf,
     handle: Handle,
     identity: libp2p::identity::Keypair,
     forwarders: Arc<Mutex<Vec<libp2p::PeerId>>>,
@@ -377,6 +478,7 @@ impl Core {
         Ok((
             Self {
                 runtime,
+                profile: options.profile_path(),
                 handle,
                 identity,
                 forwarders,
@@ -653,6 +755,24 @@ fn run() -> Result<(), ErrorBox> {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 });
             }
+            let compat = lira_room::Session::new(
+                options.profile_path(),
+                lira_room::Overrides {
+                    signaling_url: options.lira_signaling.clone(),
+                    ice_servers: options.lira_turn.clone().map(|url| {
+                        vec![lira_clean::lira_compat::IceServer {
+                            urls: vec![url],
+                            username: options.lira_turn_user.clone(),
+                            credential: options.lira_turn_pass.clone(),
+                        }]
+                    }),
+                    ice_relay_only: options.lira_relay_only,
+                },
+            );
+            let fixture_invite = options
+                .lira_invite
+                .clone()
+                .map(|invite| (invite, options.lira_chat.clone()));
             Ok(Box::new(app::App::new(
                 core,
                 media,
@@ -661,6 +781,8 @@ fn run() -> Result<(), ErrorBox> {
                 options.fixture,
                 window::Layout::load(context.storage),
                 files,
+                compat,
+                fixture_invite,
             )))
         }),
     )

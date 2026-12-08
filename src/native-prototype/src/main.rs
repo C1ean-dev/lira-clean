@@ -15,7 +15,10 @@ use std::{
 };
 
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, ViewportBuilder};
+#[cfg(windows)]
 use windows_capture::window::Window;
+#[cfg(not(windows))]
+type Window = ();
 
 use lira_native_prototype::{
     audio,
@@ -196,6 +199,7 @@ impl Prototype {
 
     fn refresh_windows(&mut self) {
         self.selected = None;
+        #[cfg(windows)]
         match Window::enumerate() {
             Ok(windows) => {
                 self.windows = windows
@@ -211,6 +215,11 @@ impl Prototype {
                 }
             }
             Err(error) => self.notice = error.to_string(),
+        }
+        #[cfg(not(windows))]
+        {
+            self.windows.clear();
+            self.notice = "Compartilhamento de janela indisponível nesta plataforma.".into();
         }
     }
 
@@ -265,33 +274,41 @@ impl Prototype {
     }
 
     fn start_share(&mut self) {
-        let Some((window, title)) = self.selected.and_then(|index| self.windows.get(index)) else {
-            return;
-        };
-        let window = *window;
-        let source = if self.fixture && title == lira_native_prototype::FIXTURE_TITLE {
-            audio::Source::Fixture
-        } else {
-            match window.process_id() {
-                Ok(pid) => audio::Source::Window(pid),
-                Err(error) => {
-                    self.notice = error.to_string();
-                    return;
-                }
-            }
-        };
-        if !self.send(Kind::Share) {
-            return;
+        #[cfg(not(windows))]
+        {
+            self.notice = "Compartilhamento de janela indisponível nesta plataforma.".into();
         }
-        match video::start(window, self.link.outgoing.clone()) {
-            Ok(screen) => {
-                self.notice.clear();
-                self.screen = Some(screen);
-                self.shared_audio = Some(Capture::start(source, self.link.outgoing.clone()));
+        #[cfg(windows)]
+        {
+            let Some((window, title)) = self.selected.and_then(|index| self.windows.get(index))
+            else {
+                return;
+            };
+            let window = *window;
+            let source = if self.fixture && title == lira_native_prototype::FIXTURE_TITLE {
+                audio::Source::Fixture
+            } else {
+                match window.process_id() {
+                    Ok(pid) => audio::Source::Window(pid),
+                    Err(error) => {
+                        self.notice = error.to_string();
+                        return;
+                    }
+                }
+            };
+            if !self.send(Kind::Share) {
+                return;
             }
-            Err(error) => {
-                self.send(Kind::StopShare);
-                self.notice = error;
+            match video::start(window, self.link.outgoing.clone()) {
+                Ok(screen) => {
+                    self.notice.clear();
+                    self.screen = Some(screen);
+                    self.shared_audio = Some(Capture::start(source, self.link.outgoing.clone()));
+                }
+                Err(error) => {
+                    self.send(Kind::StopShare);
+                    self.notice = error;
+                }
             }
         }
     }
