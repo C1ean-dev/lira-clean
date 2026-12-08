@@ -34,7 +34,9 @@ aes-gcm = "0.10"
 hkdf = "0.12"
 p256 = { version = "0.13", features = ["ecdh"] }
 sha2 = "0.10"
-webpki-roots = { version = "=1.0.11", optional = true }
+# Sem pin exato: o lock do native-prototype já usa 1.0.12 (via ureq) e
+# o pin =1.0.11 impedia ligar lira-compat-transport na UI nativa.
+webpki-roots = { version = "1.0.11", optional = true }
 # Cliente WSS do PeerServer sem crate nova no lock (já transitivas via libp2p).
 soketto = { version = "=0.8.1", optional = true }
 futures-rustls = { version = "=0.26.0", default-features = false, features = ["aws-lc-rs", "tls12"], optional = true }

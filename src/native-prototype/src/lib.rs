@@ -1,6 +1,8 @@
+#[cfg_attr(not(windows), path = "audio_stub.rs")]
 pub mod audio;
 pub mod avc;
 pub mod link;
+#[cfg_attr(not(windows), path = "video_stub.rs")]
 pub mod video;
 
 use eframe::egui::{self, Color32, ViewportBuilder};

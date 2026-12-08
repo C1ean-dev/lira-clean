@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Response,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, WidgetType,
+    pos2, vec2,
 };
 
 pub const RAIL: Color32 = Color32::from_rgb(0x10, 0x0c, 0x18);
@@ -159,6 +160,22 @@ pub fn panel(fill: Color32, x: i8, y: i8) -> Frame {
         .inner_margin(Margin::symmetric(x, y))
 }
 
+/// Pílula flutuante dos controles da chamada: fundo arredondado
+/// translúcido com sombra, só do tamanho dos ícones que envolve.
+pub fn call_pill(theme: &Theme) -> Frame {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(0x1e, 0x16, 0x2b, 235))
+        .stroke(Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.65)))
+        .corner_radius(28)
+        .inner_margin(Margin::symmetric(10, 8))
+        .shadow(Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        })
+}
+
 pub fn initials(name: &str) -> String {
     name.split(|ch: char| !ch.is_alphanumeric())
         .filter_map(|word| word.chars().next())
@@ -210,6 +227,9 @@ pub enum Icon {
     Microphone(bool),
     Headphones(bool),
     Chevron,
+    Screen(bool),
+    Leave,
+    Expand(bool),
 }
 
 impl Icon {
@@ -279,6 +299,64 @@ impl Icon {
         self.paint(
             ui,
             Rect::from_center_size(rect.center(), vec2(size, size)),
+            ink,
+        );
+        response.on_hover_text(label)
+    }
+
+    /// Botão circular compacto da barra de chamada (mic, tela, chat,
+    /// sair): ícone vetorial, tooltip e rótulo acessível com o mesmo
+    /// texto, estado selecionado em destaque e perigo em vermelho.
+    pub fn call_button(
+        self,
+        ui: &mut Ui,
+        label: &str,
+        theme: &Theme,
+        selected: bool,
+        danger: bool,
+    ) -> Response {
+        let size = 40.0;
+        let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        let enabled = ui.is_enabled();
+        let hovered = enabled && (response.hovered() || response.has_focus());
+        let danger_fill = Color32::from_rgb(0x5a, 0x1f, 0x2e);
+        let danger_hover = Color32::from_rgb(0x7a, 0x28, 0x3d);
+        let (fill, border, ink) = if !enabled {
+            (CONTROL, theme.rule.gamma_multiply(0.5), theme.muted)
+        } else if danger {
+            (
+                if hovered { danger_hover } else { danger_fill },
+                if hovered {
+                    ERROR
+                } else {
+                    ERROR.gamma_multiply(0.75)
+                },
+                ERROR,
+            )
+        } else if selected {
+            (CONTROL, theme.accent, theme.accent)
+        } else {
+            (
+                if hovered { SIDEBAR } else { CONTROL },
+                if hovered {
+                    theme.accent
+                } else {
+                    theme.rule.gamma_multiply(0.78)
+                },
+                theme.ink,
+            )
+        };
+        ui.painter().rect(
+            rect,
+            size / 2.0,
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        self.paint(
+            ui,
+            Rect::from_center_size(rect.center(), vec2(20.0, 20.0)),
             ink,
         );
         response.on_hover_text(label)
@@ -474,6 +552,33 @@ impl Icon {
                 }
             }
             Self::Chevron => path(&[(6., 10.), (12., 16.), (18., 10.)]),
+            Self::Screen(sharing) => {
+                path(&[(3., 5.), (21., 5.), (21., 16.), (3., 16.), (3., 5.)]);
+                path(&[(12., 16.), (12., 20.)]);
+                path(&[(8., 20.), (16., 20.)]);
+                if *sharing {
+                    path(&[(12., 14.), (12., 8.)]);
+                    path(&[(9., 10.5), (12., 7.5), (15., 10.5)]);
+                }
+            }
+            Self::Leave => {
+                path(&[(14., 3.), (5., 3.), (5., 21.), (14., 21.)]);
+                path(&[(11., 12.), (21., 12.)]);
+                path(&[(17., 8.), (21., 12.), (17., 16.)]);
+            }
+            Self::Expand(full) => {
+                if *full {
+                    path(&[(9., 4.), (9., 9.), (4., 9.)]);
+                    path(&[(15., 4.), (15., 9.), (20., 9.)]);
+                    path(&[(9., 20.), (9., 15.), (4., 15.)]);
+                    path(&[(15., 20.), (15., 15.), (20., 15.)]);
+                } else {
+                    path(&[(4., 9.), (4., 4.), (9., 4.)]);
+                    path(&[(20., 9.), (20., 4.), (15., 4.)]);
+                    path(&[(4., 15.), (4., 20.), (9., 20.)]);
+                    path(&[(20., 15.), (20., 20.), (15., 20.)]);
+                }
+            }
         }
     }
 }

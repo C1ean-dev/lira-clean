@@ -180,3 +180,20 @@ convidado sem mapa se posiciona junto ao host no corredor (posição do
 roster dele, no `PLAYER_JOIN` ou `PLAYER_UPDATE`) para a chamada de
 proximidade ser elegível; host em zona/casa não é seguido. Falta validar
 fora da LAN (NAT/TURN de produção) e SFrame continua pendente.
+
+### UI nativa integrada (2026-12-08)
+
+A UI nativa (`src/native-prototype`, egui/eframe) integra a sala do Lira
+normal na tela existente, sem mapa 2D: convite colado no diálogo
+**Entrar com convite**, botão **LN** no rail, canais/participantes na
+sidebar, chat cifrado, prévia da tela recebida (H.264 via decoder
+existente), indicador de voz recebida, aviso de mídia sem SFrame,
+microfone e compartilhamento reusando a captura da chamada do grupo, e
+identidade P-256 persistida no perfil como no Android. Validação local
+com host Lira real compartilhando tela sintética + UI nativa na mesma
+sala via TURN/TCP (screenshot no harness local). Pendências: SFrame,
+prévia só H.264 (VP8/VP9 sem decodificação na UI), build Windows e
+mic/tela reais no Windows não verificados nesta VM (Linux usa stubs de
+captura), NAT/WAN e TURN de produção. Achado: `android/rust/Cargo.toml`
+também não declara o patch vendorizado do `webrtc-ice`, então o Android
+provavelmente não coleta relay TURN/TCP até declarar o mesmo patch.

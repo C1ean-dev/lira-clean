@@ -73,3 +73,34 @@ Execute **npm run test:native-prototype** a partir de uma sessão gráfica do Wi
 
 A comunicação do protótipo usa TCP local com um segredo temporário. O Lira Clean Nativo usa JPEG e Opus em trilhas separadas, com o transporte e a distribuição descritos na documentação de internet.
 
+
+## Sala do Lira normal
+
+A UI nativa entra em salas do Lira normal sem mapa 2D, mantendo o layout
+existente. Cole o convite do Lira (`LIRA-ALL:`, `LIRA-DIRECT:`,
+`lira://join?invite=` ou link `/join#invite=`) no mesmo diálogo **Entrar
+com convite** dos grupos; convites próprios do Clean
+(`lira://join/v1|v2|v3/...`) continuam entrando como grupo. Na sala, o
+botão **LN** aparece no rail, a sidebar mostra canais e participantes e o
+centro mostra chat cifrado, prévia da tela compartilhada recebida
+(H.264 decodificado), indicador de voz recebida e os botões de
+microfone, compartilhar tela e sair. Chat é cifrado de ponta a ponta;
+voz e tela ainda **não** têm E2EE (sem SFrame) e a UI avisa isso. A
+identidade P-256 fica em `lira-compat-identity.bin` no perfil (0600),
+como no Android. Microfone e compartilhamento reusam a captura
+existente da chamada do grupo.
+
+Fora do Windows a UI compila e roda com stubs honestos: captura de
+microfone/tela e bandeja reportam indisponibilidade em vez de fingir
+funcionar; o restante (grupos, chat, sala do Lira, prévia de tela
+recebida) funciona. O patch vendorizado do `webrtc-ice` (TURN/TCP)
+também é declarado neste `Cargo.toml`, porque o patch da raiz não vale
+quando `lira-clean` é dependência.
+
+Flags de teste (exigem `--fixture-audio --mute-audio`, signaling só
+`ws://127.0.0.1`): `--fixture-lira-invite <convite>`,
+`--fixture-lira-chat <texto>`, `--fixture-lira-signaling <ws>`,
+`--fixture-lira-turn <url>`, `--fixture-lira-turn-user`,
+`--fixture-lira-turn-pass` e `--fixture-lira-relay-only`. Servem para o
+harness local de captura; não use com convite real de uso único fora de
+teste controlado.

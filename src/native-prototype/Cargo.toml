@@ -15,7 +15,7 @@ futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 libp2p = "0.57"
 libp2p-stream = "=0.5.0-alpha"
-lira-clean = { path = "../..", features = ["native-media"] }
+lira-clean = { path = "../..", features = ["native-media", "lira-compat-transport"] }
 jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = "0.6"
 nnnoiseless = { version = "0.5.2", default-features = false }
@@ -32,6 +32,16 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread
 tokio-util = { version = "0.7", features = ["compat"] }
 url = "2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+# Captura WASAPI/Graphics Capture e bandeja são só do Windows; fora dele
+# entram os stubs em src/audio_stub.rs, src/video_stub.rs e
+# src/bin/native/tray_stub.rs (a UI abre, mídia local fica indisponível).
+# Diálogos de arquivo fora do Windows usam o portal XDG (rfd exige um
+# backend no Linux); no Windows segue o diálogo nativo.
+[target.'cfg(not(windows))'.dependencies]
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(windows)'.dependencies]
 wasapi = "0.26.0"
 windows-capture = "2.0.1"
 tray-icon = { version = "=0.24.1", default-features = false }
@@ -42,3 +52,9 @@ strip = "symbols"
 [lints.rust]
 unsafe_code = "forbid"
 
+
+# Mesmo patch da raiz: sem ele o webrtc-ice stock não coleta candidato
+# relay via TURN/TCP e a sala do Lira não abre em rede só-TCP. O patch
+# do Cargo.toml da raiz não vale quando lira-clean é dependência.
+[patch.crates-io]
+webrtc-ice = { path = "../../vendor/webrtc-ice-0.14.0" }
