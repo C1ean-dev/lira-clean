@@ -31,3 +31,9 @@ strip = "symbols"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Mesmo patch da raiz: sem ele o webrtc-ice stock não coleta candidato
+# relay via TURN/TCP e a sala do Lira não abre em rede só-TCP. O patch
+# do Cargo.toml da raiz não vale quando lira-clean é dependência.
+[patch.crates-io]
+webrtc-ice = { path = "../../vendor/webrtc-ice-0.14.0" }
