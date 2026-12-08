@@ -18,6 +18,7 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::oneshot};
 
+mod compat;
 #[cfg(target_os = "android")]
 mod jni_bridge;
 mod updates;
@@ -53,11 +54,23 @@ pub struct MobileCore {
     active_call: Arc<Mutex<Option<ActiveCall>>>,
     output_muted: Arc<AtomicBool>,
     mixer: Mutex<AudioMixer>,
+    /// Sessão convidada do Lira normal (compat); antes do runtime
+    /// para o `Drop` fechar o cliente antes de o runtime cair.
+    compat: compat::CompatSession,
+    /// Nome do perfil em cache (nome padrão do compat).
+    profile_name: Arc<Mutex<Option<String>>>,
     runtime: Runtime,
     handle: Handle,
     wake: std::sync::Arc<tokio::sync::Notify>,
     failure: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     updater: updates::AndroidUpdater,
+}
+
+impl Drop for MobileCore {
+    fn drop(&mut self) {
+        // Stop do JNI = drop do core: fecha a sessão compat limpo.
+        self.compat.shutdown();
+    }
 }
 
 #[derive(Clone)]
@@ -140,6 +153,38 @@ enum Request {
         #[serde(default)]
         uri: Option<String>,
     },
+    CompatJoin {
+        invite: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    CompatLeave,
+    CompatSend {
+        text: String,
+        #[serde(default)]
+        channel: Option<String>,
+    },
+    CompatSnapshot,
+    CompatMicrophone {
+        enabled: bool,
+    },
+}
+
+impl Request {
+    /// Ações do compat (incl. `join` com convite do Lira normal) não
+    /// dependem do nó P2P do Clean: seguem disponíveis mesmo se ele
+    /// falhar.
+    fn is_compat(&self) -> bool {
+        match self {
+            Request::CompatJoin { .. }
+            | Request::CompatLeave
+            | Request::CompatSend { .. }
+            | Request::CompatSnapshot
+            | Request::CompatMicrophone { .. } => true,
+            Request::Join { invite } => compat::is_lira_invite(invite),
+            _ => false,
+        }
+    }
 }
 
 impl MobileCore {
@@ -305,6 +350,8 @@ impl MobileCore {
             active_call,
             output_muted,
             mixer,
+            compat: compat::CompatSession::new(path.to_path_buf()),
+            profile_name: Arc::new(Mutex::new(None)),
             runtime,
             handle,
             wake,
@@ -315,6 +362,11 @@ impl MobileCore {
 
     pub fn capture(&self, samples: &[i16]) {
         if samples.len() != 480 {
+            return;
+        }
+        // Sessão compat conectada com microfone ligado consome o PCM;
+        // não duplicar para a chamada antiga do Clean.
+        if self.compat.capture(samples) {
             return;
         }
         if let Ok(active) = self.active_call.lock()
@@ -334,6 +386,10 @@ impl MobileCore {
         if let Ok(mixer) = self.mixer.lock() {
             mixer(&mut samples);
         }
+        // Voz recebida do Lira normal misturada à chamada do Clean,
+        // respeitando o mudo de saída (drena e descarta).
+        self.compat
+            .playback_mix(&mut samples, self.output_muted.load(Relaxed));
         samples
             .iter()
             .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
@@ -441,25 +497,53 @@ impl MobileCore {
     }
 
     pub fn request(&self, input: &str) -> Value {
-        if input.len() > 64 * 1024 {
+        // 192 KiB: convite do Lira pode ter até 160 mil caracteres
+        // (teto do parse_invite) mais o envelope JSON.
+        if input.len() > 192 * 1024 {
             return json!({"ok":false,"error":"Solicitação muito grande."});
         }
         let result = self.runtime.block_on(async {
-            if let Some(message) = self
-                .failure
-                .lock()
-                .map_err(|_| "Rede indisponível.")?
-                .clone()
+            let request: Request =
+                serde_json::from_str(input).map_err(|_| "Solicitação inválida.".to_owned())?;
+            if !request.is_compat()
+                && let Some(message) = self
+                    .failure
+                    .lock()
+                    .map_err(|_| "Rede indisponível.")?
+                    .clone()
             {
                 return Err(message);
             }
-            let request: Request =
-                serde_json::from_str(input).map_err(|_| "Solicitação inválida.".to_owned())?;
             self.execute(request).await
         });
         match result {
             Ok(data) => json!({"ok":true,"data":data}),
             Err(error) => json!({"ok":false,"error":error}),
+        }
+    }
+
+    /// Nome para entrar na sala do Lira: o informado (validado) ou o
+    /// nome salvo no perfil.
+    async fn compat_name(&self, name: Option<String>) -> Result<String> {
+        if let Some(name) = name
+            && !name.trim().is_empty()
+        {
+            return wire::nickname(&name).map_err(str::to_owned);
+        }
+        if let Ok(cached) = self.profile_name.lock()
+            && let Some(name) = cached.clone()
+        {
+            return Ok(name);
+        }
+        match self.ask(|reply| Command::SocialView(None, reply)).await {
+            Ok(view) => {
+                let name = view.profile.card.name;
+                if let Ok(mut cached) = self.profile_name.lock() {
+                    *cached = Some(name.clone());
+                }
+                Ok(name)
+            }
+            Err(_) => Ok("Visitante".to_string()),
         }
     }
 
@@ -479,6 +563,16 @@ impl MobileCore {
                 Ok(json!({"group":group}))
             }
             Request::Join { invite } => {
+                // Convite do Lira normal entra pelo compat; convites
+                // Clean v1/v2/v3 e código puro seguem o fluxo antigo.
+                if compat::is_lira_invite(&invite) {
+                    let name = self.compat_name(None).await?;
+                    let mut snapshot = self.compat.join(&self.runtime, &invite, &name)?;
+                    if let Some(object) = snapshot.as_object_mut() {
+                        object.insert("compat".to_string(), json!(true));
+                    }
+                    return Ok(snapshot);
+                }
                 let invite = Invite::parse(&invite).map_err(str::to_owned)?;
                 let group = invite.group_id();
                 self.ask(|reply| Command::JoinInternet(invite, reply))
@@ -534,22 +628,29 @@ impl MobileCore {
                     .map_err(room_error)?;
                 Ok(Value::Null)
             }
-            Request::Profile => serde_json::to_value(
-                self.ask(|reply| Command::SocialView(None, reply))
+            Request::Profile => {
+                let profile = self
+                    .ask(|reply| Command::SocialView(None, reply))
                     .await?
-                    .profile,
-            )
-            .map_err(|_| "Resposta inválida.".into()),
+                    .profile;
+                if let Ok(mut cached) = self.profile_name.lock() {
+                    *cached = Some(profile.card.name.clone());
+                }
+                serde_json::to_value(profile).map_err(|_| "Resposta inválida.".into())
+            }
             Request::SaveName { name } => {
                 let name = wire::nickname(&name).map_err(str::to_owned)?;
                 let mut profile = self
                     .ask(|reply| Command::SocialView(None, reply))
                     .await?
                     .profile;
-                profile.card.name = name;
+                profile.card.name = name.clone();
                 self.ask(|reply| Command::SaveProfile(profile, reply))
                     .await?
                     .map_err(room_error)?;
+                if let Ok(mut cached) = self.profile_name.lock() {
+                    *cached = Some(name);
+                }
                 Ok(Value::Null)
             }
             Request::Catalogs => serde_json::to_value(self.ask(Command::DirectoryView).await?)
@@ -704,6 +805,16 @@ impl MobileCore {
             Request::UpdateStatus => self.updater.status(),
             Request::DownloadUpdate => self.updater.start_download(&self.runtime),
             Request::MarkUpdateInstalled { uri } => self.updater.mark_test_installed(uri),
+            Request::CompatJoin { invite, name } => {
+                let name = self.compat_name(name).await?;
+                self.compat.join(&self.runtime, &invite, &name)
+            }
+            Request::CompatLeave => Ok(self.compat.leave().await),
+            Request::CompatSend { text, channel } => {
+                self.compat.send(&self.runtime, &text, channel.as_deref())
+            }
+            Request::CompatSnapshot => Ok(self.compat.snapshot()),
+            Request::CompatMicrophone { enabled } => Ok(self.compat.set_microphone(enabled).await),
         }
     }
 }
@@ -834,6 +945,99 @@ mod tests {
             restored.request(r#"{"action":"live_forwarding","enabled":true}"#)["data"]["live_forwarding"],
             true
         );
+    }
+
+    #[test]
+    fn compat_actions_validate_route_lira_invites_and_keep_clean_flow() {
+        let profile = tempfile::tempdir().unwrap();
+        let core = MobileCore::start(
+            profile.path(),
+            TestNetwork {
+                loopback: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            core.request(r#"{"action":"save_name","name":"Mika Android"}"#)["ok"],
+            true
+        );
+
+        // Snapshot inicial do contrato.
+        let snapshot = core.request(r#"{"action":"compat_snapshot"}"#);
+        assert_eq!(snapshot["ok"], true);
+        assert_eq!(snapshot["data"]["active"], false);
+        assert_eq!(snapshot["data"]["connecting"], false);
+        assert_eq!(snapshot["data"]["room"], Value::Null);
+        assert_eq!(snapshot["data"]["microphone"], false);
+        assert_eq!(snapshot["data"]["messages"], json!([]));
+        assert_eq!(snapshot["data"]["error"], Value::Null);
+
+        // Microfone alterna no snapshot; leave idempotente desliga.
+        assert_eq!(
+            core.request(r#"{"action":"compat_microphone","enabled":true}"#)["data"]["microphone"],
+            true
+        );
+        let left = core.request(r#"{"action":"compat_leave"}"#);
+        assert_eq!(left["data"]["active"], false);
+        assert_eq!(left["data"]["microphone"], false);
+
+        // Enviar sem sessão / texto inválido.
+        assert_eq!(
+            core.request(r#"{"action":"compat_send","text":"olá","channel":null}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"compat_send","text":"  "}"#)["ok"],
+            false
+        );
+
+        // Convite do Lira inválido: erro do compat (pt-BR), sem sessão.
+        let invalid =
+            core.request(r#"{"action":"compat_join","invite":"LIRA-ALL:!!!","name":null}"#);
+        assert_eq!(invalid["ok"], false);
+        assert!(
+            invalid["error"].as_str().unwrap().contains("Lira"),
+            "{invalid}"
+        );
+        assert_eq!(
+            core.request(r#"{"action":"compat_snapshot"}"#)["data"]["active"],
+            false
+        );
+
+        // `join` roteia convite do Lira para o compat (erro idem) e
+        // código puro NÃO vira compat (erro do fluxo Clean).
+        let routed =
+            core.request(r#"{"action":"join","invite":"lira://join?invite=LIRA-ALL%3A!!!"}"#);
+        assert_eq!(routed["ok"], false);
+        assert!(
+            routed["error"].as_str().unwrap().contains("Lira"),
+            "{routed}"
+        );
+        let room_code = core.request(r#"{"action":"join","invite":"SALA123"}"#);
+        assert_eq!(room_code["ok"], false);
+        assert!(
+            !room_code["error"].as_str().unwrap().contains("Lira"),
+            "{room_code}"
+        );
+
+        // Convite Clean segue o fluxo antigo retornando {"group":...}.
+        let created = core.request(r#"{"action":"create","name":"Sala Clean"}"#);
+        let group = created["data"]["group"].as_str().unwrap().to_owned();
+        let invite =
+            core.request(&json!({"action":"invite","group":group}).to_string())["data"]["invite"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert!(invite.starts_with("lira://join/v"));
+        let joined = core.request(&json!({"action":"join","invite":invite}).to_string());
+        assert_eq!(joined["ok"], true);
+        assert_eq!(joined["data"]["group"], group);
+        assert!(joined["data"].get("compat").is_none());
+
+        // Captura/playback sem sessão compat: silêncio, sem travar.
+        core.capture(&[1000; 480]);
+        assert_eq!(core.playback(), vec![0; 480]);
     }
 
     #[test]

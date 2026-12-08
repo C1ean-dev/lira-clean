@@ -1,0 +1,1026 @@
+//! Sessão convidada do Lira normal (compat) no Android.
+//!
+//! Contrato JSON com a UI Java (ações `compat_*` em `MobileCore::request`):
+//! `compat_join`/`compat_leave`/`compat_send`/`compat_snapshot`/
+//! `compat_microphone` devolvem o snapshot descrito em
+//! [`CompatSession::snapshot`]. A conexão roda numa task; `compat_join`
+//! retorna na hora com `connecting: true` e a UI acompanha pelo
+//! `compat_snapshot` (erro de conexão aparece em `error`).
+//!
+//! Limites (PC/celular fraco): mensagens ≤ 200, roster ≤ 128, canais
+//! ≤ 64, pares/estatísticas de mídia ≤ 64, buffer de reprodução
+//! ≤ 200 ms por par (≤ 32 pares), fila de microfone ≤ 500 ms (no
+//! núcleo compat). Texto validado com `wire::chat_text`, convite com o
+//! teto do `parse_invite` do núcleo.
+
+use lira_clean::{
+    lira_compat::{
+        CompatError, Identity, MAX_INVITE_LEN, parse_invite, random_uuid_v4,
+        transport::{
+            ChannelInfo, GuestConfig, GuestEvent, GuestHandle, MediaConfig, PlayerInfo,
+            VoicePcmSource, connect_guest,
+        },
+    },
+    wire,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::runtime::Runtime;
+
+const MAX_MESSAGES: usize = 200;
+const MAX_ROSTER: usize = 128;
+const MAX_CHANNELS: usize = 64;
+const MAX_MEDIA_PEERS: usize = 64;
+const MAX_MEDIA_STATS: usize = 64;
+const MAX_PLAYBACK_PEERS: usize = 32;
+/// 200 ms a 48 kHz por par; excesso descarta o mais antigo.
+const MAX_PLAYBACK_SAMPLES_PER_PEER: usize = 9_600;
+const IDENTITY_FILE: &str = "lira-compat-identity.bin";
+
+type Result<T> = std::result::Result<T, String>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// O convite é do Lira normal (e não do Lira Clean)? Só os formatos
+/// inequívocos: `LIRA-ALL:`/`LIRA-DIRECT:`/`lira://join?invite=`/link
+/// `/join#invite=`. Código de sala puro é ambíguo e fica no fluxo
+/// antigo; convites Clean são `lira://join/v1|v2|v3/...`.
+pub fn is_lira_invite(input: &str) -> bool {
+    let value = input.trim();
+    if value.starts_with("LIRA-ALL:")
+        || value.starts_with("LIRA-DIRECT:")
+        || value.starts_with("lira://join?invite=")
+    {
+        return true;
+    }
+    (value.starts_with("https://") || value.starts_with("http://"))
+        && (value.contains("/join#invite=") || value.contains("/join/#invite="))
+}
+
+fn compat_error_pt(error: CompatError) -> String {
+    match error {
+        CompatError::Expired => {
+            "Convite do Lira expirado. Peça um convite novo para quem hospeda a sala.".into()
+        }
+        CompatError::TooLarge => "Convite do Lira grande demais.".into(),
+        CompatError::Invalid(why) => format!("Convite do Lira inválido ({why})."),
+        _ => format!("Não foi possível usar o convite do Lira: {error}."),
+    }
+}
+
+/// Identidade P-256 persistida no perfil: 32 bytes crus do escalar em
+/// `lira-compat-identity.bin` (0600 no Unix/Android). Arquivo
+/// corrompido (tamanho/escalar inválido) é regenerado; nunca logar o
+/// conteúdo.
+pub(crate) fn load_or_create_identity(profile_dir: &Path) -> Result<Identity> {
+    let path = profile_dir.join(IDENTITY_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() == 32 => {
+            if let Ok(identity) = Identity::from_scalar_bytes(&bytes) {
+                return Ok(identity);
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Não foi possível ler a identidade do Lira: {error}"
+            ));
+        }
+    }
+    let identity =
+        Identity::generate().map_err(|_| "Não foi possível criar a identidade do Lira.")?;
+    write_private_file(&path, &identity.scalar_bytes())
+        .map_err(|error| format!("Não foi possível guardar a identidade do Lira: {error}"))?;
+    Ok(identity)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let temporary = path.with_extension("bin.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temporary, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// `gameId` estável derivado da identidade persistida (mesma regra do
+/// `lira-guest` headless).
+fn game_id(identity: &Identity) -> String {
+    format!("clean-{}", &identity.fingerprint()[..16])
+}
+
+#[derive(Clone)]
+struct RosterEntry {
+    id: String,
+    name: String,
+    is_host: bool,
+    is_screen_sharing: bool,
+}
+
+#[derive(Clone)]
+struct ChannelEntry {
+    id: String,
+    name: String,
+}
+
+#[derive(Clone)]
+struct MessageEntry {
+    id: String,
+    sender_id: String,
+    sender_name: String,
+    channel_id: String,
+    content: String,
+    timestamp: i64,
+}
+
+#[derive(Clone)]
+struct MediaPeerEntry {
+    peer_id: String,
+    kind: String,
+    direction: String,
+    e2ee_media: bool,
+}
+
+#[derive(Clone)]
+struct MediaStatEntry {
+    peer_id: String,
+    kind: String,
+    codec: String,
+    packets: u64,
+    bytes: u64,
+    rms: f64,
+    keyframes: u64,
+    frames: u64,
+}
+
+#[derive(Default)]
+struct CompatState {
+    active: bool,
+    connecting: bool,
+    room: Option<String>,
+    peer_id: Option<String>,
+    host_peer_id: Option<String>,
+    host_fingerprint: Option<String>,
+    name: String,
+    roster: Vec<RosterEntry>,
+    channels: Vec<ChannelEntry>,
+    messages: Vec<MessageEntry>,
+    media_peers: Vec<MediaPeerEntry>,
+    media_stats: Vec<MediaStatEntry>,
+    error: Option<String>,
+}
+
+impl CompatState {
+    fn push_message(&mut self, message: MessageEntry) {
+        if self
+            .messages
+            .iter()
+            .any(|existing| existing.id == message.id)
+        {
+            return;
+        }
+        self.messages.push(message);
+        if self.messages.len() > MAX_MESSAGES {
+            let excess = self.messages.len() - MAX_MESSAGES;
+            self.messages.drain(..excess);
+        }
+    }
+
+    fn default_channel(&self) -> String {
+        self.channels
+            .first()
+            .map(|channel| channel.id.clone())
+            .unwrap_or_else(|| "general".to_string())
+    }
+}
+
+/// Buffer de reprodução do compat: um fila por par para a mixagem no
+/// `playback()` somar quem fala ao mesmo tempo em vez de enfileirar
+/// um atrás do outro.
+#[derive(Default)]
+struct CompatPlayback {
+    peers: BTreeMap<String, VecDeque<i16>>,
+}
+
+impl CompatPlayback {
+    fn push(&mut self, peer_id: &str, samples: &[i16]) {
+        if peer_id.is_empty() || peer_id.len() > 512 || samples.is_empty() {
+            return;
+        }
+        if !self.peers.contains_key(peer_id) && self.peers.len() >= MAX_PLAYBACK_PEERS {
+            return;
+        }
+        let queue = self.peers.entry(peer_id.to_string()).or_default();
+        let accepted = samples.len().min(MAX_PLAYBACK_SAMPLES_PER_PEER);
+        let samples = &samples[samples.len() - accepted..];
+        let overflow = (queue.len() + accepted).saturating_sub(MAX_PLAYBACK_SAMPLES_PER_PEER);
+        if overflow > 0 {
+            let drain = overflow.min(queue.len());
+            queue.drain(..drain);
+        }
+        queue.extend(samples.iter().copied());
+    }
+
+    /// Soma até `output.len()` amostras de cada par em `output`
+    /// (f32 normalizado; quem chama faz o clamp final). Com
+    /// `muted`, drena e descarta para não acumular atraso.
+    fn mix_into(&mut self, output: &mut [f32], muted: bool) {
+        for queue in self.peers.values_mut() {
+            let count = queue.len().min(output.len());
+            for slot in &mut output[..count] {
+                if let Some(sample) = queue.pop_front()
+                    && !muted
+                {
+                    *slot += f32::from(sample) / 32_768.0;
+                }
+            }
+        }
+        self.peers.retain(|_, queue| !queue.is_empty());
+    }
+
+    fn remove_peer(&mut self, peer_id: &str) {
+        self.peers.remove(peer_id);
+    }
+
+    fn clear(&mut self) {
+        self.peers.clear();
+    }
+}
+
+fn capped(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: GuestEvent) {
+    match event {
+        GuestEvent::HostVerified { fingerprint, .. } => {
+            state.host_fingerprint = Some(fingerprint);
+            state.error = None;
+        }
+        GuestEvent::Roster(players) => {
+            state.roster = players
+                .into_iter()
+                .take(MAX_ROSTER)
+                .map(|player: PlayerInfo| RosterEntry {
+                    id: capped(&player.peer_id, 512),
+                    name: capped(&player.name, 64),
+                    is_host: player.is_host,
+                    is_screen_sharing: player.is_screen_sharing,
+                })
+                .collect();
+        }
+        GuestEvent::Channels(channels) => {
+            state.channels = channels
+                .into_iter()
+                .filter(|channel: &ChannelInfo| !channel.id.is_empty())
+                .take(MAX_CHANNELS)
+                .map(|channel| ChannelEntry {
+                    id: capped(&channel.id, 512),
+                    name: capped(&channel.name, 64),
+                })
+                .collect();
+        }
+        GuestEvent::Chat(message) => {
+            let text = |field: &str| {
+                message
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            };
+            let (id, sender_id, content) = (text("id"), text("senderId"), text("content"));
+            if id.is_empty() || sender_id.is_empty() || content.is_empty() {
+                return;
+            }
+            let message = MessageEntry {
+                id: capped(id, 512),
+                sender_id: capped(sender_id, 512),
+                sender_name: capped(text("senderName"), 64),
+                channel_id: capped(text("channelId"), 512),
+                content: capped(content, 4000),
+                timestamp: message
+                    .get("timestamp")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+            };
+            state.push_message(message);
+        }
+        GuestEvent::MediaConnected {
+            peer_id,
+            kind,
+            direction,
+            e2ee_media,
+        } => {
+            let entry = MediaPeerEntry {
+                peer_id: capped(&peer_id, 512),
+                kind: capped(&kind, 32),
+                direction: capped(&direction, 8),
+                e2ee_media,
+            };
+            if let Some(existing) = state
+                .media_peers
+                .iter_mut()
+                .find(|existing| existing.peer_id == entry.peer_id && existing.kind == entry.kind)
+            {
+                *existing = entry;
+            } else if state.media_peers.len() < MAX_MEDIA_PEERS {
+                state.media_peers.push(entry);
+            }
+        }
+        GuestEvent::MediaStats(stats) => {
+            let entry = MediaStatEntry {
+                peer_id: capped(&stats.peer_id, 512),
+                kind: capped(&stats.kind, 32),
+                codec: capped(&stats.codec, 64),
+                packets: stats.packets,
+                bytes: stats.bytes,
+                rms: stats.audio_rms,
+                keyframes: stats.keyframes,
+                frames: stats.frames,
+            };
+            if let Some(existing) = state
+                .media_stats
+                .iter_mut()
+                .find(|existing| existing.peer_id == entry.peer_id && existing.kind == entry.kind)
+            {
+                *existing = entry;
+            } else if state.media_stats.len() < MAX_MEDIA_STATS {
+                state.media_stats.push(entry);
+            }
+        }
+        GuestEvent::MediaVoicePcm { peer_id, samples } => {
+            playback.push(&peer_id, &samples);
+        }
+        GuestEvent::MediaVideoFrame { .. } => {}
+        GuestEvent::MediaClosed { peer_id, kind, .. } => {
+            state
+                .media_peers
+                .retain(|peer| !(peer.peer_id == peer_id && peer.kind == kind));
+            playback.remove_peer(&peer_id);
+        }
+        GuestEvent::System(text) => {
+            let content = capped(text.trim(), 512);
+            if content.is_empty() {
+                return;
+            }
+            let channel_id = state.default_channel();
+            state.push_message(MessageEntry {
+                id: random_uuid_v4().unwrap_or_else(|_| format!("sistema-{}", now_ms())),
+                sender_id: "sistema".to_string(),
+                sender_name: "Sistema".to_string(),
+                channel_id,
+                content,
+                timestamp: now_ms(),
+            });
+        }
+        GuestEvent::Closed(reason) => {
+            state.active = false;
+            state.connecting = false;
+            state.error = Some(if reason.trim().is_empty() {
+                "Conexão com a sala do Lira encerrada.".to_string()
+            } else {
+                format!("Conexão com a sala do Lira encerrada: {reason}")
+            });
+        }
+    }
+}
+
+pub struct CompatSession {
+    profile_dir: PathBuf,
+    state: Arc<Mutex<CompatState>>,
+    playback: Arc<Mutex<CompatPlayback>>,
+    handle: Arc<Mutex<Option<GuestHandle>>>,
+    voice: VoicePcmSource,
+    generation: Arc<AtomicU64>,
+}
+
+impl CompatSession {
+    pub fn new(profile_dir: PathBuf) -> Self {
+        Self {
+            profile_dir,
+            state: Arc::new(Mutex::new(CompatState::default())),
+            playback: Arc::new(Mutex::new(CompatPlayback::default())),
+            handle: Arc::new(Mutex::new(None)),
+            voice: VoicePcmSource::new(),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Snapshot do contrato com a UI Java.
+    pub fn snapshot(&self) -> Value {
+        let state = lock(&self.state);
+        json!({
+            "active": state.active,
+            "connecting": state.connecting,
+            "room": state.room,
+            "peer_id": state.peer_id,
+            "host_peer_id": state.host_peer_id,
+            "host_fingerprint": state.host_fingerprint,
+            "microphone": self.voice.microphone(),
+            "roster": state.roster.iter().map(|player| json!({
+                "id": player.id,
+                "name": player.name,
+                "is_host": player.is_host,
+                "is_screen_sharing": player.is_screen_sharing,
+            })).collect::<Vec<_>>(),
+            "channels": state.channels.iter().map(|channel| json!({
+                "id": channel.id,
+                "name": channel.name,
+            })).collect::<Vec<_>>(),
+            "messages": state.messages.iter().map(|message| json!({
+                "id": message.id,
+                "sender_id": message.sender_id,
+                "sender_name": message.sender_name,
+                "channel_id": message.channel_id,
+                "content": message.content,
+                "timestamp": message.timestamp,
+            })).collect::<Vec<_>>(),
+            "media_peers": state.media_peers.iter().map(|peer| json!({
+                "peer_id": peer.peer_id,
+                "kind": peer.kind,
+                "direction": peer.direction,
+                "e2ee_media": peer.e2ee_media,
+            })).collect::<Vec<_>>(),
+            "media_stats": state.media_stats.iter().map(|stats| json!({
+                "peer_id": stats.peer_id,
+                "kind": stats.kind,
+                "codec": stats.codec,
+                "packets": stats.packets,
+                "bytes": stats.bytes,
+                "rms": stats.rms,
+                "keyframes": stats.keyframes,
+                "frames": stats.frames,
+            })).collect::<Vec<_>>(),
+            "error": state.error,
+        })
+    }
+
+    /// Prepara o estado `connecting` e devolve a geração da sessão.
+    /// Sessão anterior (se houver) é encerrada; o microfone mantém o
+    /// estado que o usuário deixou (a captura só flui conectado).
+    fn begin_session(
+        &self,
+        room: String,
+        host_peer_id: String,
+        host_fingerprint: Option<String>,
+        name: String,
+    ) -> u64 {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(handle) = lock(&self.handle).take() {
+            handle.close_now();
+        }
+        lock(&self.playback).clear();
+        *lock(&self.state) = CompatState {
+            active: true,
+            connecting: true,
+            room: Some(room),
+            host_peer_id: Some(host_peer_id),
+            host_fingerprint,
+            name,
+            ..CompatState::default()
+        };
+        generation
+    }
+
+    /// Valida o convite e inicia a conexão em task. Convite inválido
+    /// é erro (pt-BR) e não derruba uma sessão já ativa.
+    pub fn join(&self, runtime: &Runtime, invite: &str, name: &str) -> Result<Value> {
+        if invite.trim().len() > MAX_INVITE_LEN {
+            return Err("Convite do Lira grande demais.".into());
+        }
+        let parsed = parse_invite(invite, now_ms()).map_err(compat_error_pt)?;
+        let identity = load_or_create_identity(&self.profile_dir)?;
+        let name = capped(name.trim(), 64);
+        let name = if name.is_empty() {
+            "Visitante".to_string()
+        } else {
+            name
+        };
+        let generation = self.begin_session(
+            parsed.room.clone(),
+            parsed.host_peer_id.clone(),
+            parsed.host_key_fp.clone(),
+            name.clone(),
+        );
+        let config = GuestConfig {
+            invite: parsed,
+            name,
+            game_id: game_id(&identity),
+            identity,
+            signaling_url: None,
+            ice_servers: None,
+            ice_relay_only: false,
+            media: MediaConfig {
+                enabled: true,
+                voice_tone_hz: None,
+                voice_pcm: Some(self.voice.clone()),
+                screen_test: false,
+                emit_video_frames: false,
+                emit_voice_pcm: true,
+            },
+        };
+        let state = self.state.clone();
+        let playback = self.playback.clone();
+        let handle_slot = self.handle.clone();
+        let voice = self.voice.clone();
+        let generation_counter = self.generation.clone();
+        runtime.spawn(async move {
+            let current =
+                |generation: u64| generation_counter.load(Ordering::Relaxed) == generation;
+            match connect_guest(config).await {
+                Ok(client) => {
+                    let (handle, mut events) = client.into_handle_and_events();
+                    if !current(generation) {
+                        handle.close().await;
+                        return;
+                    }
+                    {
+                        let mut state = lock(&state);
+                        state.peer_id = Some(handle.peer_id().to_string());
+                        state.host_peer_id = Some(handle.host_peer_id().to_string());
+                        state.room = Some(handle.room().to_string());
+                        state.connecting = false;
+                        state.active = true;
+                    }
+                    *lock(&handle_slot) = Some(handle.clone());
+                    if !current(generation) {
+                        // Saiu enquanto conectava: fecha e não ressuscita.
+                        let stale = lock(&handle_slot).take();
+                        if let Some(handle) = stale {
+                            handle.close().await;
+                        }
+                        return;
+                    }
+                    while let Some(event) = events.recv().await {
+                        if !current(generation) {
+                            break;
+                        }
+                        let closed = matches!(event, GuestEvent::Closed(_));
+                        apply_event(&mut lock(&state), &mut lock(&playback), event);
+                        if closed {
+                            break;
+                        }
+                    }
+                    if current(generation) {
+                        let mut state = lock(&state);
+                        if state.active {
+                            state.active = false;
+                            state.connecting = false;
+                            if state.error.is_none() {
+                                state.error = Some("Conexão com a sala do Lira encerrada.".into());
+                            }
+                        }
+                        drop(state);
+                        lock(&handle_slot).take();
+                        voice.set_microphone(false);
+                        lock(&playback).clear();
+                    }
+                }
+                Err(error) => {
+                    if current(generation) {
+                        let mut state = lock(&state);
+                        state.active = false;
+                        state.connecting = false;
+                        state.error =
+                            Some(format!("Não foi possível entrar na sala do Lira: {error}"));
+                        drop(state);
+                        voice.set_microphone(false);
+                    }
+                }
+            }
+        });
+        Ok(self.snapshot())
+    }
+
+    /// Sai da sala (idempotente) e devolve o snapshot inativo. Se a
+    /// conexão ainda estava abrindo, ela é fechada quando terminar de
+    /// abrir (geração invalidada).
+    pub async fn leave(&self) -> Value {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        let handle = lock(&self.handle).take();
+        self.voice.set_microphone(false);
+        lock(&self.playback).clear();
+        *lock(&self.state) = CompatState::default();
+        if let Some(handle) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle.close()).await;
+        }
+        self.snapshot()
+    }
+
+    /// Encerramento síncrono para o `Drop` do `MobileCore` (stop do
+    /// JNI): invalida a geração, desliga o microfone e enfileira o
+    /// fechamento do cliente.
+    pub fn shutdown(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(handle) = lock(&self.handle).take() {
+            handle.close_now();
+        }
+        self.voice.set_microphone(false);
+        lock(&self.playback).clear();
+        let mut state = lock(&self.state);
+        state.active = false;
+        state.connecting = false;
+    }
+
+    /// Envia chat de grupo. A mensagem entra no snapshot na hora
+    /// (eco local; o envelope cifrado não volta para o autor) e o
+    /// envio roda em task — falha aparece em `error` do snapshot.
+    pub fn send(&self, runtime: &Runtime, text: &str, channel: Option<&str>) -> Result<Value> {
+        let text = wire::chat_text(text).map_err(str::to_owned)?;
+        let channel = match channel {
+            Some(channel) if !channel.trim().is_empty() => validate_channel(channel)?,
+            _ => lock(&self.state).default_channel(),
+        };
+        let handle = match lock(&self.handle).clone() {
+            Some(handle) => handle,
+            None if lock(&self.state).connecting => {
+                return Err("Aguarde a conexão com a sala do Lira.".into());
+            }
+            None => return Err("Entre numa sala do Lira primeiro.".into()),
+        };
+        {
+            let mut state = lock(&self.state);
+            if !state.active {
+                return Err("Entre numa sala do Lira primeiro.".into());
+            }
+            let message = MessageEntry {
+                id: random_uuid_v4()
+                    .map_err(|_| "Não foi possível criar a mensagem.".to_string())?,
+                sender_id: handle.peer_id().to_string(),
+                sender_name: state.name.clone(),
+                channel_id: channel.clone(),
+                content: text.clone(),
+                timestamp: now_ms(),
+            };
+            state.push_message(message);
+        }
+        let generation = self.generation.load(Ordering::Relaxed);
+        let state = self.state.clone();
+        let generation_counter = self.generation.clone();
+        runtime.spawn(async move {
+            if let Err(error) = handle.send_group_chat(&channel, &text).await
+                && generation_counter.load(Ordering::Relaxed) == generation
+            {
+                lock(&state).error = Some(format!("Não foi possível enviar a mensagem: {error}"));
+            }
+        });
+        Ok(self.snapshot())
+    }
+
+    /// Liga/desliga o microfone real. Vale antes de entrar (o
+    /// `PLAYER_JOIN` já declara o `isMuted` certo) e durante a sessão
+    /// (republica via `PLAYER_UPDATE`).
+    pub async fn set_microphone(&self, enabled: bool) -> Value {
+        self.voice.set_microphone(enabled);
+        let handle = lock(&self.handle).clone();
+        if let Some(handle) = handle {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), handle.set_microphone(enabled)).await;
+        }
+        self.snapshot()
+    }
+
+    /// Captura do Android (480 amostras/10 ms): consome o PCM quando
+    /// a sessão compat está conectada com o microfone ligado — nesse
+    /// caso o chamador **não** manda o mesmo áudio para a chamada
+    /// antiga do Clean (sem duplicar nem vazar para a sala errada).
+    pub fn capture(&self, samples: &[i16]) -> bool {
+        if !self.voice.microphone() {
+            return false;
+        }
+        let connected = {
+            let state = lock(&self.state);
+            state.active && !state.connecting
+        };
+        if !connected || lock(&self.handle).is_none() {
+            return false;
+        }
+        self.voice.push(samples);
+        true
+    }
+
+    /// Mistura o PCM recebido do compat na saída do `playback()`.
+    pub fn playback_mix(&self, output: &mut [f32], muted: bool) {
+        lock(&self.playback).mix_into(output, muted);
+    }
+}
+
+fn validate_channel(channel: &str) -> Result<String> {
+    let channel = channel.trim();
+    if channel.is_empty()
+        || channel.len() > 512
+        || !channel
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+    {
+        return Err("Canal inválido.".into());
+    }
+    Ok(channel.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use lira_clean::lira_compat::transport::MediaStats;
+
+    #[test]
+    fn lira_invite_recognition_vs_clean_and_room_code() {
+        for invite in [
+            "LIRA-ALL:abc",
+            "  LIRA-DIRECT:abc  ",
+            "lira://join?invite=LIRA-ALL%3Aabc",
+            "https://p01--lira--tj9yvq5j5cgs.code.run/join#invite=LIRA-ALL%3Aabc",
+            "https://p01--lira--tj9yvq5j5cgs.code.run/join/#invite=abc",
+        ] {
+            assert!(is_lira_invite(invite), "{invite}");
+        }
+        for invite in [
+            "lira://join/v1/abc",
+            "lira://join/v2/abc",
+            "lira://join/v3/abc",
+            "SALA123",
+            "sala-lira",
+            "",
+            "https://exemplo.com/outra#invite=abc",
+        ] {
+            assert!(!is_lira_invite(invite), "{invite}");
+        }
+    }
+
+    #[test]
+    fn initial_snapshot_matches_contract_shape() {
+        let profile = tempfile::tempdir().unwrap();
+        let session = CompatSession::new(profile.path().to_path_buf());
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot["active"], false);
+        assert_eq!(snapshot["connecting"], false);
+        assert_eq!(snapshot["room"], Value::Null);
+        assert_eq!(snapshot["peer_id"], Value::Null);
+        assert_eq!(snapshot["host_peer_id"], Value::Null);
+        assert_eq!(snapshot["host_fingerprint"], Value::Null);
+        assert_eq!(snapshot["microphone"], false);
+        assert_eq!(snapshot["roster"], json!([]));
+        assert_eq!(snapshot["channels"], json!([]));
+        assert_eq!(snapshot["messages"], json!([]));
+        assert_eq!(snapshot["media_peers"], json!([]));
+        assert_eq!(snapshot["media_stats"], json!([]));
+        assert_eq!(snapshot["error"], Value::Null);
+    }
+
+    #[test]
+    fn identity_persists_with_restricted_permissions_and_recovers_from_corruption() {
+        let profile = tempfile::tempdir().unwrap();
+        let first = load_or_create_identity(profile.path()).unwrap();
+        let path = profile.path().join(IDENTITY_FILE);
+        assert_eq!(std::fs::read(&path).unwrap().len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let second = load_or_create_identity(profile.path()).unwrap();
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(game_id(&first), game_id(&second));
+
+        std::fs::write(&path, b"corrompido").unwrap();
+        let recovered = load_or_create_identity(profile.path()).unwrap();
+        assert_ne!(recovered.fingerprint(), first.fingerprint());
+        let again = load_or_create_identity(profile.path()).unwrap();
+        assert_eq!(recovered.fingerprint(), again.fingerprint());
+    }
+
+    #[test]
+    fn playback_mixes_peers_caps_and_mute_drains() {
+        let mut playback = CompatPlayback::default();
+        playback.push("peer-a", &[16_384; 480]);
+        playback.push("peer-b", &[16_384; 480]);
+        let mut output = [0.0_f32; 480];
+        playback.mix_into(&mut output, false);
+        assert!(output.iter().all(|sample| (*sample - 1.0).abs() < 0.001));
+
+        // Teto por par: excesso descarta o mais antigo.
+        playback.push("peer-a", &vec![1_i16; MAX_PLAYBACK_SAMPLES_PER_PEER + 480]);
+        assert_eq!(
+            playback.peers["peer-a"].len(),
+            MAX_PLAYBACK_SAMPLES_PER_PEER
+        );
+
+        // Mudo drena sem som (não acumula atraso).
+        let mut output = [0.0_f32; 480];
+        playback.mix_into(&mut output, true);
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        assert_eq!(
+            playback.peers["peer-a"].len(),
+            MAX_PLAYBACK_SAMPLES_PER_PEER - 480
+        );
+
+        // Teto de pares.
+        let mut playback = CompatPlayback::default();
+        for index in 0..MAX_PLAYBACK_PEERS + 5 {
+            playback.push(&format!("peer-{index}"), &[1; 10]);
+        }
+        assert_eq!(playback.peers.len(), MAX_PLAYBACK_PEERS);
+    }
+
+    #[test]
+    fn events_update_state_with_caps_and_dedupe() {
+        let mut state = CompatState {
+            active: true,
+            name: "Mika".into(),
+            ..CompatState::default()
+        };
+        let mut playback = CompatPlayback::default();
+        let players: Vec<PlayerInfo> = (0..200)
+            .map(|index| PlayerInfo {
+                peer_id: format!("peer-{index}"),
+                name: format!("P{index}"),
+                identity_key: None,
+                e2ee_version: 2,
+                is_host: index == 0,
+                position: Default::default(),
+                is_screen_sharing: index == 1,
+            })
+            .collect();
+        apply_event(&mut state, &mut playback, GuestEvent::Roster(players));
+        assert_eq!(state.roster.len(), MAX_ROSTER);
+        assert!(state.roster[0].is_host);
+        assert!(state.roster[1].is_screen_sharing);
+
+        let channels: Vec<ChannelInfo> = (0..100)
+            .map(|index| ChannelInfo {
+                id: format!("canal-{index}"),
+                name: format!("Canal {index}"),
+            })
+            .collect();
+        apply_event(&mut state, &mut playback, GuestEvent::Channels(channels));
+        assert_eq!(state.channels.len(), MAX_CHANNELS);
+        assert_eq!(state.default_channel(), "canal-0");
+
+        for index in 0..250 {
+            apply_event(
+                &mut state,
+                &mut playback,
+                GuestEvent::Chat(json!({
+                    "id": format!("msg-{index}"),
+                    "senderId": "peer-1",
+                    "senderName": "Host",
+                    "channelId": "canal-0",
+                    "content": format!("olá {index}"),
+                    "timestamp": 1_700_000_000_000_i64 + index,
+                })),
+            );
+        }
+        assert_eq!(state.messages.len(), MAX_MESSAGES);
+        assert_eq!(state.messages[0].content, "olá 50");
+        // Duplicada não entra de novo.
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Chat(json!({
+                "id": "msg-249", "senderId": "peer-1", "senderName": "Host",
+                "channelId": "canal-0", "content": "olá 249", "timestamp": 1,
+            })),
+        );
+        assert_eq!(state.messages.len(), MAX_MESSAGES);
+
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaConnected {
+                peer_id: "peer-0".into(),
+                kind: "main".into(),
+                direction: "out".into(),
+                e2ee_media: false,
+            },
+        );
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaStats(MediaStats {
+                peer_id: "peer-0".into(),
+                kind: "audio".into(),
+                codec: "audio/opus".into(),
+                packets: 50,
+                bytes: 6000,
+                audio_rms: 0.25,
+                audio_peak: 0.5,
+                frames: 0,
+                keyframes: 0,
+            }),
+        );
+        assert_eq!(state.media_peers.len(), 1);
+        assert!(!state.media_peers[0].e2ee_media);
+        assert_eq!(state.media_stats[0].rms, 0.25);
+
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaVoicePcm {
+                peer_id: "peer-0".into(),
+                samples: vec![1000; 960],
+            },
+        );
+        assert_eq!(playback.peers["peer-0"].len(), 960);
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaClosed {
+                peer_id: "peer-0".into(),
+                kind: "main".into(),
+                reason: "saiu".into(),
+            },
+        );
+        assert!(state.media_peers.is_empty());
+        assert!(!playback.peers.contains_key("peer-0"));
+
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Closed("host saiu".into()),
+        );
+        assert!(!state.active);
+        assert!(state.error.as_deref().unwrap().contains("host saiu"));
+    }
+
+    #[test]
+    fn join_validation_send_and_leave_without_network() {
+        let profile = tempfile::tempdir().unwrap();
+        let session = CompatSession::new(profile.path().to_path_buf());
+        let runtime = Runtime::new().unwrap();
+
+        // Convite inválido / grande demais: erro pt-BR, segue inativo.
+        let error = session.join(&runtime, "LIRA-ALL:!!!", "Mika").unwrap_err();
+        assert!(error.contains("Convite do Lira"), "{error}");
+        let error = session
+            .join(&runtime, &"LIRA-ALL:".repeat(20_000), "Mika")
+            .unwrap_err();
+        assert!(error.contains("grande demais"), "{error}");
+        assert_eq!(session.snapshot()["active"], false);
+
+        // Enviar sem sessão e texto/canal inválidos.
+        assert!(session.send(&runtime, "olá", None).is_err());
+        assert!(session.send(&runtime, "   ", None).is_err());
+        assert!(session.send(&runtime, &"a".repeat(501), None).is_err());
+        assert!(
+            session
+                .send(&runtime, "olá", Some("canal com espaço"))
+                .is_err()
+        );
+
+        // Microfone antes de entrar + snapshot connecting simulado.
+        let snapshot = runtime.block_on(session.set_microphone(true));
+        assert_eq!(snapshot["microphone"], true);
+        session.begin_session("SALA".into(), "lira-SALA-host".into(), None, "Mika".into());
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot["active"], true);
+        assert_eq!(snapshot["connecting"], true);
+        assert_eq!(snapshot["room"], "SALA");
+        assert_eq!(snapshot["host_peer_id"], "lira-SALA-host");
+        // Captura não flui enquanto conecta (sem vazar para outra sala).
+        assert!(!session.capture(&[1000; 480]));
+
+        let snapshot = runtime.block_on(session.leave());
+        assert_eq!(snapshot["active"], false);
+        assert_eq!(snapshot["connecting"], false);
+        assert_eq!(snapshot["microphone"], false);
+        assert_eq!(snapshot["room"], Value::Null);
+        // Leave idempotente.
+        assert_eq!(runtime.block_on(session.leave())["active"], false);
+    }
+}

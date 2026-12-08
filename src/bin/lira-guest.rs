@@ -146,8 +146,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         media: MediaConfig {
             enabled: true,
             voice_tone_hz,
+            voice_pcm: None,
             screen_test,
             emit_video_frames: false,
+            emit_voice_pcm: false,
         },
     })
     .await?;
@@ -231,6 +233,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "reason": reason,
                             })
                         );
+                    }
+                    GuestEvent::MediaVoicePcm { peer_id, samples } => {
+                        println!("MEDIA_PCM {peer_id} {} amostras", samples.len());
                     }
                     GuestEvent::System(text) => println!("sistema: {text}"),
                     GuestEvent::Closed(reason) => {

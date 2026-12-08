@@ -22,6 +22,17 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
   roxos e temas Noite, Dia e Natureza em Configurações.
 - Entrar e sair da chamada do grupo, ativar/silenciar o microfone e silenciar a
   saída. O áudio usa Opus a 48 kHz e o transporte criptografado do Windows.
+- Entrar numa sala do **Lira normal** colando o convite dele (`LIRA-ALL:`,
+  `lira://join?invite=` ou link `/join#invite=`) no mesmo campo de convite:
+  presença, chat cifrado de ponta a ponta, voz Opus com microfone/saída reais
+  do aparelho e indicador de tela recebida. O núcleo é o mesmo
+  `src/lira_compat` validado no desktop (feature `lira-compat-transport`
+  ligada em `android/rust/Cargo.toml`), com identidade P-256 própria
+  persistida no perfil. A mídia ainda não tem SFrame (`e2eeMedia: false`,
+  só DTLS-SRTP; a tela avisa). Compartilhar a tela do Android e hospedar
+  sala ficam fora. **Estado em 2026-12-08: pronto no código e testado no
+  host, APK ainda não compilado com essa integração** — compilar depois com
+  `scripts/Build-Android.ps1` ou o publicador local, como abaixo.
 
 O relay público começa desativado no celular para poupar bateria e dados. A
 O serviço de sinalização no code.run continua como catálogo inicial, sem ser um requisito quando há convites e

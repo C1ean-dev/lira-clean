@@ -9,7 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 futures = "0.3"
-lira-clean = { path = "../..", features = ["native-media"] }
+lira-clean = { path = "../..", features = ["native-media", "lira-compat-transport"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

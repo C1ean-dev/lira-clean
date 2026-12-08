@@ -33,7 +33,7 @@ import java.util.function.Consumer;
 
 /** Platform UI only: validation, crypto, persistence and P2P are implemented in Rust. */
 public final class MainActivity extends Activity {
-    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3, REQUEST_UNKNOWN_SOURCES = 401;
+    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3, COMPAT = 4, REQUEST_UNKNOWN_SOURCES = 401;
     static volatile boolean visible;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
@@ -60,6 +60,11 @@ public final class MainActivity extends Activity {
     private ImageButton joinCall;
     private Button micButton, muteButton, leaveCall;
     private JSONObject callState;
+    private JSONObject compatSnapshot;
+    private String renderedCompatMessages, compatDraft = "";
+    private TextView compatRoster, compatMedia;
+    private Button compatMicButton;
+    private boolean pendingCompatMic, leavingCompat;
     private LiveScreens liveScreens;
     private boolean loadingFrame;
     private final Runnable pollFrame = this::refreshFrame;
@@ -87,17 +92,34 @@ public final class MainActivity extends Activity {
             polling = true;
             final int targetScreen = screen;
             final long requestedNavigation = navigation;
-            call(object("action", targetScreen == SETTINGS ? "catalogs" : "snapshot", "group", group, "channel", channel), data -> {
+            JSONObject request = targetScreen == COMPAT
+                    ? object("action", "compat_snapshot")
+                    : object("action", targetScreen == SETTINGS ? "catalogs" : "snapshot", "group", group, "channel", channel);
+            Consumer<JSONObject> success = data -> {
                 polling = false;
                 if (requestedNavigation != navigation) {
                     refresh();
                     return;
                 }
                 if (targetScreen == SETTINGS) updateCatalogSummary(data);
+                else if (targetScreen == COMPAT) renderCompat(data);
                 else { renderSnapshot(data); refreshCall(); }
-                if (targetScreen != CHAT || (updateDialog != null && updateDialog.isShowing())) refreshUpdateStatus();
+                if ((targetScreen != CHAT && targetScreen != COMPAT) || (updateDialog != null && updateDialog.isShowing())) refreshUpdateStatus();
                 if (active && requestedNavigation == navigation) main.postDelayed(this, 900);
-            }, () -> { polling = false; if (targetScreen != CHAT || (updateDialog != null && updateDialog.isShowing())) refreshUpdateStatus(); if (active) main.postDelayed(this, 2000); });
+            };
+            if (targetScreen == COMPAT) {
+                // Poll failures update the room status instead of toasting every cycle.
+                callWithError(request, success, error -> {
+                    polling = false;
+                    if (requestedNavigation == navigation && screen == COMPAT && status != null) {
+                        status.setText(error);
+                        status.setTextColor(LiraStyle.ERROR);
+                    }
+                    if (active && requestedNavigation == navigation) main.postDelayed(this, 2000);
+                });
+            } else {
+                call(request, success, () -> { polling = false; if (targetScreen != CHAT || (updateDialog != null && updateDialog.isShowing())) refreshUpdateStatus(); if (active) main.postDelayed(this, 2000); });
+            }
         }
     };
 
@@ -108,8 +130,10 @@ public final class MainActivity extends Activity {
             group = saved.getString("group"); channel = saved.getString("channel");
             pendingInstallAfterPermission = saved.getBoolean("pending_install");
             if (saved.getBoolean("chat")) drafts.put(draftKey(), saved.getString("draft", ""));
+            if (saved.getBoolean("compat")) compatDraft = saved.getString("compat_draft", "");
         }
-        if ((saved == null && openCall(getIntent())) || (saved != null && saved.getBoolean("chat"))) showChat();
+        if (saved != null && saved.getBoolean("compat")) showCompat(null);
+        else if ((saved == null && openCall(getIntent())) || (saved != null && saved.getBoolean("chat"))) showChat();
         else showBrowser();
     }
 
@@ -196,6 +220,8 @@ public final class MainActivity extends Activity {
         out.putBoolean("pending_install", pendingInstallAfterPermission);
         out.putBoolean("chat", screen == CHAT);
         if (screen == CHAT) out.putString("draft", draft.getText().toString());
+        out.putBoolean("compat", screen == COMPAT);
+        if (screen == COMPAT && draft != null) out.putString("compat_draft", draft.getText().toString());
         super.onSaveInstanceState(out);
     }
 
@@ -211,7 +237,7 @@ public final class MainActivity extends Activity {
                 getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback)backCallback);
                 backCallback = null;
             }
-            if (next == CHAT || next == SETTINGS) {
+            if (next == CHAT || next == SETTINGS || next == COMPAT) {
                 android.window.OnBackInvokedCallback callback = this::handleBack;
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
                 backCallback = callback;
@@ -224,12 +250,14 @@ public final class MainActivity extends Activity {
             liveScreens.exitFullscreen();
             return;
         }
-        if (screen == CHAT || screen == SETTINGS) showBrowser();
+        if (screen == COMPAT) leaveCompat();
+        else if (screen == CHAT || screen == SETTINGS) showBrowser();
     }
     @Override public void onBackPressed() {
         if (screen == CHAT && liveScreens != null && liveScreens.isFullscreen()) {
             liveScreens.exitFullscreen();
-        } else if (screen == CHAT || screen == SETTINGS) showBrowser();
+        } else if (screen == COMPAT) leaveCompat();
+        else if (screen == CHAT || screen == SETTINGS) showBrowser();
         else super.onBackPressed();
     }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -715,6 +743,292 @@ public final class MainActivity extends Activity {
     }
 
 
+    // Sala do Lira (compat): o convite do Lira normal entra pelo fluxo "join"
+    // existente e o núcleo devolve snapshot com "compat":true. A partir daí a
+    // UI usa compat_snapshot (no poll comum), compat_send, compat_microphone
+    // e compat_leave. Grupos Clean não passam por aqui.
+    private void showCompat(JSONObject initial) {
+        if (needsName) { showFirstName(); return; }
+        setScreen(COMPAT); renderedCompatMessages = null; leavingCompat = false;
+        LinearLayout shell = shell("Lira Clean", 0, 0, LiraStyle.GROUND);
+        LinearLayout bar = row(); bar.setPadding(dp(5), dp(4), dp(5), dp(6));
+        bar.setBackgroundColor(LiraStyle.PANEL);
+        iconButton(bar, LiraStyle.Icon.BACK, "Sair da sala Lira", this::leaveCompat);
+        LinearLayout heading = column(); bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        channelTitle = label("Sala do Lira", 20, true, style.ink); markHeading(channelTitle);
+        groupSubtitle = label("Sala do Lira", 11, false, style.muted);
+        status = label("Conectando à sala Lira…", 10, false, style.muted);
+        heading.addView(channelTitle); heading.addView(groupSubtitle); heading.addView(status);
+        shell.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        divider(shell);
+
+        LinearLayout participants = column();
+        participants.setPadding(dp(16), dp(10), dp(16), dp(6));
+        TextView participantsTitle = label("Participantes", 14, false, style.ink);
+        markHeading(participantsTitle);
+        participants.addView(participantsTitle);
+        compatRoster = label("Carregando participantes…", 13, false, style.muted);
+        compatRoster.setPadding(0, dp(4), 0, 0);
+        compatRoster.setMaxLines(8);
+        compatRoster.setEllipsize(TextUtils.TruncateAt.END);
+        participants.addView(compatRoster);
+        compatMedia = label("", 12, false, style.muted);
+        compatMedia.setPadding(0, dp(6), 0, 0);
+        participants.addView(compatMedia);
+        shell.addView(participants, new LinearLayout.LayoutParams(-1, -2));
+        divider(shell);
+
+        messageScroll = new ScrollView(this); messageScroll.setFillViewport(true);
+        history = column(); history.setPadding(dp(16), dp(14), dp(16), dp(12));
+        messageScroll.addView(history); shell.addView(messageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        divider(shell);
+        page = column(); page.setBackgroundColor(LiraStyle.PANEL); page.setPadding(dp(12), dp(8), dp(12), dp(8));
+        shell.addView(page, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout compatActions = row(); page.addView(compatActions);
+        Button leave = button(compatActions, "Sair da sala", this::leaveCompat);
+        leave.setTextColor(LiraStyle.ERROR);
+        compatMicButton = button(compatActions, "Ativar microfone", this::toggleCompatMicrophone);
+
+        LinearLayout composer = row(); composer.setPadding(dp(4), 0, dp(1), 0);
+        composer.setBackground(style.fill(this, LiraStyle.SURFACE, 18));
+        page.addView(composer, new LinearLayout.LayoutParams(-1, -2));
+        draft = new EditText(this); style.text(draft, false);
+        draft.setTextSize(14); draft.setSingleLine(true); draft.setHint("Mensagem para a sala Lira");
+        draft.setContentDescription("Mensagem para a sala Lira"); draft.setHintTextColor(style.muted);
+        draft.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2000)});
+        draft.setBackgroundColor(Color.TRANSPARENT); draft.setPadding(dp(10), dp(10), dp(5), dp(10));
+        draft.setText(compatDraft);
+        composer.addView(draft, new LinearLayout.LayoutParams(0, dp(48), 1));
+        sendButton = iconButton(composer, LiraStyle.Icon.SEND, "Enviar mensagem", this::sendCompatMessage);
+        shell.setFocusableInTouchMode(true); shell.requestFocus();
+        setContentView(shell);
+        // Voz compat usa a mesma captura/saída PCM da chamada Clean
+        // (NativeCore.capture/playback); o núcleo roteia para a sessão
+        // compat quando ela está ativa. Sem permissão ainda, o áudio só
+        // abre ao ativar o microfone (setCompatMicrophone).
+        startCompatAudio();
+        if (initial != null) renderCompat(initial);
+        refresh();
+    }
+
+    private void startCompatAudio() {
+        if (CallAudio.isRunning()) return;
+        if (!audioFixture() && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        try { CallAudio.start(this, null, audioFixture()); }
+        catch (RuntimeException error) { notice("Não foi possível abrir o áudio da sala Lira. O chat continua disponível."); }
+    }
+
+    private void renderCompat(JSONObject data) {
+        if (data == null || screen != COMPAT || compatRoster == null) return;
+        compatSnapshot = data;
+        boolean activeRoom = data.optBoolean("active");
+        boolean connecting = data.optBoolean("connecting");
+        String error = optText(data, "error");
+        channelTitle.setText(compatRoomLabel(data));
+        JSONArray roster = data.optJSONArray("roster");
+        int count = roster == null ? 0 : roster.length();
+        groupSubtitle.setText("Sala do Lira · " + count + (count == 1 ? " participante" : " participantes"));
+        if (!error.isEmpty()) { status.setText(error); status.setTextColor(LiraStyle.ERROR); }
+        else if (connecting) { status.setText("Conectando à sala Lira…"); status.setTextColor(style.muted); }
+        else if (activeRoom) { status.setText("Conectado à sala Lira"); status.setTextColor(LiraStyle.ONLINE); }
+        else { status.setText("Desconectado da sala Lira"); status.setTextColor(style.muted); }
+        compatRoster.setText(compatRosterLabel(data, roster, connecting));
+        compatMedia.setText(compatMediaLabel(data, activeRoom, connecting));
+        boolean microphone = data.optBoolean("microphone");
+        compatMicButton.setText(microphone ? "Silenciar microfone" : "Ativar microfone");
+        compatMicButton.setContentDescription(compatMicButton.getText());
+        compatMicButton.setEnabled(activeRoom);
+        if (sendButton != null) sendButton.setEnabled(activeRoom);
+        renderCompatMessages(data, activeRoom, connecting);
+    }
+
+    private String compatRoomLabel(JSONObject data) {
+        JSONObject room = data.optJSONObject("room");
+        if (room != null) {
+            String name = optText(room, "name");
+            if (!name.isEmpty()) return name;
+            String code = optText(room, "code");
+            if (!code.isEmpty()) return code;
+            String id = optText(room, "id");
+            return id.isEmpty() ? "Sala do Lira" : id;
+        }
+        String label = optText(data, "room");
+        return label.isEmpty() ? "Sala do Lira" : label;
+    }
+
+    private String compatRosterLabel(JSONObject data, JSONArray roster, boolean connecting) {
+        if (roster == null || roster.length() == 0)
+            return connecting ? "Aguardando participantes…" : "Nenhum participante na sala.";
+        String self = optText(data, "peer_id");
+        StringBuilder names = new StringBuilder();
+        for (int index = 0; index < roster.length(); index++) {
+            JSONObject member = roster.optJSONObject(index);
+            if (member == null) continue;
+            String name = optText(member, "name");
+            if (names.length() > 0) names.append('\n');
+            names.append(name.isEmpty() ? "Participante" : name);
+            if (!self.isEmpty() && self.equals(optText(member, "id"))) names.append(" (você)");
+            if (member.optBoolean("is_host")) names.append(" · host");
+            if (member.optBoolean("is_screen_sharing")) names.append(" · compartilhando tela");
+        }
+        return names.length() == 0 ? "Nenhum participante na sala." : names.toString();
+    }
+
+    private String compatMediaLabel(JSONObject data, boolean activeRoom, boolean connecting) {
+        boolean voice = false, screenShared = false, plainMedia = false;
+        JSONArray stats = data.optJSONArray("media_stats");
+        for (int index = 0; stats != null && index < stats.length(); index++) {
+            JSONObject stat = stats.optJSONObject(index);
+            if (stat == null || stat.optLong("packets") <= 0) continue;
+            String kind = (optText(stat, "kind") + " " + optText(stat, "codec")).toLowerCase(java.util.Locale.ROOT);
+            if (isCompatVoiceKind(kind)) voice = true;
+            if (isCompatScreenKind(kind)) screenShared = true;
+        }
+        JSONArray peers = data.optJSONArray("media_peers");
+        for (int index = 0; peers != null && index < peers.length(); index++) {
+            JSONObject peer = peers.optJSONObject(index);
+            if (peer == null) continue;
+            if (peer.has("e2ee_media") && !peer.optBoolean("e2ee_media")) plainMedia = true;
+            // Sem estatísticas ainda, a presença do par de mídia indica recebimento.
+            if (stats != null && stats.length() > 0) continue;
+            String direction = optText(peer, "direction").toLowerCase(java.util.Locale.ROOT);
+            if (direction.contains("out") || direction.contains("send") || direction.contains("local")) continue;
+            String kind = optText(peer, "kind").toLowerCase(java.util.Locale.ROOT);
+            if (isCompatVoiceKind(kind)) voice = true;
+            if (isCompatScreenKind(kind)) screenShared = true;
+        }
+        StringBuilder label = new StringBuilder();
+        if (voice && screenShared) label.append("Voz recebida • Tela recebida");
+        else if (voice) label.append("Voz recebida");
+        else if (screenShared) label.append("Tela recebida");
+        else if (activeRoom && !connecting) label.append("Sem voz ou tela recebida no momento");
+        if (plainMedia && (voice || screenShared)) {
+            if (label.length() > 0) label.append('\n');
+            label.append("Mídia sem criptografia de ponta a ponta nesta sala.");
+        }
+        return label.toString();
+    }
+    private boolean isCompatVoiceKind(String kind) {
+        return kind.contains("audio") || kind.contains("voice") || kind.contains("opus") || kind.contains("mic");
+    }
+    private boolean isCompatScreenKind(String kind) {
+        return kind.contains("video") || kind.contains("screen") || kind.contains("h264")
+                || kind.contains("vp8") || kind.contains("vp9") || kind.contains("av1");
+    }
+
+    private void renderCompatMessages(JSONObject data, boolean activeRoom, boolean connecting) {
+        JSONArray messages = data.optJSONArray("messages");
+        JSONArray channels = data.optJSONArray("channels");
+        String key = (messages == null ? "" : messages.toString()) + "\n" + activeRoom + "\n" + connecting
+                + "\n" + (channels == null ? "" : channels.toString());
+        if (key.equals(renderedCompatMessages)) return;
+        boolean atBottom = renderedCompatMessages == null || !messageScroll.canScrollVertically(1);
+        int offset = messageScroll.getScrollY();
+        renderedCompatMessages = key;
+        history.removeAllViews();
+        if (messages == null || messages.length() == 0) {
+            history.setGravity(Gravity.BOTTOM);
+            text(history, "Ainda sem mensagens", 22);
+            TextView hint = text(history, connecting ? "Conectando à sala Lira…" : "Dê um oi para começar a conversa nesta sala.", 12);
+            hint.setTextColor(style.muted);
+            return;
+        }
+        history.setGravity(Gravity.TOP);
+        for (int index = 0; index < messages.length(); index++) {
+            JSONObject message = messages.optJSONObject(index);
+            if (message == null) continue;
+            String author = optText(message, "sender_name");
+            if (author.isEmpty()) author = "Participante";
+            LinearLayout entry = row(); entry.setGravity(Gravity.TOP);
+            entry.setPadding(0, dp(7), 0, dp(7));
+            entry.addView(avatar(author, 36));
+            LinearLayout content = column();
+            LinearLayout.LayoutParams contentLayout = new LinearLayout.LayoutParams(0, -2, 1);
+            contentLayout.setMarginStart(dp(10)); entry.addView(content, contentLayout);
+            TextView name = label(author, 13, false, style.accent);
+            name.setTypeface(style.body, android.graphics.Typeface.BOLD); content.addView(name);
+            String channelName = channels != null && channels.length() > 1
+                    ? compatChannelName(channels, optText(message, "channel_id")) : "";
+            if (!channelName.isEmpty()) content.addView(label("# " + channelName, 10, false, style.muted));
+            TextView body = label(optText(message, "content"), 14, false, style.ink);
+            body.setLineSpacing(dp(3), 1); body.setTextIsSelectable(true);
+            body.setPadding(0, dp(3), 0, 0); content.addView(body);
+            history.addView(entry, new LinearLayout.LayoutParams(-1, -2));
+        }
+        ScrollView scroll = messageScroll;
+        LinearLayout historyContent = history;
+        scroll.post(() -> scroll.scrollTo(0, atBottom ? historyContent.getHeight() : offset));
+    }
+    private String compatChannelName(JSONArray channels, String channelId) {
+        if (channelId.isEmpty()) return "";
+        for (int index = 0; index < channels.length(); index++) {
+            JSONObject entryChannel = channels.optJSONObject(index);
+            if (entryChannel != null && channelId.equals(optText(entryChannel, "id")))
+                return optText(entryChannel, "name");
+        }
+        return "";
+    }
+
+    private void sendCompatMessage() {
+        if (!profileChecked || screen != COMPAT || draft == null) return;
+        if (compatSnapshot == null || !compatSnapshot.optBoolean("active")) {
+            notice(compatSnapshot != null && compatSnapshot.optBoolean("connecting")
+                    ? "Ainda conectando à sala Lira…" : "Você não está conectado à sala Lira.");
+            return;
+        }
+        final EditText editor = draft;
+        final ImageButton button = sendButton;
+        final String message = editor.getText().toString();
+        if (message.trim().isEmpty()) return;
+        button.setEnabled(false);
+        // JSONObject.NULL: object() omite valores null, mas o contrato pede "channel":null.
+        call(object("action", "compat_send", "text", message, "channel", JSONObject.NULL), data -> {
+            button.setEnabled(true);
+            if (screen == COMPAT && editor == draft && editor.getText().toString().equals(message)) {
+                editor.setText("");
+                ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(editor.getWindowToken(), 0);
+            }
+            if (data != null) renderCompat(data);
+            refresh();
+        }, () -> button.setEnabled(true));
+    }
+
+    private void toggleCompatMicrophone() {
+        if (screen != COMPAT || compatSnapshot == null) return;
+        boolean enabled = !compatSnapshot.optBoolean("microphone");
+        if (enabled && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingCompatMic = true;
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 4);
+            return;
+        }
+        setCompatMicrophone(enabled);
+    }
+    private void setCompatMicrophone(boolean enabled) {
+        if (screen != COMPAT) return;
+        if (enabled) startCompatAudio();
+        CallAudio.microphone(enabled);
+        final Button button = compatMicButton;
+        if (button != null) button.setEnabled(false);
+        call(object("action", "compat_microphone", "enabled", enabled), data -> {
+            if (data != null) renderCompat(data);
+            else if (button != null) button.setEnabled(true);
+        }, () -> { if (button != null) button.setEnabled(true); });
+    }
+
+    private void leaveCompat() {
+        if (screen != COMPAT || leavingCompat) return;
+        leavingCompat = true;
+        // Sair da tela mesmo se o núcleo recusar: o poll compat para ao trocar
+        // de tela e o erro já foi mostrado pelo call().
+        CallAudio.microphone(false); CallAudio.stop();
+        Runnable exit = () -> {
+            compatSnapshot = null; renderedCompatMessages = null; compatDraft = "";
+            if (screen == COMPAT) showBrowser();
+        };
+        call(object("action", "compat_leave"), ignored -> exit.run(), exit);
+    }
+
     private void createGroup() {
         if (!profileChecked) return;
         LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(20), dp(8), dp(20), dp(8));
@@ -742,10 +1056,16 @@ public final class MainActivity extends Activity {
     private void joinGroup() {
         LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(20), dp(8), dp(20), dp(8));
         EditText invite = input(form, "Link de convite", 34000, true); invite.setMaxLines(5);
+        text(form, "Cole um convite de grupo do Lira Clean ou de sala do Lira.", 12);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Entrar com convite").setView(form)
             .setPositiveButton("Entrar", null).setNegativeButton("Cancelar", null).create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view ->
-            call(object("action", "join", "invite", invite.getText().toString()), data -> { dialog.dismiss(); selectGroup(data.optString("group")); })));
+            call(object("action", "join", "invite", invite.getText().toString()), data -> {
+                dialog.dismiss();
+                if (data != null && data.optBoolean("compat")) { compatDraft = ""; showCompat(data); }
+                else if (data != null && !data.optString("group").isEmpty()) selectGroup(data.optString("group"));
+                else notice("Não foi possível entrar com este convite.");
+            })));
         dialog.show();
     }
 
@@ -851,6 +1171,11 @@ public final class MainActivity extends Activity {
         if(request == 3) {
             if(results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)startAudioCall();
             else {pendingCall=null;notice("Permita o microfone para entrar na chamada. Você pode continuar usando o chat.");}
+        }
+        if(request == 4) {
+            boolean wanted = pendingCompatMic; pendingCompatMic = false;
+            if(wanted && results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) setCompatMicrophone(true);
+            else if(wanted) notice("Permita o microfone para falar na sala Lira. Você pode continuar usando o chat.");
         }
     }
     private void leaveCall() {
@@ -1152,6 +1477,9 @@ public final class MainActivity extends Activity {
     private void notice(String message) { if (!isDestroyed()) Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }
     private void call(JSONObject request, Consumer<JSONObject> success) { call(request, success, () -> {}); }
     private void call(JSONObject request, Consumer<JSONObject> success, Runnable failed) {
+        callWithError(request, success, error -> { notice(error); failed.run(); });
+    }
+    private void callWithError(JSONObject request, Consumer<JSONObject> success, Consumer<String> failed) {
         if (isDestroyed()) return;
         final String encoded = request.toString();
         network.execute(() -> {
@@ -1160,9 +1488,9 @@ public final class MainActivity extends Activity {
                 main.post(() -> {
                     if (isDestroyed()) return;
                     if (response.optBoolean("ok")) success.accept(response.optJSONObject("data"));
-                    else { notice(response.optString("error", "Não foi possível concluir.")); failed.run(); }
+                    else failed.accept(response.optString("error", "Não foi possível concluir."));
                 });
-            } catch (Exception error) { main.post(() -> { if (!isDestroyed()) { notice("Não foi possível acessar a rede."); failed.run(); } }); }
+            } catch (Exception error) { main.post(() -> { if (!isDestroyed()) failed.accept("Não foi possível acessar a rede."); }); }
         });
     }
     private static JSONObject object(Object... items) { JSONObject value = new JSONObject(); for (int index = 0; index < items.length; index += 2) put(value, (String)items[index], items[index + 1]); return value; }

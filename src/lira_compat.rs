@@ -1947,7 +1947,8 @@ pub fn build_player_join(
 }
 
 /// `PLAYER_JOIN` numa posição do corredor (ex.: junto ao host, cujo
-/// roster chega na introdução antes do join).
+/// roster chega na introdução antes do join). Entra mutado; quem tem
+/// microfone real usa [`build_player_join_at_muted`].
 pub fn build_player_join_at(
     peer_id: &str,
     game_id: &str,
@@ -1956,6 +1957,22 @@ pub fn build_player_join_at(
     now_ms: i64,
     x: f64,
     y: f64,
+) -> Result<Value> {
+    build_player_join_at_muted(peer_id, game_id, name, identity, now_ms, x, y, true)
+}
+
+/// Igual a [`build_player_join_at`], mas declarando o `isMuted` real
+/// (microfone ligado antes de entrar já aparece desmutado).
+#[allow(clippy::too_many_arguments)]
+pub fn build_player_join_at_muted(
+    peer_id: &str,
+    game_id: &str,
+    name: &str,
+    identity: &Identity,
+    now_ms: i64,
+    x: f64,
+    y: f64,
+    muted: bool,
 ) -> Result<Value> {
     if !valid_id(peer_id) || !valid_id(game_id) {
         return invalid("player id");
@@ -1977,7 +1994,7 @@ pub fn build_player_join_at(
             "isMoving": false,
             "status": "available",
             "isCameraOff": true,
-            "isMuted": true,
+            "isMuted": muted,
             "appVersion": LIRA_APP_VERSION,
             "minCompatibleVersion": LIRA_MIN_COMPATIBLE_VERSION,
             "identityKey": identity.public_key_b64(),

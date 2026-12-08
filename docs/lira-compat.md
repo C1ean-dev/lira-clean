@@ -97,7 +97,16 @@ Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
 - Amigos/DM, conta/sync (`/account`), histórico persistente da sala.
 - Convite LAN/IPv6 e rota direta por SDP embutido (o parser já valida o
   `LIRA-DIRECT`, mas o transporte usa a rota PeerServer).
-- Integração na UI nativa (a API já está pronta para consumir).
+- Integração na UI nativa Windows (a API já está pronta para consumir).
+  No Android já está ligada no código (2026-12-08, APK não compilado
+  nesta rodada): `android/rust` com a feature ligada, ações JSON
+  `compat_join/leave/send/snapshot/microphone` no `MobileCore`, convite
+  do Lira normal reconhecido no campo existente, tela de sala na UI Java
+  e voz com PCM real do aparelho (captura/saída existentes roteadas para
+  a sessão compat). Falta compilar o APK (`scripts/Build-Android.ps1` /
+  publicador) e validar no aparelho/rede real; deps nativas novas
+  (`opus`, `webrtc`, `aws-lc-rs`) ainda não foram cross-compiladas para
+  `aarch64-linux-android`.
 - BinaryPack: se um dia o host exigir, implementar codec; hoje o offer
   declara `json`, que o PeerJS do host aceita.
 
