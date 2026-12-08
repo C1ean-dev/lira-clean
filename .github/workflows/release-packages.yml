@@ -2,8 +2,7 @@ name: Release packages
 
 on:
   pull_request:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
   workflow_dispatch:
     inputs:
@@ -34,13 +33,17 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'release' && github.event.release.prerelease == false) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true)
+      github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       version: ${{ steps.package.outputs.version }}
       code: ${{ steps.package.outputs.code }}
       sha: ${{ steps.package.outputs.sha }}
       tag: ${{ steps.package.outputs.tag }}
+      pr: ${{ steps.package.outputs.pr }}
     steps:
       - name: Resolve package version and source
         id: package
@@ -50,11 +53,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           MANUAL_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           tag=''
+          pr=''
           sha="$GITHUB_SHA"
           case "$GITHUB_EVENT_NAME" in
             release)
@@ -62,10 +64,21 @@ jobs:
               [[ "$tag" == v* ]] || { echo 'Expected a release tag in the form vX.Y.Z.' >&2; exit 1; }
               version="${tag#v}"
               ;;
-            pull_request_target)
-              sha="$MERGE_SHA"
-              [[ "$sha" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo 'Missing merge commit or PR number.' >&2; exit 1; }
-              tag="pr-$PR_NUMBER-${sha:0:12}"
+            push)
+              [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid commit SHA.' >&2; exit 1; }
+              # A push can arrive before the PR association is visible through the API.
+              for delay in 0 2 5; do
+                sleep "$delay"
+                pr=$(gh api "repos/$GH_REPO/commits/$sha/pulls" --jq \
+                  "[.[] | select(.merged_at != null and .base.ref == \"main\" and .merge_commit_sha == \"$sha\") | .number] | first // empty")
+                [[ -z "$pr" ]] || break
+              done
+              if [[ -z "$pr" ]]; then
+                echo 'This commit is not the result of merging a PR into main.'
+                exit 0
+              fi
+              [[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid PR number.' >&2; exit 1; }
+              tag="pr-$pr-${sha:0:12}"
               stable=$(gh release list --exclude-drafts --exclude-pre-releases --limit 30 --json tagName \
                 --jq '[.[].tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))] | first // "v0.1.0"')
               version="${stable#v}"
@@ -80,9 +93,10 @@ jobs:
           IFS=. read -r major minor patch <<< "$version"
           code=$((major * 1000000 + minor * 1000 + patch))
           (( code > 0 && code <= 2100000000 )) || { echo 'Android version code is out of range.' >&2; exit 1; }
-          printf 'version=%s\ncode=%s\nsha=%s\ntag=%s\n' "$version" "$code" "$sha" "$tag" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\ncode=%s\nsha=%s\ntag=%s\npr=%s\n' "$version" "$code" "$sha" "$tag" "$pr" >> "$GITHUB_OUTPUT"
 
   windows:
+    if: needs.prepare.outputs.version != ''
     needs: prepare
     runs-on: windows-latest
     steps:
@@ -119,6 +133,7 @@ jobs:
           retention-days: 7
 
   android:
+    if: needs.prepare.outputs.version != ''
     needs: prepare
     runs-on: ubuntu-latest
     steps:
@@ -183,7 +198,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr }}
         run: |
           set -euo pipefail
           cd dist

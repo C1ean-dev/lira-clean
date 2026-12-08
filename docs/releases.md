@@ -8,6 +8,8 @@ compila o commit integrado e publica os dois pacotes e `SHA256SUMS.txt` em uma
 pré-release `pr-<número>-<sha>`. Os pacotes incorporam a versão da release estável
 mais recente. A pré-release fica disponível em **Releases** e o atualizador
 automático continua consultando as versões estáveis.
+Para acompanhar a publicação, abra **Actions → Release packages** e, quando
+os dois builds concluírem, procure **Lira Clean - PR #<número>** em **Releases**.
 
 Após a publicação de uma release estável, o mesmo workflow
 recompila o instalador Windows e o APK Android ARM64 do commit marcado e atualiza

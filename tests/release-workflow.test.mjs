@@ -21,9 +21,11 @@ function runStep(name, cwd, env) {
   const script = /^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)/m.exec(step)?.[1]
   assert.ok(script, `Missing shell script for ${name}`)
   const gh = `
+sleep() { :; }
 gh() {
   printf 'gh %s\\n' "$*" >&2
   case "$1 $2" in
+    "api repos/$GH_REPO/commits/$GITHUB_SHA/pulls") [[ -z "$MOCK_PR" ]] || echo "$MOCK_PR" ;;
     'release list') echo 'v0.1.7' ;;
     'release view') [[ -n "$MOCK_RELEASE" ]] && printf '%s\\n' "$MOCK_RELEASE" ;;
     'release create'|'release edit'|'release upload') ;;
@@ -33,7 +35,7 @@ gh() {
 `
   const result = spawnSync(bash, ['-s'], {
     cwd,
-    env: {...process.env, GITHUB_OUTPUT: 'output', MOCK_RELEASE: '', ...env},
+    env: {...process.env, GH_REPO: 'example/lira-clean', GITHUB_OUTPUT: 'output', MOCK_PR: '', MOCK_RELEASE: '', ...env},
     input: gh + script.replace(/^ {10}/gm, ''),
     encoding: 'utf8',
   })
@@ -47,14 +49,14 @@ function workspace(t) {
   return cwd
 }
 
-test('only a merge into main, a manual dispatch or a stable release feeds the package jobs', () => {
-  assert.match(workflow, /pull_request_target:\n    types: \[closed\]\n    branches: \[main\]/)
+test('only a push to main, a manual dispatch or a stable release starts package preparation', () => {
+  assert.match(workflow, /\n  push:\n    branches: \[main\]/)
   assert.match(workflow, /workflow_dispatch:\n    inputs:\n      version:/)
   assert.match(workflow, /release:\n    types: \[published\]/)
-  assert.match(workflow, /prepare:\n    if: >-\n      github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'release' && github\.event\.release\.prerelease == false\) \|\|\n      \(github\.event_name == 'pull_request_target' && github\.event\.pull_request\.merged == true\)/)
+  assert.match(workflow, /prepare:\n    if: >-\n      github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'release' && github\.event\.release\.prerelease == false\) \|\|\n      github\.event_name == 'push'/)
   assert.match(workflow, /run: node --test tests\/release-workflow\.test\.mjs/)
-  assert.match(workflow, /windows:\n    needs: prepare/)
-  assert.match(workflow, /android:\n    needs: prepare/)
+  assert.match(workflow, /windows:\n    if: needs\.prepare\.outputs\.version != ''\n    needs: prepare/)
+  assert.match(workflow, /android:\n    if: needs\.prepare\.outputs\.version != ''\n    needs: prepare/)
   assert.equal([...workflow.matchAll(/ref: \$\{\{ needs\.prepare\.outputs\.sha \}\}/g)].length, 2)
   assert.match(workflow, /attach:\n    if: needs\.prepare\.outputs\.tag != ''\n    needs: \[prepare, windows, android\]/)
   assert.match(workflow, /-PliraAbis=arm64-v8a assembleDebug/)
@@ -63,17 +65,18 @@ test('only a merge into main, a manual dispatch or a stable release feeds the pa
 
 test('a merged PR publishes both packages and their checksums for the integrated commit', t => {
   const cwd = workspace(t)
-  const env = {GITHUB_EVENT_NAME: 'pull_request_target', GITHUB_SHA: 'b'.repeat(40), MERGE_SHA: mergeSha, PR_NUMBER: '42'}
+  const env = {GITHUB_EVENT_NAME: 'push', GITHUB_SHA: mergeSha, MOCK_PR: '42'}
   const prepare = runStep('Resolve package version and source', cwd, env)
   assert.equal(prepare.status, 0, prepare.stderr)
+  assert.ok(prepare.stderr.includes(`select(.merged_at != null and .base.ref == "main" and .merge_commit_sha == "${mergeSha}")`))
   const metadata = Object.fromEntries(readFileSync(join(cwd, 'output'), 'utf8').trim().split('\n').map(line => line.split('=')))
-  assert.deepEqual(metadata, {version: '0.1.7', code: '1007', sha: mergeSha, tag})
+  assert.deepEqual(metadata, {version: '0.1.7', code: '1007', sha: mergeSha, tag, pr: '42'})
 
   mkdirSync(join(cwd, 'dist'))
   const installerFixture = Buffer.from('MZ installer fixture')
   writeFileSync(join(cwd, 'dist', installer), installerFixture)
   writeFileSync(join(cwd, 'dist', apk), apkFixture)
-  const publishEnv = {...env, SOURCE_SHA: metadata.sha, RELEASE_TAG: metadata.tag}
+  const publishEnv = {...env, SOURCE_SHA: metadata.sha, RELEASE_TAG: metadata.tag, PR_NUMBER: metadata.pr}
   const publish = runStep('Verify packages and upload to release', cwd, publishEnv)
   assert.equal(publish.status, 0, publish.stderr)
   const commands = publish.stderr.trim().split('\n')
@@ -99,15 +102,24 @@ test('a merged PR publishes both packages and their checksums for the integrated
   assert.equal(missingApk.stderr, '')
 })
 
+test('a direct push without a merged PR skips both package builds', t => {
+  const cwd = workspace(t)
+  writeFileSync(join(cwd, 'output'), '')
+  const prepare = runStep('Resolve package version and source', cwd, {GITHUB_EVENT_NAME: 'push', GITHUB_SHA: 'b'.repeat(40)})
+  assert.equal(prepare.status, 0, prepare.stderr)
+  assert.match(prepare.stdout, /not the result of merging a PR/)
+  assert.equal(readFileSync(join(cwd, 'output'), 'utf8'), '')
+})
+
 test('manual dispatch keeps the tag empty and a stable release requires a version tag', t => {
   const cwd = workspace(t)
   const prepare = 'Resolve package version and source'
   const manual = runStep(prepare, cwd, {GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_SHA: mergeSha, MANUAL_VERSION: '0.1.8'})
   assert.equal(manual.status, 0, manual.stderr)
-  assert.match(readFileSync(join(cwd, 'output'), 'utf8'), /\ntag=\n$/)
+  assert.match(readFileSync(join(cwd, 'output'), 'utf8'), /\ntag=\npr=\n$/)
   const stable = runStep(prepare, cwd, {GITHUB_EVENT_NAME: 'release', GITHUB_SHA: mergeSha, RELEASE_TAG: 'v0.1.8'})
   assert.equal(stable.status, 0, stable.stderr)
-  assert.match(readFileSync(join(cwd, 'output'), 'utf8'), /\ntag=v0\.1\.8\n$/)
+  assert.match(readFileSync(join(cwd, 'output'), 'utf8'), /\ntag=v0\.1\.8\npr=\n$/)
   const invalid = runStep(prepare, cwd, {GITHUB_EVENT_NAME: 'release', GITHUB_SHA: mergeSha, RELEASE_TAG: 'nightly'})
   assert.notEqual(invalid.status, 0)
   assert.match(invalid.stderr, /Expected a release tag/)
