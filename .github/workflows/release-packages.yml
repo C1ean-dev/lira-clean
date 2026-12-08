@@ -2,10 +2,14 @@ name: Release packages
 
 on:
   pull_request:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
         description: Version X.Y.Z to embed in the Windows installer and Android APK
+        type: string
         required: true
         default: '0.1.8'
   release:
@@ -26,33 +30,74 @@ jobs:
       - name: Verify release workflow contract
         run: node --test tests/release-workflow.test.mjs
 
+  prepare:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'release' && github.event.release.prerelease == false) ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      code: ${{ steps.package.outputs.code }}
+      sha: ${{ steps.package.outputs.sha }}
+      tag: ${{ steps.package.outputs.tag }}
+    steps:
+      - name: Resolve package version and source
+        id: package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MANUAL_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          tag=''
+          sha="$GITHUB_SHA"
+          case "$GITHUB_EVENT_NAME" in
+            release)
+              tag="$RELEASE_TAG"
+              [[ "$tag" == v* ]] || { echo 'Expected a release tag in the form vX.Y.Z.' >&2; exit 1; }
+              version="${tag#v}"
+              ;;
+            pull_request_target)
+              sha="$MERGE_SHA"
+              [[ "$sha" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo 'Missing merge commit or PR number.' >&2; exit 1; }
+              tag="pr-$PR_NUMBER-${sha:0:12}"
+              stable=$(gh release list --exclude-drafts --exclude-pre-releases --limit 30 --json tagName \
+                --jq '[.[].tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))] | first // "v0.1.0"')
+              version="${stable#v}"
+              ;;
+            workflow_dispatch)
+              version="$MANUAL_VERSION"
+              ;;
+            *) exit 1 ;;
+          esac
+
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || { echo 'Expected a package version in the form X.Y.Z.' >&2; exit 1; }
+          IFS=. read -r major minor patch <<< "$version"
+          code=$((major * 1000000 + minor * 1000 + patch))
+          (( code > 0 && code <= 2100000000 )) || { echo 'Android version code is out of range.' >&2; exit 1; }
+          printf 'version=%s\ncode=%s\nsha=%s\ntag=%s\n' "$version" "$code" "$sha" "$tag" >> "$GITHUB_OUTPUT"
+
   windows:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && github.event.release.prerelease == false)
+    needs: prepare
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name || github.ref }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Install NSIS
         run: choco install nsis --no-progress -y
-      - name: Validate release version
-        id: version
-        shell: pwsh
-        run: |
-          $tag = '${{ github.event.release.tag_name }}'
-          $version = '${{ inputs.version }}'
-          if ($env:GITHUB_EVENT_NAME -eq 'release') {
-            if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw "Invalid release tag: $tag" }
-            $version = $tag.Substring(1)
-          }
-          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw "Invalid version: $version" }
-          "version=$version" >> $env:GITHUB_OUTPUT
       - name: Build Windows installer
         shell: pwsh
         env:
-          LIRA_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          LIRA_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           CARGO_TARGET_DIR: ${{ github.workspace }}\target\native-prototype
         run: |
           cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --bin lira-native
@@ -60,7 +105,7 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $makensisCommand = Get-Command makensis.exe -ErrorAction SilentlyContinue
           $makensis = if ($makensisCommand) { $makensisCommand.Source } else { Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe' }
-          & $makensis "/DROOT=$env:GITHUB_WORKSPACE" /DNATIVE_APP "/DAPP_VERSION=${{ steps.version.outputs.version }}" src/native-prototype/installer.nsi
+          & $makensis "/DROOT=$env:GITHUB_WORKSPACE" /DNATIVE_APP "/DAPP_VERSION=$env:LIRA_RELEASE_VERSION" src/native-prototype/installer.nsi
           if ($LASTEXITCODE -ne 0) { throw 'NSIS installer build failed.' }
           $installer = 'dist/Lira-Clean-Nativo-Windows-x64-Setup.exe'
           if (!(Test-Path $installer) -or (Get-Item $installer).Length -lt 1024) { throw 'Windows installer is missing or invalid.' }
@@ -68,93 +113,105 @@ jobs:
           if ($signature[0] -ne 0x4d -or $signature[1] -ne 0x5a) { throw 'Windows installer has an invalid executable signature.' }
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-installer-${{ steps.version.outputs.version }}
+          name: windows-installer-${{ needs.prepare.outputs.version }}
           path: dist/Lira-Clean-Nativo-Windows-x64-Setup.exe
           if-no-files-found: error
           retention-days: 7
 
   android:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && github.event.release.prerelease == false)
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name || github.ref }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
       - name: Install Android build tools
-        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"'
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --version 4.1.2 --locked
-      - name: Validate release version
-        id: version
-        shell: bash
-        run: |
-          tag='${{ github.event.release.tag_name }}'
-          version='${{ inputs.version }}'
-          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
-            [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid release tag: $tag" >&2; exit 1; }
-            version="${tag#v}"
-          fi
-          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid version: $version" >&2; exit 1; }
-          IFS=. read -r major minor patch <<< "$version"
-          (( minor <= 999 && patch <= 999 )) || { echo 'Android version is out of range.' >&2; exit 1; }
-          code=$((major * 1000000 + minor * 1000 + patch))
-          (( code > 0 && code <= 2100000000 )) || { echo 'Android version code is out of range.' >&2; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
       - name: Build Android ARM64 preview APK
+        shell: bash
         env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/android/rust/target
+          LIRA_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          LIRA_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.code }}
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release --locked --manifest-path android/rust/Cargo.toml
           node scripts/android-notices.mjs
           chmod +x android/gradlew
           ./android/gradlew -p android --no-daemon \
-            -PliraVersionName=${{ steps.version.outputs.version }}-preview \
-            -PliraVersionCode=${{ steps.version.outputs.code }} \
+            "-PliraVersionName=$LIRA_RELEASE_VERSION-preview" \
+            "-PliraVersionCode=$LIRA_ANDROID_VERSION_CODE" \
             -PliraAbis=arm64-v8a assembleDebug
           mkdir -p dist/android
           cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/Lira-Clean-Android-ARM64-preview.apk
           unzip -t dist/android/Lira-Clean-Android-ARM64-preview.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: android-preview-apk-${{ steps.version.outputs.version }}
+          name: android-preview-apk-${{ needs.prepare.outputs.version }}
           path: dist/android/Lira-Clean-Android-ARM64-preview.apk
           if-no-files-found: error
           retention-days: 7
 
   attach:
-    if: github.event_name == 'release' && github.event.release.prerelease == false
-    needs: [windows, android]
+    if: needs.prepare.outputs.tag != ''
+    needs: [prepare, windows, android]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-packages-${{ needs.prepare.outputs.tag }}
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: '*'
+          pattern: '{windows-installer,android-preview-apk}-${{ needs.prepare.outputs.version }}'
           path: dist
           merge-multiple: true
       - name: Verify packages and upload to release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          installer='dist/Lira-Clean-Nativo-Windows-x64-Setup.exe'
-          apk='dist/Lira-Clean-Android-ARM64-preview.apk'
+          cd dist
+          installer='Lira-Clean-Nativo-Windows-x64-Setup.exe'
+          apk='Lira-Clean-Android-ARM64-preview.apk'
           test -s "$installer"
           test -s "$apk"
           test "$(dd if="$installer" bs=1 count=2 2>/dev/null)" = 'MZ'
           unzip -t "$apk"
-          sha256sum "$installer" "$apk" > dist/SHA256SUMS.txt
-          gh release upload "$RELEASE_TAG" "$installer" "$apk" dist/SHA256SUMS.txt --repo "$GH_REPO" --clobber
+          sha256sum "$installer" "$apk" > SHA256SUMS.txt
+
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            gh release upload "$RELEASE_TAG" "$installer" "$apk" SHA256SUMS.txt --clobber
+            exit 0
+          fi
+
+          if status=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,targetCommitish \
+            --jq '[.isDraft, .isPrerelease, .targetCommitish] | @tsv'); then
+            IFS=$'\t' read -r draft prerelease target <<< "$status"
+            [[ "$prerelease" == true && "$target" == "$SOURCE_SHA" ]] || { echo 'Existing release has an unexpected type or target.' >&2; exit 1; }
+            if [[ "$draft" == false ]]; then
+              echo "Pre-release $RELEASE_TAG is already published."
+              exit 0
+            fi
+          else
+            gh release create "$RELEASE_TAG" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+              --title "Lira Clean - PR #$PR_NUMBER" \
+              --notes "Pacotes do merge de #$PR_NUMBER ($SOURCE_SHA). O APK é assinado com a chave de depuração do runner."
+          fi
+          gh release upload "$RELEASE_TAG" "$installer" "$apk" SHA256SUMS.txt --clobber
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
