@@ -14,7 +14,7 @@ use eframe::egui;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub const ENDPOINT: &str = "https://lira-signaling.onrender.com/updates/lira-clean/latest";
+pub const ENDPOINT: &str = "https://p01--lira--tj9yvq5j5cgs.code.run/updates/lira-clean/latest";
 pub const VERSION: &str = match option_env!("LIRA_RELEASE_VERSION") {
     Some(value) => value,
     None => env!("CARGO_PKG_VERSION"),
@@ -229,7 +229,7 @@ impl Updater {
                 self.release = release;
                 self.interval = Duration::from_secs(6 * 3600);
             } else {
-                // Render may be waking up, or the network may briefly be offline.
+                // The signaling service may be starting, or the network may briefly be offline.
                 self.interval = Duration::from_secs(if self.config.test_mode { 1 } else { 60 });
             }
             self.checked = Some(Instant::now());
@@ -323,7 +323,7 @@ mod tests {
             version: version.into(),
             release_url: format!("https://github.com/C1ean-dev/lira-clean/releases/tag/v{version}"),
             installer: Installer {
-                url: "https://lira-signaling.onrender.com/updates/lira-clean/assets/42".into(),
+                url: "https://p01--lira--tj9yvq5j5cgs.code.run/updates/lira-clean/assets/42".into(),
                 size: 10,
                 sha256: "a".repeat(64),
             },

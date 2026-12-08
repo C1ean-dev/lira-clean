@@ -93,7 +93,7 @@ configuração separada.
 
 ## Botão de atualização
 
-O Nativo e o aplicativo Android consultam as releases em segundo plano na abertura e a cada seis horas. Após falha de rede, tentam novamente em um minuto, inclusive quando a Render está iniciando. O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável, publicada e com versão maior que a instalada (ignorando `-preview` na versão local Android), contendo o pacote da plataforma com tamanho e SHA-256 válidos. Sem release nova, offline, em rascunhos ou prévias, o botão fica oculto.
+O Nativo e o aplicativo Android consultam as releases em segundo plano na abertura e a cada seis horas. Após falha de rede, tentam novamente em um minuto, inclusive quando o serviço de sinalização está iniciando. O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável, publicada e com versão maior que a instalada (ignorando `-preview` na versão local Android), contendo o pacote da plataforma com tamanho e SHA-256 válidos. Sem release nova, offline, em rascunhos ou prévias, o botão fica oculto.
 
 Ao clicar, baixa o pacote, confere tamanho, cabeçalho e SHA-256 no núcleo Rust e libera **Instalar atualização** somente após a verificação. No Windows, o botão abre o instalador com `/WAITPID` e fecha a janela atual; no Android, solicita `REQUEST_INSTALL_PACKAGES` quando necessário e abre o instalador do sistema via `ApkProvider` (`content://`).
 
@@ -104,4 +104,4 @@ Como o repositório é privado, os clientes não acessam sua API com um token. O
 
 O token fica no servidor: `GITHUB_RELEASES_TOKEN`, com fallback para `GITHUB_REPORT_TOKEN` ou `GITHUB_TOKEN`. Ele precisa de `Contents: read` em `C1ean-dev/lira-clean`. A credencial não é enviada ao cliente nem ao host de download para o qual o GitHub redireciona. O serviço guarda o resultado da consulta por um minuto.
 
-`services/native-updates.mjs` é a implementação do proxy; ela também deve ser publicada no serviço Render junto das duas rotas.
+`services/native-updates.mjs` é a implementação do proxy; ela também deve ser publicada no serviço de sinalização (code.run) junto das duas rotas.

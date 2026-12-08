@@ -1086,7 +1086,7 @@ impl Node {
                         if self.directory.config().sources.iter().any(|item|item.enabled && item.url==source) {
                             let count=document.nodes.len();
                             if self.directory.merge(document) { self.directory_sync.notify_one(); }
-                            self.diagnostic("p2p-catalog-sync",&format!("provider={}; received_nodes={count}; result={status}",if source==directory::DEFAULT_URL {"render"}else{"configured"}));
+                            self.diagnostic("p2p-catalog-sync",&format!("provider={}; received_nodes={count}; result={status}",if source==directory::DEFAULT_URL {"code-run"}else{"configured"}));
                             self.directory.result(source,status,count);
                             self.refresh_directory();
                         }

@@ -12,7 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const ENDPOINT: &str = "https://lira-signaling.onrender.com/report-issue/lira-clean";
+pub const ENDPOINT: &str = "https://p01--lira--tj9yvq5j5cgs.code.run/report-issue/lira-clean";
 const REPOSITORY: &str = "https://github.com/C1ean-dev/lira-clean/issues";
 const MAX_LOG: u64 = 512 * 1024;
 const MAX_ENTRIES: usize = 256;

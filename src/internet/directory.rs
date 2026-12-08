@@ -11,7 +11,13 @@ use std::{
     time::Duration,
 };
 
-pub const DEFAULT_URL: &str = "https://lira-signaling.onrender.com/p2p/catalog/v1";
+pub const DEFAULT_URL: &str = "https://p01--lira--tj9yvq5j5cgs.code.run/p2p/catalog/v1";
+/// Signaling host used before the move to code.run. Catalog sources saved in
+/// profiles (or announced by older clients) with exactly this host are
+/// rewritten to the current host, keeping path and enabled state; no other
+/// host is rewritten.
+const LEGACY_SIGNALING_HOST: &str = "lira-signaling.onrender.com";
+const SIGNALING_HOST: &str = "p01--lira--tj9yvq5j5cgs.code.run";
 pub const MAX_NODES: usize = 128;
 pub const MAX_SOURCES: usize = 8;
 const MAX_DOCUMENT: usize = 1024 * 1024;
@@ -55,7 +61,7 @@ pub(crate) fn public_host(host: &str) -> bool {
 }
 
 pub fn source_url(value: &str, local: bool) -> io::Result<String> {
-    let url = url::Url::parse(value.trim()).map_err(|_| invalid())?;
+    let mut url = url::Url::parse(value.trim()).map_err(|_| invalid())?;
     let loopback = match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -70,6 +76,10 @@ pub fn source_url(value: &str, local: bool) -> io::Result<String> {
             || (local && url.scheme() == "http" && loopback))
     {
         return Err(invalid());
+    }
+    if url.scheme() == "https" && url.host_str() == Some(LEGACY_SIGNALING_HOST) {
+        url.set_host(Some(SIGNALING_HOST)).map_err(|_| invalid())?;
+        url.set_port(None).map_err(|_| invalid())?;
     }
     Ok(url.to_string())
 }
@@ -783,6 +793,55 @@ mod tests {
         assert!(source_url("http://127.0.0.1:10000/catalog", false).is_err());
         assert!(source_url("http://127.0.0.1:10000/catalog", true).is_ok());
         assert_eq!(source_url(DEFAULT_URL, false).unwrap(), DEFAULT_URL);
+    }
+    #[test]
+    fn legacy_signaling_sources_are_rewritten_to_code_run_keeping_path_and_state() {
+        assert_eq!(
+            source_url(
+                &format!("https://{LEGACY_SIGNALING_HOST}/p2p/catalog/v1"),
+                false
+            )
+            .unwrap(),
+            DEFAULT_URL
+        );
+        assert_eq!(
+            source_url(
+                &format!("https://{LEGACY_SIGNALING_HOST}/custom/catalog"),
+                false
+            )
+            .unwrap(),
+            format!("https://{SIGNALING_HOST}/custom/catalog")
+        );
+        // Only the exact legacy host is rewritten, never lookalikes, and the
+        // usual validation still applies to legacy URLs.
+        let lookalike = format!("https://{LEGACY_SIGNALING_HOST}.evil.example.com/catalog");
+        assert_eq!(source_url(&lookalike, false).unwrap(), lookalike);
+        assert!(
+            source_url(
+                &format!("https://user:secret@{LEGACY_SIGNALING_HOST}/p2p/catalog/v1"),
+                false
+            )
+            .is_err()
+        );
+        // A profile saved before the migration keeps its enabled state and
+        // deduplicates against the current default.
+        let mut config = Config {
+            sources: vec![
+                Source {
+                    url: format!("https://{LEGACY_SIGNALING_HOST}/p2p/catalog/v1"),
+                    enabled: false,
+                },
+                Source {
+                    url: DEFAULT_URL.into(),
+                    enabled: true,
+                },
+            ],
+            offer_relay: true,
+        };
+        config.validate().unwrap();
+        assert_eq!(config.sources.len(), 1);
+        assert_eq!(config.sources[0].url, DEFAULT_URL);
+        assert!(!config.sources[0].enabled);
     }
     #[test]
     fn invite_metadata_is_cached_and_disabled_sources_stay_disabled() {

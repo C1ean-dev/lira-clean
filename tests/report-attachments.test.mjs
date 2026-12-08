@@ -15,7 +15,7 @@ function response() {
 }
 test('report images have a downloadable original and an inline GitHub image', async () => {
   const raw = files()
-  const links = buildAttachmentLinks('https://gist.github.com/lira/abcdef1234', raw, 'https://lira-signaling.onrender.com/report-issue/lira-clean/attachments')
+  const links = buildAttachmentLinks('https://gist.github.com/lira/abcdef1234', raw, 'https://p01--lira--tj9yvq5j5cgs.code.run/report-issue/lira-clean/attachments')
   assert.match(attachmentMarkdown(links), /!\[image\.png\]\(https:/)
   assert.match(attachmentMarkdown(links), /Baixar image\.png/)
   const handler = createReportAttachmentHandler({ fetch: async () => new Response(JSON.stringify({ description: 'Logs da Issue: native', files: Object.fromEntries(raw.map(file => [file.name, file])) })) })

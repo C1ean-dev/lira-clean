@@ -57,7 +57,7 @@ impl Panel {
                 ui.label(format!("Nós no catálogo local: {}",view.nodes.len()));
                 ui.label(if view.offering {"Relay público anunciado"} else if view.config.offer_relay {"Relay público aguardando acesso externo"} else {"Relay público desativado"});
             }
-            ui.label("A Render é uma fonte inicial. O cache local e os convites também ajudam a encontrar os participantes.");
+            ui.label("O serviço de sinalização (code.run) é uma fonte inicial. O cache local e os convites também ajudam a encontrar os participantes.");
             ui.small("A sincronização é automática quando o catálogo muda.");
             let mut remove=None;
             egui::ScrollArea::vertical().id_salt("catalog-sources").max_height(220.0).show(ui,|ui| {

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{now, routing::Settings};
 
-pub const CATALOG_URL: &str = "https://lira-signaling.onrender.com/p2p/bootstrap/v1";
+pub const CATALOG_URL: &str = "https://p01--lira--tj9yvq5j5cgs.code.run/p2p/bootstrap/v1";
 const MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]

@@ -28,7 +28,7 @@ Execute **npm run test:native-context** ou **testar-lira-nativo.bat -ContextOnly
 
 ### Enviar logs
 
-O botão **Enviar logs** fica no cabeçalho do chat e nas configurações do perfil. Informe o título e a descrição do problema, escolha os anexos e clique em **Enviar logs** no formulário. Esse clique prepara os diagnósticos e inicia o envio, sem etapa de revisão. A rota exclusiva **https://lira-signaling.onrender.com/report-issue/lira-clean** publica a issue em **C1ean-dev/lira-clean** e pode anexar os logs por Gist. O aplicativo mostra os links quando o serviço confirma o envio. Esse envio é independente do transporte P2P dos grupos.
+O botão **Enviar logs** fica no cabeçalho do chat e nas configurações do perfil. Informe o título e a descrição do problema, escolha os anexos e clique em **Enviar logs** no formulário. Esse clique prepara os diagnósticos e inicia o envio, sem etapa de revisão. A rota exclusiva **https://p01--lira--tj9yvq5j5cgs.code.run/report-issue/lira-clean** publica a issue em **C1ean-dev/lira-clean** e pode anexar os logs por Gist. O aplicativo mostra os links quando o serviço confirma o envio. Esse envio é independente do transporte P2P dos grupos.
 
 Os logs registram início e encerramento, falhas capturadas e mudanças no estado de conexão e mídia. Ficam em **logs/** dentro da pasta do perfil, com dois arquivos de aproximadamente 512 KiB cada. O relatório reúne até 256 eventos recentes e limita o log anexado a 128 KiB. O coletor não lê conversas, arquivos transferidos, convites nem o arquivo de identidade; também oculta credenciais, endereços e caminhos locais reconhecidos em mensagens de erro. Revise o relato, pois o texto informado por você será publicado.
 

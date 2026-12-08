@@ -41,7 +41,7 @@ async function json(response) {
 }
 
 export function createNativeUpdates({ env = process.env, fetch: fetcher = globalThis.fetch, now = Date.now,
-  baseUrl = 'https://lira-signaling.onrender.com/updates/lira-clean' } = {}) {
+  baseUrl = 'https://p01--lira--tj9yvq5j5cgs.code.run/updates/lira-clean' } = {}) {
   let cached
   let until = 0
   let pending
