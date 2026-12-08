@@ -22,6 +22,9 @@
 //! elegibilidade, glare, tom Opus, depacketização, estatísticas); o ciclo
 //! de vida das PeerConnections fica em [`super::transport`].
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -32,12 +35,22 @@ pub struct MediaConfig {
     /// Aceitar e iniciar chamadas de mídia mesh com pares elegíveis.
     pub enabled: bool,
     /// Enviar tom senoidal sintético (Hz) em vez de silêncio na voz.
+    /// Ignorado quando `voice_pcm` está presente: microfone real tem
+    /// prioridade e microfone desligado é silêncio/DTX, nunca tom.
     pub voice_tone_hz: Option<f32>,
+    /// Fonte externa de PCM do microfone (48 kHz mono `i16`). Quando
+    /// presente, a trilha de voz da chamada principal codifica esse PCM
+    /// em vez de tom/silêncio sintético.
+    pub voice_pcm: Option<VoicePcmSource>,
     /// Enviar tela sintética (ffmpeg externo gerando H264 Annex-B).
     pub screen_test: bool,
     /// Emitir `GuestEvent::MediaVideoFrame` com frames codificados
     /// recebidos (H264 Annex-B / VP8). Desligado por padrão (volume).
     pub emit_video_frames: bool,
+    /// Emitir `GuestEvent::MediaVoicePcm` com o PCM decodificado
+    /// (mono, blocos de até 20 ms) de cada trilha de áudio recebida.
+    /// Desligado por padrão (volume: ~50 eventos/s por par).
+    pub emit_voice_pcm: bool,
 }
 
 impl Default for MediaConfig {
@@ -45,9 +58,154 @@ impl Default for MediaConfig {
         Self {
             enabled: true,
             voice_tone_hz: None,
+            voice_pcm: None,
             screen_test: false,
             emit_video_frames: false,
+            emit_voice_pcm: false,
         }
+    }
+}
+
+impl MediaConfig {
+    /// `isMuted` honesto para `PLAYER_JOIN`/`PLAYER_UPDATE`: com fonte
+    /// PCM é o estado real do microfone; sem ela, tom ligado = desmutado
+    /// (comportamento histórico do headless/harness).
+    pub fn is_muted(&self) -> bool {
+        match &self.voice_pcm {
+            Some(source) => !source.microphone(),
+            None => self.voice_tone_hz.is_none(),
+        }
+    }
+}
+
+/// Teto da fila de PCM do microfone: 500 ms a 48 kHz. Excesso descarta
+/// as amostras mais antigas (tempo real: latência importa mais que
+/// continuidade) em vez de crescer sem limite.
+pub const MAX_VOICE_PCM_QUEUE_SAMPLES: usize = 48_000 / 2;
+
+struct VoicePcmInner {
+    queue: Mutex<VecDeque<i16>>,
+    microphone: AtomicBool,
+}
+
+/// Fonte compartilhada de PCM do microfone: quem captura (ex.: Android,
+/// blocos de 480 amostras a cada 10 ms) empurra com [`Self::push`] e o
+/// codificador de voz de cada chamada principal consome frames de
+/// 20 ms. Clonar compartilha a mesma fila/estado (é um `Arc`).
+///
+/// O microfone começa **desligado**: `push` com ele desligado descarta
+/// as amostras e o codificador emite silêncio/DTX.
+#[derive(Clone)]
+pub struct VoicePcmSource {
+    inner: Arc<VoicePcmInner>,
+}
+
+impl Default for VoicePcmSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for VoicePcmSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoicePcmSource")
+            .field("microphone", &self.microphone())
+            .field("queued_samples", &self.queued_samples())
+            .finish()
+    }
+}
+
+impl PartialEq for VoicePcmSource {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl VoicePcmSource {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(VoicePcmInner {
+                queue: Mutex::new(VecDeque::new()),
+                microphone: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn microphone(&self) -> bool {
+        self.inner.microphone.load(Ordering::Relaxed)
+    }
+
+    /// Liga/desliga o microfone. Desligar limpa a fila para nenhum
+    /// resto de áudio vazar depois do mute.
+    pub fn set_microphone(&self, enabled: bool) {
+        self.inner.microphone.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.clear();
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut queue) = self.inner.queue.lock() {
+            queue.clear();
+        }
+    }
+
+    pub fn queued_samples(&self) -> usize {
+        self.inner
+            .queue
+            .lock()
+            .map(|queue| queue.len())
+            .unwrap_or_default()
+    }
+
+    /// Empurra PCM 48 kHz mono. Devolve quantas amostras foram
+    /// aceitas (0 com o microfone desligado). Acima do teto, as
+    /// amostras mais antigas são descartadas.
+    pub fn push(&self, samples: &[i16]) -> usize {
+        if !self.microphone() || samples.is_empty() {
+            return 0;
+        }
+        let Ok(mut queue) = self.inner.queue.lock() else {
+            return 0;
+        };
+        // Reconfere sob a trava: um mute concorrente não deixa resto.
+        if !self.microphone() {
+            queue.clear();
+            return 0;
+        }
+        let accepted = samples.len().min(MAX_VOICE_PCM_QUEUE_SAMPLES);
+        let samples = &samples[samples.len() - accepted..];
+        let overflow = (queue.len() + accepted).saturating_sub(MAX_VOICE_PCM_QUEUE_SAMPLES);
+        if overflow > 0 {
+            let drain = overflow.min(queue.len());
+            queue.drain(..drain);
+        }
+        queue.extend(samples.iter().copied());
+        accepted
+    }
+
+    /// Retira até um frame de 20 ms para o codificador, completando
+    /// com silêncio o que faltar (jitter de captura não acumula
+    /// latência). Microfone desligado limpa a fila e devolve silêncio.
+    fn take_frame(&self) -> [i16; VOICE_FRAME_SAMPLES] {
+        let mut frame = [0_i16; VOICE_FRAME_SAMPLES];
+        if !self.microphone() {
+            self.clear();
+            return frame;
+        }
+        if let Ok(mut queue) = self.inner.queue.lock() {
+            if !self.microphone() {
+                queue.clear();
+                return frame;
+            }
+            let count = queue.len().min(VOICE_FRAME_SAMPLES);
+            for sample in &mut frame[..count] {
+                if let Some(value) = queue.pop_front() {
+                    *sample = value;
+                }
+            }
+        }
+        frame
     }
 }
 
@@ -432,30 +590,63 @@ pub fn lira_media_sdp(sdp: &str) -> String {
 pub const VOICE_FRAME_SAMPLES: usize = 960;
 pub const VOICE_FRAME_DURATION: Duration = Duration::from_millis(20);
 
-/// Codificador de voz: tom senoidal sintético ou silêncio, Opus VoIP
-/// 48 kbit/s mono (o SDP anuncia FEC/DTX como o Lira).
+/// Codificador de voz: PCM externo do microfone, tom senoidal
+/// sintético ou silêncio, Opus VoIP 48 kbit/s mono (o SDP anuncia
+/// FEC/DTX como o Lira; com PCM externo o encoder também usa
+/// FEC/DTX de verdade).
 pub struct VoiceEncoder {
     encoder: opus::Encoder,
     tone_hz: Option<f32>,
     phase: f64,
+    pcm: Option<VoicePcmSource>,
 }
 
 impl VoiceEncoder {
     pub fn new(tone_hz: Option<f32>) -> Result<Self, String> {
+        Self::with_pcm(tone_hz, None)
+    }
+
+    /// Com `pcm`, o tom é ignorado: microfone ligado codifica o PCM
+    /// da fila e desligado codifica silêncio/DTX.
+    pub fn with_pcm(tone_hz: Option<f32>, pcm: Option<VoicePcmSource>) -> Result<Self, String> {
         let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)
             .map_err(|error| error.to_string())?;
         encoder
             .set_bitrate(opus::Bitrate::Bits(48_000))
             .map_err(|error| error.to_string())?;
+        if pcm.is_some() {
+            // Mesmos parâmetros que o SDP anuncia (opusVoiceSdp.ts).
+            let _ = encoder.set_inband_fec(true);
+            let _ = encoder.set_packet_loss_perc(10);
+            let _ = encoder.set_dtx(true);
+        }
         Ok(Self {
             encoder,
             tone_hz,
             phase: 0.0,
+            pcm,
         })
+    }
+
+    /// Codifica exatamente um frame de 20 ms (960 amostras mono).
+    pub fn encode_pcm(&mut self, samples: &[i16]) -> Result<Vec<u8>, String> {
+        if samples.len() != VOICE_FRAME_SAMPLES {
+            return Err(format!(
+                "frame de voz precisa de {VOICE_FRAME_SAMPLES} amostras, veio {}",
+                samples.len()
+            ));
+        }
+        self.encoder
+            .encode_vec(samples, 1275)
+            .map_err(|error| error.to_string())
     }
 
     /// Próximo frame Opus de 20 ms.
     pub fn next_frame(&mut self) -> Result<Vec<u8>, String> {
+        if let Some(source) = &self.pcm {
+            let pcm = source.take_frame();
+            return self.encode_pcm(&pcm);
+        }
         let mut pcm = [0_i16; VOICE_FRAME_SAMPLES];
         if let Some(hz) = self.tone_hz {
             let step = 2.0 * std::f64::consts::PI * f64::from(hz) / 48_000.0;
@@ -467,9 +658,7 @@ impl VoiceEncoder {
                 }
             }
         }
-        self.encoder
-            .encode_vec(&pcm, 1275)
-            .map_err(|error| error.to_string())
+        self.encode_pcm(&pcm)
     }
 }
 
@@ -516,6 +705,45 @@ impl VoiceDecoder {
         }
         Some(((sum_squares / count as f64).sqrt(), peak))
     }
+
+    /// Decodifica um pacote para PCM mono 48 kHz (downmix L/R quando o
+    /// pacote é estéreo). Um pacote de 20 ms devolve 960 amostras;
+    /// pacotes de 10/40/60 ms devolvem o tamanho correspondente (teto
+    /// de 120 ms do Opus = 5760 amostras). `None` se não decodifica.
+    /// Não chamar junto com [`Self::decode_energy`] no mesmo pacote:
+    /// o decoder é stateful e cada pacote só pode ser decodificado
+    /// uma vez — derive a energia do PCM com [`pcm_energy`].
+    pub fn decode_pcm(&mut self, packet: &[u8]) -> Option<Vec<i16>> {
+        if packet.is_empty() || packet.len() > 4096 {
+            return None;
+        }
+        let samples = self
+            .decoder
+            .as_mut()?
+            .decode(packet, &mut self.buffer, false)
+            .ok()?;
+        let count = samples.min(self.buffer.len() / 2);
+        let mut mono = Vec::with_capacity(count);
+        for pair in self.buffer[..count * 2].chunks_exact(2) {
+            mono.push(((i32::from(pair[0]) + i32::from(pair[1])) / 2) as i16);
+        }
+        Some(mono)
+    }
+}
+
+/// `(rms, pico)` normalizados 0..=1 de um bloco PCM mono.
+pub fn pcm_energy(samples: &[i16]) -> (f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sum_squares = 0.0_f64;
+    let mut peak = 0.0_f64;
+    for sample in samples {
+        let value = f64::from(*sample) / f64::from(i16::MAX);
+        sum_squares += value * value;
+        peak = peak.max(value.abs());
+    }
+    ((sum_squares / samples.len() as f64).sqrt(), peak)
 }
 
 // ------------------------------------------------- depacketização vídeo
@@ -820,6 +1048,115 @@ mod tests {
             energy = decoder.decode_energy(&frame).unwrap();
         }
         assert!(energy.0 < 0.01, "RMS do silêncio: {}", energy.0);
+    }
+
+    #[test]
+    fn pcm_source_mute_discards_and_queue_is_capped() {
+        let source = VoicePcmSource::new();
+        assert!(!source.microphone());
+        // Desligado: nada entra.
+        assert_eq!(source.push(&[1000; 480]), 0);
+        assert_eq!(source.queued_samples(), 0);
+
+        source.set_microphone(true);
+        assert_eq!(source.push(&[1000; 480]), 480);
+        assert_eq!(source.push(&[]), 0);
+        // Teto de 500 ms: excesso descarta o mais antigo.
+        let big = vec![7_i16; MAX_VOICE_PCM_QUEUE_SAMPLES + 960];
+        assert_eq!(source.push(&big), MAX_VOICE_PCM_QUEUE_SAMPLES);
+        assert_eq!(source.queued_samples(), MAX_VOICE_PCM_QUEUE_SAMPLES);
+        let frame = source.take_frame();
+        assert!(frame.iter().all(|sample| *sample == 7));
+
+        // Mute limpa a fila e volta a descartar.
+        source.set_microphone(false);
+        assert_eq!(source.queued_samples(), 0);
+        assert_eq!(source.push(&[1000; 480]), 0);
+        assert!(source.take_frame().iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn pcm_encoder_roundtrips_through_opus_and_mute_is_silence_not_tone() {
+        let source = VoicePcmSource::new();
+        // Tom configurado junto: com fonte PCM ele nunca pode vazar.
+        let mut encoder = VoiceEncoder::with_pcm(Some(440.0), Some(source.clone())).unwrap();
+        let mut decoder = VoiceDecoder::new();
+
+        // Microfone desligado (padrão): silêncio/DTX, não tom.
+        let mut energy = (1.0, 1.0);
+        for _ in 0..10 {
+            let frame = encoder.next_frame().unwrap();
+            energy = pcm_energy(&decoder.decode_pcm(&frame).unwrap());
+        }
+        assert!(energy.0 < 0.01, "RMS do mute: {}", energy.0);
+
+        // Microfone ligado: PCM real (senoide 220 Hz) atravessa o Opus.
+        source.set_microphone(true);
+        let mut phase = 0.0_f64;
+        let mut pcm = Vec::new();
+        for _ in 0..10 {
+            for _ in 0..VOICE_FRAME_SAMPLES {
+                pcm.push((phase.sin() * 0.5 * f64::from(i16::MAX)) as i16);
+                phase += 2.0 * std::f64::consts::PI * 220.0 / 48_000.0;
+            }
+            assert_eq!(
+                source.push(&pcm[pcm.len() - VOICE_FRAME_SAMPLES..]),
+                VOICE_FRAME_SAMPLES
+            );
+            let frame = encoder.next_frame().unwrap();
+            assert!(!frame.is_empty());
+            let decoded = decoder.decode_pcm(&frame).unwrap();
+            assert_eq!(decoded.len(), VOICE_FRAME_SAMPLES);
+            energy = pcm_energy(&decoded);
+        }
+        assert!(energy.0 > 0.1, "RMS do PCM real: {}", energy.0);
+        assert!(energy.1 > 0.2);
+
+        // Fila vazia com microfone ligado: silêncio (sem tom, sem travar).
+        let frame = encoder.next_frame().unwrap();
+        assert_eq!(
+            decoder.decode_pcm(&frame).unwrap().len(),
+            VOICE_FRAME_SAMPLES
+        );
+    }
+
+    #[test]
+    fn voice_codec_rejects_out_of_bounds_frames_and_packets() {
+        let mut encoder = VoiceEncoder::new(None).unwrap();
+        assert!(encoder.encode_pcm(&[]).is_err());
+        assert!(encoder.encode_pcm(&[0; 480]).is_err());
+        assert!(
+            encoder
+                .encode_pcm(&vec![0; VOICE_FRAME_SAMPLES + 1])
+                .is_err()
+        );
+        assert!(encoder.encode_pcm(&[0; VOICE_FRAME_SAMPLES]).is_ok());
+
+        let mut decoder = VoiceDecoder::new();
+        assert!(decoder.decode_pcm(&[]).is_none());
+        assert!(decoder.decode_pcm(&vec![0_u8; 4097]).is_none());
+        assert!(decoder.decode_pcm(&[0xff; 8]).is_none());
+        assert_eq!(pcm_energy(&[]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn media_config_is_muted_reflects_real_microphone() {
+        let tone = MediaConfig {
+            voice_tone_hz: Some(440.0),
+            ..Default::default()
+        };
+        assert!(!tone.is_muted());
+        assert!(MediaConfig::default().is_muted());
+
+        let source = VoicePcmSource::new();
+        let config = MediaConfig {
+            voice_tone_hz: Some(440.0),
+            voice_pcm: Some(source.clone()),
+            ..Default::default()
+        };
+        assert!(config.is_muted(), "mic desligado vence o tom");
+        source.set_microphone(true);
+        assert!(!config.is_muted());
     }
 
     #[test]

@@ -47,18 +47,18 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use super::media::{
     AnnexBAccessUnits, VideoFrameAssembler, VoiceDecoder, VoiceEncoder, call_eligible,
     drop_incoming_for_glare, embedded_signal, lira_media_sdp, media_answer_signal,
-    media_candidate_signal, media_offer_signal, parse_embedded_signal,
+    media_candidate_signal, media_offer_signal, parse_embedded_signal, pcm_energy,
 };
 use super::{
     CompatError, GroupEnvelope, HandshakePayload, IceServer, Identity, PairwiseRatchets,
     ParsedInvite, PeerSignal, SIGNALING_HOST, SenderKeyDistribution, SenderKeys, SessionManager,
     TURN_CREDENTIALS_URL, TURN_METERED_URL, build_candidate_signal, build_group_chat_payload,
-    build_heartbeat_signal, build_leave_signal, build_offer_signal, build_player_join_at,
+    build_heartbeat_signal, build_leave_signal, build_offer_signal, build_player_join_at_muted,
     default_stun_servers, dtls_fingerprint_from_sdp, fingerprint_of_public_key_b64, guest_peer_id,
     network_message, parse_peer_signal, parse_turn_response, random_uuid_v4, validate_chat_message,
 };
 
-pub use super::media::{EncodedVideoFrame, MediaConfig, MediaStats, VideoCodec};
+pub use super::media::{EncodedVideoFrame, MediaConfig, MediaStats, VideoCodec, VoicePcmSource};
 
 /// Teto do serializer JSON do PeerJS (chunkedMTU); acima disso o host
 /// recusa a mensagem.
@@ -148,6 +148,15 @@ pub enum GuestEvent {
         kind: String,
         reason: String,
     },
+    /// PCM de voz recebido e decodificado (só com
+    /// `MediaConfig::emit_voice_pcm`): mono 48 kHz, blocos de até
+    /// 960 amostras (20 ms; o resto de um pacote maior vem no bloco
+    /// seguinte). Tempo real: se o consumidor atrasar, blocos são
+    /// descartados em vez de bloquear a recepção.
+    MediaVoicePcm {
+        peer_id: String,
+        samples: Vec<i16>,
+    },
     System(String),
     Closed(String),
 }
@@ -177,18 +186,24 @@ enum Command {
     },
     SendScreenFrame(EncodedVideoFrame),
     SetScreenSharing(bool),
+    SetMicrophone(bool),
     Close,
 }
 
-pub struct GuestClient {
+/// Parte clonável do cliente convidado (comandos + microfone), para
+/// quem consome os eventos numa task e comanda de outra (ex.: a UI
+/// Android). Obtida com [`GuestClient::handle`] ou
+/// [`GuestClient::into_handle_and_events`].
+#[derive(Clone)]
+pub struct GuestHandle {
     peer_id: String,
     host_peer_id: String,
     room: String,
-    events: mpsc::Receiver<GuestEvent>,
     commands: mpsc::Sender<Command>,
+    voice_pcm: Option<VoicePcmSource>,
 }
 
-impl GuestClient {
+impl GuestHandle {
     pub fn peer_id(&self) -> &str {
         &self.peer_id
     }
@@ -199,10 +214,6 @@ impl GuestClient {
 
     pub fn room(&self) -> &str {
         &self.room
-    }
-
-    pub fn events(&mut self) -> &mut mpsc::Receiver<GuestEvent> {
-        &mut self.events
     }
 
     pub async fn send_group_chat(&self, channel_id: &str, content: &str) -> Result<()> {
@@ -240,8 +251,109 @@ impl GuestClient {
             .map_err(|_| TransportError("cliente encerrado".to_string()))
     }
 
-    pub async fn close(self) {
+    /// Estado real do microfone (sempre `false` sem fonte PCM).
+    pub fn microphone(&self) -> bool {
+        self.voice_pcm
+            .as_ref()
+            .is_some_and(|source| source.microphone())
+    }
+
+    /// Liga/desliga o microfone real: o efeito no áudio é imediato
+    /// (fila limpa no mute) e o `isMuted` é republicado via
+    /// `PLAYER_UPDATE`. Sem fonte PCM configurada é erro.
+    pub async fn set_microphone(&self, enabled: bool) -> Result<()> {
+        let Some(source) = &self.voice_pcm else {
+            return terr("microfone real não configurado neste cliente");
+        };
+        source.set_microphone(enabled);
+        self.commands
+            .send(Command::SetMicrophone(enabled))
+            .await
+            .map_err(|_| TransportError("cliente encerrado".to_string()))
+    }
+
+    /// Empurra PCM do microfone (48 kHz mono `i16`, qualquer tamanho
+    /// de bloco; o Android manda 480 amostras a cada 10 ms) para a
+    /// fila que o codificador de voz consome em frames de 20 ms.
+    /// Devolve as amostras aceitas (0 com o microfone desligado).
+    /// Síncrono e sem bloqueio, para caber no callback de captura.
+    pub fn send_voice_pcm(&self, samples: &[i16]) -> Result<usize> {
+        let Some(source) = &self.voice_pcm else {
+            return terr("microfone real não configurado neste cliente");
+        };
+        Ok(source.push(samples))
+    }
+
+    pub async fn close(&self) {
         let _ = self.commands.send(Command::Close).await;
+    }
+
+    /// Fecha sem esperar (ex.: `Drop`): enfileira o encerramento se
+    /// houver espaço no canal de comandos.
+    pub fn close_now(&self) {
+        let _ = self.commands.try_send(Command::Close);
+    }
+}
+
+pub struct GuestClient {
+    handle: GuestHandle,
+    events: mpsc::Receiver<GuestEvent>,
+}
+
+impl GuestClient {
+    pub fn peer_id(&self) -> &str {
+        self.handle.peer_id()
+    }
+
+    pub fn host_peer_id(&self) -> &str {
+        self.handle.host_peer_id()
+    }
+
+    pub fn room(&self) -> &str {
+        self.handle.room()
+    }
+
+    pub fn events(&mut self) -> &mut mpsc::Receiver<GuestEvent> {
+        &mut self.events
+    }
+
+    /// Handle clonável para comandar de outra task/thread.
+    pub fn handle(&self) -> GuestHandle {
+        self.handle.clone()
+    }
+
+    /// Separa comandos de eventos (consumir eventos numa task e
+    /// comandar de outra, sem `&mut` compartilhado).
+    pub fn into_handle_and_events(self) -> (GuestHandle, mpsc::Receiver<GuestEvent>) {
+        (self.handle, self.events)
+    }
+
+    pub async fn send_group_chat(&self, channel_id: &str, content: &str) -> Result<()> {
+        self.handle.send_group_chat(channel_id, content).await
+    }
+
+    pub async fn send_screen_frame(&self, frame: EncodedVideoFrame) -> Result<()> {
+        self.handle.send_screen_frame(frame).await
+    }
+
+    pub async fn set_screen_sharing(&self, sharing: bool) -> Result<()> {
+        self.handle.set_screen_sharing(sharing).await
+    }
+
+    pub fn microphone(&self) -> bool {
+        self.handle.microphone()
+    }
+
+    pub async fn set_microphone(&self, enabled: bool) -> Result<()> {
+        self.handle.set_microphone(enabled).await
+    }
+
+    pub fn send_voice_pcm(&self, samples: &[i16]) -> Result<usize> {
+        self.handle.send_voice_pcm(samples)
+    }
+
+    pub async fn close(self) {
+        self.handle.close().await;
     }
 }
 
@@ -679,6 +791,7 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
         }
     }
 
+    let voice_pcm = config.media.voice_pcm.clone();
     let (events_tx, events_rx) = mpsc::channel::<GuestEvent>(256);
     let (commands_tx, commands_rx) = mpsc::channel::<Command>(32);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
@@ -719,11 +832,14 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
     ));
     match tokio::time::timeout(Duration::from_secs(20), ready_rx).await {
         Ok(Ok(Ok(()))) => Ok(GuestClient {
-            peer_id,
-            host_peer_id: invite.host_peer_id.clone(),
-            room: invite.room.clone(),
+            handle: GuestHandle {
+                peer_id,
+                host_peer_id: invite.host_peer_id.clone(),
+                room: invite.room.clone(),
+                commands: commands_tx,
+                voice_pcm,
+            },
             events: events_rx,
-            commands: commands_tx,
         }),
         Ok(Ok(Err(error))) => Err(error),
         _ => terr("timeout no handshake E2EE com o host"),
@@ -891,9 +1007,10 @@ async fn send_media_signal_route(
 fn spawn_audio_sender(
     track: Arc<TrackLocalStaticSample>,
     tone_hz: Option<f32>,
+    voice_pcm: Option<VoicePcmSource>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let Ok(mut encoder) = VoiceEncoder::new(tone_hz) else {
+        let Ok(mut encoder) = VoiceEncoder::with_pcm(tone_hz, voice_pcm) else {
             return;
         };
         let mut interval = tokio::time::interval(super::media::VOICE_FRAME_DURATION);
@@ -1020,6 +1137,7 @@ fn spawn_media_receiver(
     peer_id: String,
     events: mpsc::Sender<GuestEvent>,
     emit_video_frames: bool,
+    emit_voice_pcm: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let codec = track.codec().capability.mime_type.clone();
@@ -1054,7 +1172,25 @@ fn spawn_media_receiver(
             stats.packets += 1;
             stats.bytes += packet.payload.len() as u64;
             if kind == "audio" {
-                if let Some((rms, peak)) = decoder.decode_energy(&packet.payload) {
+                // Um pacote só decodifica uma vez (decoder stateful):
+                // com PCM ligado a energia sai do PCM decodificado.
+                let decoded = if emit_voice_pcm {
+                    decoder.decode_pcm(&packet.payload).map(|pcm| {
+                        let energy = pcm_energy(&pcm);
+                        for chunk in pcm.chunks(super::media::VOICE_FRAME_SAMPLES) {
+                            // Tempo real: consumidor atrasado perde o
+                            // bloco em vez de travar a recepção/stats.
+                            let _ = events.try_send(GuestEvent::MediaVoicePcm {
+                                peer_id: peer_id.clone(),
+                                samples: chunk.to_vec(),
+                            });
+                        }
+                        energy
+                    })
+                } else {
+                    decoder.decode_energy(&packet.payload)
+                };
+                if let Some((rms, peak)) = decoded {
                     energy_sum_squares += rms * rms;
                     energy_packets += 1;
                     stats.audio_rms = (energy_sum_squares / energy_packets as f64).sqrt();
@@ -1182,7 +1318,7 @@ impl GuestState {
         if peer_id == self.host_peer_id() && !self.joined {
             let fingerprint = session.remote_fingerprint.clone();
             let sas_code = session.sas_code.clone();
-            let join = build_player_join_at(
+            let join = build_player_join_at_muted(
                 &self.peer_id,
                 &self.config.game_id,
                 &self.config.name,
@@ -1190,6 +1326,7 @@ impl GuestState {
                 now_ms(),
                 self.local_position.x,
                 self.local_position.y,
+                self.config.media.is_muted(),
             );
             match join {
                 Ok(join) => match self.send_dc(&join).await {
@@ -1905,6 +2042,7 @@ impl GuestState {
             let events = self.events.clone();
             let peer_id = peer_id.to_string();
             let emit_video_frames = self.config.media.emit_video_frames;
+            let emit_voice_pcm = self.config.media.emit_voice_pcm;
             pc.on_track(Box::new(move |track, _receiver, _transceiver| {
                 let codec = track.codec().capability.mime_type.to_ascii_lowercase();
                 // RTX/RED/ULPFEC não são mídia exibível; drena sem stats.
@@ -1912,7 +2050,13 @@ impl GuestState {
                     && !codec.ends_with("/red")
                     && !codec.ends_with("/ulpfec")
                 {
-                    spawn_media_receiver(track, peer_id.clone(), events.clone(), emit_video_frames);
+                    spawn_media_receiver(
+                        track,
+                        peer_id.clone(),
+                        events.clone(),
+                        emit_video_frames,
+                        emit_voice_pcm,
+                    );
                 }
                 Box::pin(async {})
             }));
@@ -1955,14 +2099,19 @@ impl GuestState {
         }
 
         let mut tasks = Vec::new();
-        // Voz: tom sintético na chamada principal; silêncio no resto
-        // (mutado como o Lira, mas com RTP fluindo para readiness).
-        let tone = if kind == "main" {
-            self.config.media.voice_tone_hz
+        // Voz: microfone real (PCM) ou tom sintético na chamada
+        // principal; silêncio no resto (mutado como o Lira, mas com
+        // RTP fluindo para readiness). A auxiliar live-voice nunca
+        // carrega o microfone.
+        let (tone, voice_pcm) = if kind == "main" {
+            (
+                self.config.media.voice_tone_hz,
+                self.config.media.voice_pcm.clone(),
+            )
         } else {
-            None
+            (None, None)
         };
-        tasks.push(spawn_audio_sender(audio_track, tone));
+        tasks.push(spawn_audio_sender(audio_track, tone, voice_pcm));
         if kind == "main" && self.config.media.screen_test {
             if let Some(track) = &video_track {
                 tasks.push(spawn_screen_test_sender(track.clone(), self.events.clone()));
@@ -2276,7 +2425,7 @@ impl GuestState {
         self.media_announced = true;
         let player = serde_json::json!({
             "id": self.peer_id,
-            "isMuted": self.config.media.voice_tone_hz.is_none(),
+            "isMuted": self.config.media.is_muted(),
             "isCameraOff": !self.config.media.screen_test,
             "isScreenSharing": self.config.media.screen_test,
         });
@@ -2425,6 +2574,21 @@ impl GuestState {
                                 "PLAYER_UPDATE", &self.peer_id,
                                 serde_json::json!({ "player": player }), now_ms(),
                             )).await;
+                        }
+                        Command::SetMicrophone(enabled) => {
+                            if let Some(source) = &self.config.media.voice_pcm {
+                                source.set_microphone(enabled);
+                            }
+                            if self.joined {
+                                let player = serde_json::json!({
+                                    "id": self.peer_id,
+                                    "isMuted": !enabled,
+                                });
+                                let _ = self.send_dc(&network_message(
+                                    "PLAYER_UPDATE", &self.peer_id,
+                                    serde_json::json!({ "player": player }), now_ms(),
+                                )).await;
+                            }
                         }
                         Command::Close => break,
                     }
@@ -2661,8 +2825,10 @@ mod tests {
             media: MediaConfig {
                 enabled: true,
                 voice_tone_hz: Some(440.0),
+                voice_pcm: None,
                 screen_test: true,
                 emit_video_frames: true,
+                emit_voice_pcm: false,
             },
         }));
 
@@ -2908,6 +3074,7 @@ mod tests {
                                                 src.clone(),
                                                 events.clone(),
                                                 false,
+                                                false,
                                             );
                                             Box::pin(async {})
                                         }));
@@ -2963,7 +3130,7 @@ mod tests {
                                     let answer_sdp = lira_media_sdp(&answer.sdp);
                                     media_pc.set_local_description(answer).await.unwrap();
                                     host_media_tasks
-                                        .push(spawn_audio_sender(audio_track, Some(660.0)));
+                                        .push(spawn_audio_sender(audio_track, Some(660.0), None));
                                     host_media_tasks.push(spawn_screen_test_sender(
                                         video_track,
                                         host_media_events_tx.clone(),

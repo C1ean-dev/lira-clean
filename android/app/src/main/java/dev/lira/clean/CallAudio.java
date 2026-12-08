@@ -96,7 +96,10 @@ final class CallAudio {
     }
     private void fail(String message) {
         failure = message; running = false;
-        try { NativeCore.request(new JSONObject().put("action", "end_call").put("group", group).toString()); } catch (Exception ignored) {}
+        // group == null: sala do Lira normal (compat), sem chamada Clean.
+        try { NativeCore.request(group == null
+                ? new JSONObject().put("action", "compat_microphone").put("enabled", false).toString()
+                : new JSONObject().put("action", "end_call").put("group", group).toString()); } catch (Exception ignored) {}
         // Avoid joining this audio thread; stop releases devices from a helper.
         new Thread(CallAudio::stop, "Lira audio cleanup").start();
     }
