@@ -1280,13 +1280,14 @@ impl App {
     }
 
     fn compat_sidebar(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        let (channels, roster, connecting, error) = {
+        let (channels, roster, connecting, error, sas) = {
             let state = self.compat.state();
             (
                 state.channels.clone(),
                 state.roster.clone(),
                 state.connecting,
                 state.error.clone(),
+                state.sas_code.clone(),
             )
         };
         if self.compat_channel.is_empty()
@@ -1336,6 +1337,31 @@ impl App {
         if let Some(error) = error {
             ui.colored_label(style::ERROR, error);
         }
+        // Segurança da sala, discreta na barra lateral (não na faixa
+        // de controles): host verificado/SAS e o aviso de mídia sem
+        // E2EE seguem sempre visíveis enquanto a sala está aberta.
+        ui.add_space(6.0);
+        theme.rule(ui);
+        if let Some(sas) = &sas {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Host verificado · SAS {sas}"))
+                        .small()
+                        .color(theme.muted),
+                )
+                .wrap(),
+            );
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Chat cifrado de ponta a ponta; voz/tela sem E2EE (sem SFrame), só WebRTC.",
+                )
+                .small()
+                .color(theme.muted),
+            )
+            .wrap(),
+        );
     }
 
     /// Tiles de participantes da sala do Lira (roster + você), na ordem
@@ -1607,30 +1633,16 @@ impl App {
     }
 
     fn compat_center(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        let (
-            channels,
-            roster,
-            messages,
-            connecting,
-            active,
-            error,
-            screen_peer,
-            screen_codec,
-            voice_levels,
-            sas,
-        ) = {
+        let (channels, roster, messages, active, screen_peer, screen_codec, voice_levels) = {
             let state = self.compat.state();
             (
                 state.channels.clone(),
                 state.roster.clone(),
                 state.messages.clone(),
-                state.connecting,
                 state.active,
-                state.error.clone(),
                 state.screen_peer.clone(),
                 state.screen_codec.clone(),
                 state.voice_levels.clone(),
-                state.sas_code.clone(),
             )
         };
         if self.compat_channel.is_empty()
@@ -1672,131 +1684,18 @@ impl App {
                             .truncate(),
                         );
                         ui.label(
-                            RichText::new("Sala do Lira normal")
-                                .small()
-                                .color(theme.muted),
+                            RichText::new(if active {
+                                format!("Sala do Lira normal · {} participantes", roster.len() + 1)
+                            } else {
+                                "Sala do Lira normal".to_owned()
+                            })
+                            .small()
+                            .color(theme.muted),
                         );
                     });
                 });
             });
         theme.rule(ui);
-        // Controles da sala embaixo do palco, como numa chamada:
-        // status/host verificado, microfone, tela, sair e o aviso
-        // de mídia sem E2EE sempre alcançáveis.
-        egui::Panel::bottom("lira_call_controls")
-            .show_separator_line(false)
-            .frame(style::panel(style::CHAT, 20, 8))
-            .show_inside(ui, |ui| {
-                theme.rule(ui);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(if connecting {
-                        "Conectando à sala do Lira…".to_owned()
-                    } else if active {
-                        format!("Na sala do Lira · {} participantes", roster.len() + 1)
-                    } else {
-                        "Fora da sala do Lira".to_owned()
-                    });
-                    if let Some(sas) = &sas {
-                        ui.small(format!("Host verificado · SAS {sas}"));
-                    }
-                    ui.small(if self.compat_mic.is_some() {
-                        "Microfone ativo"
-                    } else {
-                        "Microfone silenciado"
-                    });
-                    for (peer_id, (rms, at)) in &voice_levels {
-                        if *rms > 0.02 && at.elapsed() < Duration::from_secs(2) {
-                            let name = roster
-                                .iter()
-                                .find(|player| &player.id == peer_id)
-                                .map(|player| player.name.as_str())
-                                .unwrap_or("Participante");
-                            ui.small(format!("Voz de {name} recebida"));
-                        }
-                    }
-                });
-                // Barra de chamada: ícones circulares compactos e
-                // centralizados, como numa chamada moderna. O texto
-                // vive no tooltip/rótulo acessível de cada botão.
-                ui.horizontal(|ui| {
-                    let mic_on = self.compat_mic.is_some();
-                    let mic_label = if mic_on {
-                        "Desativar microfone"
-                    } else {
-                        "Ativar microfone"
-                    };
-                    let buttons = 4.0;
-                    let bar_width = buttons * 40.0 + (buttons - 1.0) * 12.0;
-                    ui.add_space(((ui.available_width() - bar_width) / 2.0).max(0.0));
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    if ui
-                        .add_enabled_ui(active, |ui| {
-                            Icon::Microphone(!mic_on).call_button(
-                                ui,
-                                mic_label,
-                                theme,
-                                mic_on,
-                                !mic_on,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        if mic_on {
-                            self.stop_compat_mic();
-                        } else {
-                            self.start_compat_mic();
-                        }
-                    }
-                    if self.compat_sharing {
-                        if Icon::Screen(true)
-                            .call_button(ui, "Parar compartilhamento", theme, true, false)
-                            .clicked()
-                        {
-                            self.stop_share();
-                        }
-                    } else if ui
-                        .add_enabled_ui(active, |ui| {
-                            Icon::Screen(false).call_button(
-                                ui,
-                                "Compartilhar tela",
-                                theme,
-                                false,
-                                false,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.sources();
-                        self.compat_picker = true;
-                        self.show_share = true;
-                    }
-                    if Icon::Chat
-                        .call_button(ui, "Chat", theme, self.compat_chat_open, false)
-                        .clicked()
-                    {
-                        self.compat_chat_open = !self.compat_chat_open;
-                    }
-                    if Icon::Leave
-                        .call_button(ui, "Sair da sala", theme, false, true)
-                        .clicked()
-                    {
-                        self.leave_compat();
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.small(
-                        RichText::new(
-                            "Chat cifrado de ponta a ponta; voz/tela sem E2EE (sem SFrame), só WebRTC.",
-                        )
-                        .color(theme.muted),
-                    );
-                });
-                if let Some(error) = &error {
-                    ui.colored_label(style::ERROR, error);
-                }
-            });
         // Chat recolhível ao lado do palco: aberto, encolhe o palco;
         // fechado, a tela compartilhada fica com quase tudo.
         if self.compat_chat_open {
@@ -1854,6 +1753,7 @@ impl App {
                         });
                 });
         }
+        let stage_rect = ui.available_rect_before_wrap();
         self.compat_stage(
             ui,
             theme,
@@ -1862,6 +1762,92 @@ impl App {
             screen_peer.as_deref(),
             screen_codec.as_deref(),
         );
+        self.compat_call_pill(ui, theme, active, stage_rect);
+    }
+
+    /// Controles da chamada numa pílula flutuante compacta, só do
+    /// tamanho dos 4 ícones, centralizada e sobreposta à parte
+    /// inferior do palco — sem faixa de largura total nem textos em
+    /// volta. O texto de cada ação vive no tooltip/rótulo acessível;
+    /// status, SAS e o aviso sem E2EE ficam no cabeçalho/barra
+    /// lateral.
+    fn compat_call_pill(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        active: bool,
+        stage_rect: egui::Rect,
+    ) {
+        // 4 botões de 40px + 3 espaços de 12px + margem interna.
+        let pill_size = egui::vec2(4.0 * 40.0 + 3.0 * 12.0 + 20.0, 40.0 + 16.0);
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                stage_rect.center().x - pill_size.x / 2.0,
+                stage_rect.bottom() - pill_size.y - 14.0,
+            ),
+            pill_size,
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pill_rect));
+        style::call_pill(theme).show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.horizontal(|ui| {
+                let mic_on = self.compat_mic.is_some();
+                let mic_label = if mic_on {
+                    "Desativar microfone"
+                } else {
+                    "Ativar microfone"
+                };
+                if ui
+                    .add_enabled_ui(active, |ui| {
+                        Icon::Microphone(!mic_on).call_button(ui, mic_label, theme, mic_on, !mic_on)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    if mic_on {
+                        self.stop_compat_mic();
+                    } else {
+                        self.start_compat_mic();
+                    }
+                }
+                if self.compat_sharing {
+                    if Icon::Screen(true)
+                        .call_button(ui, "Parar compartilhamento", theme, true, false)
+                        .clicked()
+                    {
+                        self.stop_share();
+                    }
+                } else if ui
+                    .add_enabled_ui(active, |ui| {
+                        Icon::Screen(false).call_button(
+                            ui,
+                            "Compartilhar tela",
+                            theme,
+                            false,
+                            false,
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.sources();
+                    self.compat_picker = true;
+                    self.show_share = true;
+                }
+                if Icon::Chat
+                    .call_button(ui, "Chat", theme, self.compat_chat_open, false)
+                    .clicked()
+                {
+                    self.compat_chat_open = !self.compat_chat_open;
+                }
+                if Icon::Leave
+                    .call_button(ui, "Sair da sala", theme, false, true)
+                    .clicked()
+                {
+                    self.leave_compat();
+                }
+            });
+        });
     }
 
     fn compat_composer(&mut self, ui: &mut egui::Ui, channel_name: &str, theme: &Theme) {
@@ -4495,6 +4481,42 @@ mod tests {
         assert!(accesskit_button(&output, "Compartilhar tela").is_some());
         assert!(accesskit_button(&output, "Sair da sala").is_some());
         assert!(!has_label(&output, "Mensagem"), "chat starts collapsed");
+        // Sem faixa de texto embaixo: status/SAS/voz/E2EE não cercam
+        // mais os botões (vivem no cabeçalho/barra lateral).
+        for text in [
+            "Na sala do Lira · 2 participantes",
+            "Host verificado · SAS 12345 67890",
+            "Voz de Lira recebida",
+            "Chat cifrado de ponta a ponta; voz/tela sem E2EE (sem SFrame), só WebRTC.",
+        ] {
+            assert!(!has_label(&output, text), "bottom strip text gone: {text}");
+        }
+        // Pílula compacta: os 4 ícones agrupados (196px), perto da
+        // base do palco e sem ocupar a largura toda.
+        let bounds = |label: &str| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .and_then(|update| {
+                    update
+                        .nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(label))
+                        .and_then(|(_, node)| node.bounds())
+                })
+                .unwrap_or_else(|| panic!("bounds for {label}"))
+        };
+        let mic = bounds("Ativar microfone");
+        let leave = bounds("Sair da sala");
+        assert!(
+            (leave.x1 - mic.x0 - 196.0).abs() < 1.0,
+            "pill only wraps the icons: mic={mic:?} leave={leave:?}"
+        );
+        assert!(
+            mic.y0 > 600.0 && leave.y1 <= 720.0,
+            "pill floats at the bottom of the stage: mic={mic:?}"
+        );
 
         // Ícone do microfone alterna o estado e o rótulo acessível.
         let mic = accesskit_button(&output, "Ativar microfone").unwrap();

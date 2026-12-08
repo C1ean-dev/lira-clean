@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Response,
-    RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, Ui, WidgetInfo, WidgetType,
+    pos2, vec2,
 };
 
 pub const RAIL: Color32 = Color32::from_rgb(0x10, 0x0c, 0x18);
@@ -157,6 +158,22 @@ pub fn panel(fill: Color32, x: i8, y: i8) -> Frame {
     Frame::new()
         .fill(fill)
         .inner_margin(Margin::symmetric(x, y))
+}
+
+/// Pílula flutuante dos controles da chamada: fundo arredondado
+/// translúcido com sombra, só do tamanho dos ícones que envolve.
+pub fn call_pill(theme: &Theme) -> Frame {
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(0x1e, 0x16, 0x2b, 235))
+        .stroke(Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.65)))
+        .corner_radius(28)
+        .inner_margin(Margin::symmetric(10, 8))
+        .shadow(Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        })
 }
 
 pub fn initials(name: &str) -> String {
