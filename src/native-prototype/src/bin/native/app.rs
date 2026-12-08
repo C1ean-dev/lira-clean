@@ -1333,11 +1333,6 @@ impl App {
                 ui.add(egui::Label::new(label).truncate());
             });
         }
-        ui.add_space(6.0);
-        theme.rule(ui);
-        if ui.button("Sair da sala do Lira").clicked() {
-            self.leave_compat();
-        }
         if let Some(error) = error {
             ui.colored_label(style::ERROR, error);
         }
@@ -1537,12 +1532,12 @@ impl App {
                 );
             }
             let button_rect = egui::Rect::from_min_size(
-                egui::pos2(rect.right() - 118.0, rect.bottom() - 42.0),
-                egui::vec2(110.0, 34.0),
+                egui::pos2(rect.right() - 52.0, rect.bottom() - 52.0),
+                egui::vec2(40.0, 40.0),
             );
-            if ui
-                .put(button_rect, egui::Button::new("Tela cheia"))
-                .on_hover_text("Ver a tela compartilhada em tela cheia")
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button_rect));
+            if Icon::Expand(false)
+                .call_button(&mut child, "Tela cheia", theme, false, false)
                 .clicked()
             {
                 self.compat_fullscreen = true;
@@ -1580,9 +1575,8 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(format!("Tela de {name}"));
                     ui.small(RichText::new("● AO VIVO").color(style::ERROR).strong());
-                    if ui
-                        .button("Sair da tela cheia")
-                        .on_hover_text("Voltar ao layout da sala (Esc)")
+                    if Icon::Expand(true)
+                        .call_button(ui, "Sair da tela cheia", theme, true, false)
                         .clicked()
                     {
                         self.compat_fullscreen = false;
@@ -1670,13 +1664,6 @@ impl App {
                         self.theme = (self.theme + 1) % THEMES.len();
                         THEMES[self.theme].apply(ui.ctx());
                     }
-                    if ui
-                        .add(egui::Button::new("Chat").selected(self.compat_chat_open))
-                        .on_hover_text("Mostrar ou ocultar o chat da sala")
-                        .clicked()
-                    {
-                        self.compat_chat_open = !self.compat_chat_open;
-                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
@@ -1728,37 +1715,77 @@ impl App {
                         }
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    let mic_label = if self.compat_mic.is_some() {
-                        "Silenciar microfone"
+                // Barra de chamada: ícones circulares compactos e
+                // centralizados, como numa chamada moderna. O texto
+                // vive no tooltip/rótulo acessível de cada botão.
+                ui.horizontal(|ui| {
+                    let mic_on = self.compat_mic.is_some();
+                    let mic_label = if mic_on {
+                        "Desativar microfone"
                     } else {
                         "Ativar microfone"
                     };
+                    let buttons = 4.0;
+                    let bar_width = buttons * 40.0 + (buttons - 1.0) * 12.0;
+                    ui.add_space(((ui.available_width() - bar_width) / 2.0).max(0.0));
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     if ui
-                        .add_enabled(active, egui::Button::new(mic_label))
+                        .add_enabled_ui(active, |ui| {
+                            Icon::Microphone(!mic_on).call_button(
+                                ui,
+                                mic_label,
+                                theme,
+                                mic_on,
+                                !mic_on,
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
-                        if self.compat_mic.is_some() {
+                        if mic_on {
                             self.stop_compat_mic();
                         } else {
                             self.start_compat_mic();
                         }
                     }
                     if self.compat_sharing {
-                        if ui.button("Parar compartilhamento").clicked() {
+                        if Icon::Screen(true)
+                            .call_button(ui, "Parar compartilhamento", theme, true, false)
+                            .clicked()
+                        {
                             self.stop_share();
                         }
                     } else if ui
-                        .add_enabled(active, egui::Button::new("Compartilhar tela"))
+                        .add_enabled_ui(active, |ui| {
+                            Icon::Screen(false).call_button(
+                                ui,
+                                "Compartilhar tela",
+                                theme,
+                                false,
+                                false,
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         self.sources();
                         self.compat_picker = true;
                         self.show_share = true;
                     }
-                    if ui.button("Sair da sala").clicked() {
+                    if Icon::Chat
+                        .call_button(ui, "Chat", theme, self.compat_chat_open, false)
+                        .clicked()
+                    {
+                        self.compat_chat_open = !self.compat_chat_open;
+                    }
+                    if Icon::Leave
+                        .call_button(ui, "Sair da sala", theme, false, true)
+                        .clicked()
+                    {
                         self.leave_compat();
                     }
+                });
+                ui.horizontal_wrapped(|ui| {
                     ui.small(
                         RichText::new(
                             "Chat cifrado de ponta a ponta; voz/tela sem E2EE (sem SFrame), só WebRTC.",
@@ -4468,6 +4495,18 @@ mod tests {
         assert!(accesskit_button(&output, "Compartilhar tela").is_some());
         assert!(accesskit_button(&output, "Sair da sala").is_some());
         assert!(!has_label(&output, "Mensagem"), "chat starts collapsed");
+
+        // Ícone do microfone alterna o estado e o rótulo acessível.
+        let mic = accesskit_button(&output, "Ativar microfone").unwrap();
+        let _ = run_app(&mut app, vec![accesskit_click(mic)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(app.compat_mic.is_some());
+        let mic =
+            accesskit_button(&output, "Desativar microfone").expect("Mic icon label flips when on");
+        let _ = run_app(&mut app, vec![accesskit_click(mic)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(app.compat_mic.is_none());
+        assert!(accesskit_button(&output, "Ativar microfone").is_some());
 
         // Chat abre ao lado sem tirar a prévia nem o fullscreen.
         let _ = run_app(&mut app, vec![accesskit_click(chat)]);
