@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
-import {spawnSync} from 'node:child_process'
+import {execFileSync, spawnSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {join, resolve} from 'node:path'
 import test from 'node:test'
 
 const workflow = readFileSync(new URL('../.github/workflows/release-packages.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+const bash = process.platform === 'win32'
+  ? resolve(execFileSync('git', ['--exec-path'], {encoding: 'utf8'}).trim(), '..', '..', '..', 'bin', 'bash.exe')
+  : 'bash'
 const mergeSha = 'a'.repeat(40)
 const tag = 'pr-42-aaaaaaaaaaaa'
 const installer = 'Lira-Clean-Nativo-Windows-x64-Setup.exe'
@@ -28,7 +31,7 @@ gh() {
   esac
 }
 `
-  const result = spawnSync('bash', ['-s'], {
+  const result = spawnSync(bash, ['-s'], {
     cwd,
     env: {...process.env, GITHUB_OUTPUT: 'output', MOCK_RELEASE: '', ...env},
     input: gh + script.replace(/^ {10}/gm, ''),
