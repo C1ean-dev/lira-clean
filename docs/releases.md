@@ -1,9 +1,17 @@
 # Publicação local e atualizações
 
-Dê um duplo clique em **Publicar-Atualizacao.cmd**, na raiz do projeto. Após a
-publicação de uma release estável, o workflow GitHub Actions `Release packages`
+Dê um duplo clique em **Publicar-Atualizacao.cmd**, na raiz do projeto, para
+publicar uma versão estável pela máquina local.
+
+Ao integrar um PR à `main`, o workflow GitHub Actions `Release packages`
+compila o commit integrado e publica os dois pacotes e `SHA256SUMS.txt` em uma
+pré-release `pr-<número>-<sha>`. Os pacotes incorporam a versão da release estável
+mais recente. A pré-release fica disponível em **Releases** e o atualizador
+automático continua consultando as versões estáveis.
+
+Após a publicação de uma release estável, o mesmo workflow
 recompila o instalador Windows e o APK Android ARM64 do commit marcado e atualiza
-esses dois arquivos e `SHA256SUMS.txt` na release. Pré-releases são ignoradas.
+esses dois arquivos e `SHA256SUMS.txt` na release.
 O APK gerado pelo runner é uma prévia assinada por uma chave de depuração nova;
 instalações existentes só podem ser atualizadas por um APK com a mesma chave de
 assinatura que já usam.

@@ -1,24 +1,111 @@
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
+import {spawnSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import test from 'node:test'
 
-const workflow = readFileSync(new URL('../.github/workflows/release-packages.yml', import.meta.url), 'utf8')
+const workflow = readFileSync(new URL('../.github/workflows/release-packages.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+const mergeSha = 'a'.repeat(40)
+const tag = 'pr-42-aaaaaaaaaaaa'
+const installer = 'Lira-Clean-Nativo-Windows-x64-Setup.exe'
+const apk = 'Lira-Clean-Android-ARM64-preview.apk'
+const apkFixture = Buffer.from('UEsDBBQAAAAAAHSfiF3uQOUFBwAAAAcAAAALAAAAY2xhc3Nlcy5kZXhmaXh0dXJlUEsBAhQAFAAAAAAAdJ+IXe5A5QUHAAAABwAAAAsAAAAAAAAAAAAAAIABAAAAAGNsYXNzZXMuZGV4UEsFBgAAAAABAAEAOQAAADAAAAAAAA==', 'base64')
 
-test('stable published releases build and attach the Windows installer and Android APK', () => {
-  assert.match(workflow, /pull_request:/)
-  assert.match(workflow, /workflow_dispatch:[\s\S]*inputs:[\s\S]*version:/)
-  assert.match(workflow, /release:\s*\r?\n\s+types:\s*\[published\]/)
+function runStep(name, cwd, env) {
+  const step = workflow.split(`      - name: ${name}\n`)[1]
+  const script = /^        run: \|\n((?:^ {10}[^\n]*\n|^\n)+)/m.exec(step)?.[1]
+  assert.ok(script, `Missing shell script for ${name}`)
+  const gh = `
+gh() {
+  printf 'gh %s\\n' "$*" >&2
+  case "$1 $2" in
+    'release list') echo 'v0.1.7' ;;
+    'release view') [[ -n "$MOCK_RELEASE" ]] && printf '%s\\n' "$MOCK_RELEASE" ;;
+    'release create'|'release edit'|'release upload') ;;
+    *) return 1 ;;
+  esac
+}
+`
+  const result = spawnSync('bash', ['-s'], {
+    cwd,
+    env: {...process.env, GITHUB_OUTPUT: 'output', MOCK_RELEASE: '', ...env},
+    input: gh + script.replace(/^ {10}/gm, ''),
+    encoding: 'utf8',
+  })
+  assert.ifError(result.error)
+  return result
+}
+
+function workspace(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'lira-release-workflow-'))
+  t.after(() => rmSync(cwd, {recursive: true, force: true}))
+  return cwd
+}
+
+test('only a merge into main, a manual dispatch or a stable release feeds the package jobs', () => {
+  assert.match(workflow, /pull_request_target:\n    types: \[closed\]\n    branches: \[main\]/)
+  assert.match(workflow, /workflow_dispatch:\n    inputs:\n      version:/)
+  assert.match(workflow, /release:\n    types: \[published\]/)
+  assert.match(workflow, /prepare:\n    if: >-\n      github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'release' && github\.event\.release\.prerelease == false\) \|\|\n      \(github\.event_name == 'pull_request_target' && github\.event\.pull_request\.merged == true\)/)
   assert.match(workflow, /run: node --test tests\/release-workflow\.test\.mjs/)
-  assert.equal([...workflow.matchAll(/if:\s*github\.event_name == 'workflow_dispatch' \|\| \(github\.event_name == 'release' && github\.event\.release\.prerelease == false\)/g)].length, 2)
-  assert.match(workflow, /if:\s*github\.event_name == 'release' && github\.event\.release\.prerelease == false/)
-  assert.match(workflow, /Lira-Clean-Nativo-Windows-x64-Setup\.exe/)
-  assert.match(workflow, /Lira-Clean-Android-ARM64-preview\.apk/)
-  assert.match(workflow, /SHA256SUMS\.txt/)
-  assert.match(workflow, /gh release upload[\s\S]*--clobber/)
-})
-
-test('release workflow rejects non-version tags and packages Android as ARM64 preview', () => {
-  assert.match(workflow, /\^v\(0\|\[1-9\]\\d\*\)\\\.\(0\|\[1-9\]\\d\*\)\\\.\(0\|\[1-9\]\\d\*\)\$/)
+  assert.match(workflow, /windows:\n    needs: prepare/)
+  assert.match(workflow, /android:\n    needs: prepare/)
+  assert.equal([...workflow.matchAll(/ref: \$\{\{ needs\.prepare\.outputs\.sha \}\}/g)].length, 2)
+  assert.match(workflow, /attach:\n    if: needs\.prepare\.outputs\.tag != ''\n    needs: \[prepare, windows, android\]/)
   assert.match(workflow, /-PliraAbis=arm64-v8a assembleDebug/)
   assert.match(workflow, /cargo ndk --platform 26 -t arm64-v8a/)
+})
+
+test('a merged PR publishes both packages and their checksums for the integrated commit', t => {
+  const cwd = workspace(t)
+  const env = {GITHUB_EVENT_NAME: 'pull_request_target', GITHUB_SHA: 'b'.repeat(40), MERGE_SHA: mergeSha, PR_NUMBER: '42'}
+  const prepare = runStep('Resolve package version and source', cwd, env)
+  assert.equal(prepare.status, 0, prepare.stderr)
+  const metadata = Object.fromEntries(readFileSync(join(cwd, 'output'), 'utf8').trim().split('\n').map(line => line.split('=')))
+  assert.deepEqual(metadata, {version: '0.1.7', code: '1007', sha: mergeSha, tag})
+
+  mkdirSync(join(cwd, 'dist'))
+  const installerFixture = Buffer.from('MZ installer fixture')
+  writeFileSync(join(cwd, 'dist', installer), installerFixture)
+  writeFileSync(join(cwd, 'dist', apk), apkFixture)
+  const publishEnv = {...env, SOURCE_SHA: metadata.sha, RELEASE_TAG: metadata.tag}
+  const publish = runStep('Verify packages and upload to release', cwd, publishEnv)
+  assert.equal(publish.status, 0, publish.stderr)
+  const commands = publish.stderr.trim().split('\n')
+  assert.match(commands[1], new RegExp(`^gh release create ${tag} --target ${mergeSha} --draft --prerelease --latest=false `))
+  assert.equal(commands[2], `gh release upload ${tag} ${installer} ${apk} SHA256SUMS.txt --clobber`)
+  assert.equal(commands[3], `gh release edit ${tag} --draft=false --prerelease --latest=false`)
+  const sums = readFileSync(join(cwd, 'dist', 'SHA256SUMS.txt'), 'utf8').replaceAll(' *', '  ')
+  const checksum = data => createHash('sha256').update(data).digest('hex')
+  assert.equal(sums, `${checksum(installerFixture)}  ${installer}\n${checksum(apkFixture)}  ${apk}\n`)
+
+  const retryDraft = runStep('Verify packages and upload to release', cwd, {...publishEnv, MOCK_RELEASE: `true\ttrue\t${mergeSha}`})
+  assert.equal(retryDraft.status, 0, retryDraft.stderr)
+  assert.deepEqual(retryDraft.stderr.trim().split('\n').slice(1), commands.slice(2))
+
+  const retryPublished = runStep('Verify packages and upload to release', cwd, {...publishEnv, MOCK_RELEASE: `false\ttrue\t${mergeSha}`})
+  assert.equal(retryPublished.status, 0, retryPublished.stderr)
+  assert.match(retryPublished.stdout, /already published/)
+  assert.equal(retryPublished.stderr.trim().split('\n').length, 1)
+
+  rmSync(join(cwd, 'dist', apk))
+  const missingApk = runStep('Verify packages and upload to release', cwd, publishEnv)
+  assert.notEqual(missingApk.status, 0)
+  assert.equal(missingApk.stderr, '')
+})
+
+test('manual dispatch keeps the tag empty and a stable release requires a version tag', t => {
+  const cwd = workspace(t)
+  const prepare = 'Resolve package version and source'
+  const manual = runStep(prepare, cwd, {GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_SHA: mergeSha, MANUAL_VERSION: '0.1.8'})
+  assert.equal(manual.status, 0, manual.stderr)
+  assert.match(readFileSync(join(cwd, 'output'), 'utf8'), /\ntag=\n$/)
+  const stable = runStep(prepare, cwd, {GITHUB_EVENT_NAME: 'release', GITHUB_SHA: mergeSha, RELEASE_TAG: 'v0.1.8'})
+  assert.equal(stable.status, 0, stable.stderr)
+  assert.match(readFileSync(join(cwd, 'output'), 'utf8'), /\ntag=v0\.1\.8\n$/)
+  const invalid = runStep(prepare, cwd, {GITHUB_EVENT_NAME: 'release', GITHUB_SHA: mergeSha, RELEASE_TAG: 'nightly'})
+  assert.notEqual(invalid.status, 0)
+  assert.match(invalid.stderr, /Expected a release tag/)
 })
