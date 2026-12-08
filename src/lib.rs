@@ -2,6 +2,7 @@
 
 pub mod call;
 pub mod internet;
+pub mod lira_compat;
 #[cfg(feature = "native-media")]
 pub mod media;
 pub mod room;

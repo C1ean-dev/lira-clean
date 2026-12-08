@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const ENDPOINT: &str = "https://lira-signaling.onrender.com/updates/lira-clean/latest";
+pub const ENDPOINT: &str = "https://p01--lira--tj9yvq5j5cgs.code.run/updates/lira-clean/latest";
 pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 32 * 1024;
 pub const APK_MAGIC: &[u8] = b"PK\x03\x04";
@@ -99,7 +99,7 @@ pub fn validate_endpoint(endpoint: &str, test_mode: bool) -> Option<url::Url> {
         return None;
     }
     let allowed = match parsed.scheme() {
-        "https" => parsed.host_str() == Some("lira-signaling.onrender.com"),
+        "https" => parsed.host_str() == Some("p01--lira--tj9yvq5j5cgs.code.run"),
         "http" => is_loopback_url(&parsed),
         _ => false,
     };
@@ -118,7 +118,7 @@ fn valid_asset_url(asset_url: &str, expected_origin: Option<&url::Url>, test_mod
         return false;
     }
     let scheme_ok = match asset.scheme() {
-        "https" => asset.host_str() == Some("lira-signaling.onrender.com"),
+        "https" => asset.host_str() == Some("p01--lira--tj9yvq5j5cgs.code.run"),
         "http" => test_mode && is_loopback_url(&asset),
         _ => false,
     };
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn android_update_selection_handles_preview_suffix_and_rejects_untrusted_sources() {
-        let url = "https://lira-signaling.onrender.com/updates/lira-clean/assets/43";
+        let url = "https://p01--lira--tj9yvq5j5cgs.code.run/updates/lira-clean/assets/43";
         let sha = "a".repeat(64);
         assert!(
             select_release(

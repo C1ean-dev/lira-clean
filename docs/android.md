@@ -24,9 +24,9 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
   saída. O áudio usa Opus a 48 kHz e o transporte criptografado do Windows.
 
 O relay público começa desativado no celular para poupar bateria e dados. A
-Render continua como catálogo inicial, sem ser um requisito quando há convites e
+O serviço de sinalização no code.run continua como catálogo inicial, sem ser um requisito quando há convites e
 rotas conhecidas. Um catálogo sem nenhum relay alcançável não garante conexão
-entre redes com NAT restritivo; a implantação do serviço Render é separada do APK.
+entre redes com NAT restritivo; a implantação do serviço de sinalização é separada do APK.
 
 O app mantém a conexão P2P em um serviço de primeiro plano, com notificação
 persistente. **Receber chamadas com o app fechado**, nas configurações, controla
@@ -130,20 +130,20 @@ de teste são locais e só seus próprios processos são encerrados.
 ferramentas e executáveis já compilados. O catálogo de teste é aceito por intent
 somente em APKs com `FLAG_DEBUGGABLE`; o APK release não usa esse parâmetro.
 
-Para verificar o serviço Render real sem abrir interfaces nem usar perfis
+Para verificar o serviço de sinalização real (code.run) sem abrir interfaces nem usar perfis
 pessoais, compile o exemplo `test_peer` acima e execute:
 
 ```powershell
-$env:LIRA_TEST_LIVE_RENDER = '1'
-node tests/render-relay.e2e.mjs
+$env:LIRA_TEST_LIVE_CODE_RUN = '1'
+node tests/code-run-relay.e2e.mjs
 ```
 
 Esse teste é opcional e usa a rede pública. Dois clientes Rust temporários,
 com conexão direta desativada, descobrem o relay pelo catálogo, reservam uma
 rota WSS e confirmam chat nos dois sentidos. Os relatórios ficam em
-`target/render-relay-e2e-*`. O transporte conserva o domínio original durante
+`target/code-run-relay-e2e-*`. O transporte conserva o domínio original durante
 TLS para enviar SNI e validar o certificado, mesmo quando TCP/QUIC usam DNS.
-`LIRA_TEST_RENDER_VOICE=1` acrescenta a medição de voz sintética nos dois
+`LIRA_TEST_CODE_RUN_VOICE=1` acrescenta a medição de voz sintética nos dois
 sentidos pelo serviço público, sempre sem saída física de áudio.
 
 A publicação é feita localmente por **Publicar-Atualizacao.cmd**, na raiz.

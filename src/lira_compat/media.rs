@@ -1,0 +1,904 @@
+//! Mídia mesh (voz/tela) do cliente convidado, compatível com o Lira normal.
+//!
+//! Protocolo (verificado em `src/p2p/mediaCalls.ts`, `PeerManager.ts` e
+//! `directSignaling.ts` do Lira, origin/main `f428273`):
+//! - chamadas PeerJS `media` par-a-par (mesh), uma principal por par, mais
+//!   a auxiliar `live-voice` de quem compartilha tela;
+//! - negociação OFFER/ANSWER/CANDIDATE pelo PeerServer e/ou embutida no
+//!   data channel do host como `{__liraSignal:1, message:{type,src,dst,
+//!   payload}}` (o host encaminha entre convidados; link só existe depois
+//!   do `{__liraSignalHello:1}`);
+//! - metadata da chamada principal: `{e2eeMedia: boolean}`. Este cliente
+//!   **não** implementa SFrame ainda, então anuncia honestamente
+//!   `e2eeMedia: false` (o Lira aceita com alerta; só DTLS-SRTP protege).
+//!   Nunca anunciar `true` sem transformar os frames;
+//! - voz Opus 48 kHz com FEC/DTX (`opusVoiceSdp.ts`:
+//!   `useinbandfec=1;packetlossperc=10;usedtx=1;maxaveragebitrate=48000`);
+//! - elegibilidade por zona igual ou proximidade no corredor (≤10 tiles,
+//!   histerese até 11); o convidado sem mapa fica no spawn (0,0), corredor;
+//! - vídeo H264 > VP9 > VP8 na ordem de preferência do SDP.
+//!
+//! Este módulo guarda as peças puras/testáveis (SDP, sinalização,
+//! elegibilidade, glare, tom Opus, depacketização, estatísticas); o ciclo
+//! de vida das PeerConnections fica em [`super::transport`].
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+/// Configuração de mídia do convidado.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaConfig {
+    /// Aceitar e iniciar chamadas de mídia mesh com pares elegíveis.
+    pub enabled: bool,
+    /// Enviar tom senoidal sintético (Hz) em vez de silêncio na voz.
+    pub voice_tone_hz: Option<f32>,
+    /// Enviar tela sintética (ffmpeg externo gerando H264 Annex-B).
+    pub screen_test: bool,
+    /// Emitir `GuestEvent::MediaVideoFrame` com frames codificados
+    /// recebidos (H264 Annex-B / VP8). Desligado por padrão (volume).
+    pub emit_video_frames: bool,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            voice_tone_hz: None,
+            screen_test: false,
+            emit_video_frames: false,
+        }
+    }
+}
+
+/// Estatísticas cumulativas de uma trilha de mídia recebida.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaStats {
+    pub peer_id: String,
+    /// `"audio"` ou `"video"`.
+    pub kind: String,
+    /// Mime do codec negociado, ex. `audio/opus`, `video/H264`.
+    pub codec: String,
+    pub packets: u64,
+    pub bytes: u64,
+    /// RMS do áudio decodificado (0.0..=1.0); 0 para vídeo.
+    pub audio_rms: f64,
+    /// Pico do áudio decodificado (0.0..=1.0); 0 para vídeo.
+    pub audio_peak: f64,
+    /// Frames de vídeo completos (marker RTP); 0 para áudio.
+    pub frames: u64,
+    pub keyframes: u64,
+}
+
+impl MediaStats {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "peerId": self.peer_id,
+            "kind": self.kind,
+            "codec": self.codec,
+            "packets": self.packets,
+            "bytes": self.bytes,
+            "audioRms": (self.audio_rms * 10000.0).round() / 10000.0,
+            "audioPeak": (self.audio_peak * 10000.0).round() / 10000.0,
+            "frames": self.frames,
+            "keyframes": self.keyframes,
+        })
+    }
+}
+
+/// Codec de vídeo que a API aceita para enviar tela codificada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Vp9,
+    Vp8,
+}
+
+impl VideoCodec {
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::H264 => "video/H264",
+            Self::Vp9 => "video/VP9",
+            Self::Vp8 => "video/VP8",
+        }
+    }
+}
+
+/// Frame de vídeo já codificado para alimentar a trilha de tela.
+/// H264 em Annex-B (com SPS/PPS no keyframe), VP8/VP9 bitstream cru.
+/// A captura/encode de produção (Windows) fica no native-prototype;
+/// aqui o cliente só packetiza e envia.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedVideoFrame {
+    pub codec: VideoCodec,
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub duration: Duration,
+}
+
+// ---------------------------------------------------------- sinalização
+
+/// OFFER de mídia no formato PeerJS (`payload.type == "media"`).
+/// Metadata honesta: sem SFrame, `e2eeMedia: false`.
+pub fn media_offer_signal(dst: &str, connection_id: &str, sdp: &str) -> Value {
+    serde_json::json!({
+        "type": "OFFER",
+        "dst": dst,
+        "payload": {
+            "type": "media",
+            "connectionId": connection_id,
+            "metadata": { "e2eeMedia": false },
+            "sdp": { "type": "offer", "sdp": sdp },
+        },
+    })
+}
+
+pub fn media_answer_signal(dst: &str, connection_id: &str, sdp: &str) -> Value {
+    serde_json::json!({
+        "type": "ANSWER",
+        "dst": dst,
+        "payload": {
+            "type": "media",
+            "connectionId": connection_id,
+            "sdp": { "type": "answer", "sdp": sdp },
+        },
+    })
+}
+
+pub fn media_candidate_signal(dst: &str, connection_id: &str, candidate: Value) -> Value {
+    serde_json::json!({
+        "type": "CANDIDATE",
+        "dst": dst,
+        "payload": {
+            "type": "media",
+            "connectionId": connection_id,
+            "candidate": candidate,
+        },
+    })
+}
+
+/// Embrulha um sinal PeerJS para viajar embutido no data channel do host
+/// (`directSignaling.ts`): `{__liraSignal:1, message:{type,src,dst,payload}}`.
+pub fn embedded_signal(src: &str, signal: &Value) -> Value {
+    let mut message = signal.clone();
+    if let Some(object) = message.as_object_mut() {
+        object.insert("src".to_string(), Value::String(src.to_string()));
+    }
+    serde_json::json!({ "__liraSignal": 1, "message": message })
+}
+
+/// Extrai `(src, dst, sinal)` de um pacote embutido, validando os limites
+/// do `valid()` do Lira (ids, connectionId, tamanho total).
+pub fn parse_embedded_signal(value: &Value) -> Option<(String, String, Value)> {
+    if value.get("__liraSignal").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let message = value.get("message")?;
+    let kind = message.get("type").and_then(Value::as_str)?;
+    if !matches!(kind, "OFFER" | "ANSWER" | "CANDIDATE") {
+        return None;
+    }
+    let valid_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 180
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let src = message.get("src").and_then(Value::as_str)?;
+    let dst = message.get("dst").and_then(Value::as_str)?;
+    if !valid_id(src) || !valid_id(dst) {
+        return None;
+    }
+    let payload = message.get("payload")?;
+    let connection_id = payload.get("connectionId").and_then(Value::as_str)?;
+    if connection_id.len() > 180 {
+        return None;
+    }
+    if kind == "OFFER"
+        && !matches!(
+            payload.get("type").and_then(Value::as_str),
+            Some("data" | "media")
+        )
+    {
+        return None;
+    }
+    if message.to_string().len() > 120_000 {
+        return None;
+    }
+    Some((src.to_string(), dst.to_string(), message.clone()))
+}
+
+/// Glare de chamadas simultâneas (`resolveCallGlare` do Lira): se já temos
+/// uma chamada de saída para o par, a de entrada cai quando nosso id é o
+/// menor; nos outros casos a de entrada substitui a existente.
+/// Retorna `true` se a chamada de entrada deve ser descartada.
+pub fn drop_incoming_for_glare(my_id: &str, remote_id: &str, existing_is_outgoing: bool) -> bool {
+    existing_is_outgoing && my_id < remote_id
+}
+
+// ---------------------------------------------------------- elegibilidade
+
+/// Posição/zona de um participante como o Lira a publica no roster.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerPosition {
+    pub x: f64,
+    pub y: f64,
+    pub zone_id: Option<String>,
+    pub house_id: Option<String>,
+}
+
+impl Default for PlayerPosition {
+    /// Spawn do convidado sem mapa: corredor, sem zona/casa, na posição
+    /// padrão de entrada do Lira (18,11) — a mesma que um cliente novo
+    /// declara; em (0,0) o convidado ficaria fora do raio de voz de quem
+    /// está no spawn e nenhuma chamada de proximidade abriria.
+    fn default() -> Self {
+        Self {
+            x: 18.0,
+            y: 11.0,
+            zone_id: None,
+            house_id: None,
+        }
+    }
+}
+
+/// `arePlayersCallEligible` do Lira: mesma zona, ou ambos no corredor a
+/// ≤10 tiles (≤11 se já conectados, histerese).
+pub fn call_eligible(
+    local: &PlayerPosition,
+    remote: &PlayerPosition,
+    currently_connected: bool,
+) -> bool {
+    if let (Some(local_zone), Some(remote_zone)) = (&local.zone_id, &remote.zone_id)
+        && local_zone == remote_zone
+    {
+        return true;
+    }
+    let in_corridor =
+        |player: &PlayerPosition| player.zone_id.is_none() && player.house_id.is_none();
+    if !in_corridor(local) || !in_corridor(remote) {
+        return false;
+    }
+    let distance = (local.x - remote.x).hypot(local.y - remote.y);
+    distance <= if currently_connected { 11.0 } else { 10.0 }
+}
+
+// ------------------------------------------------------------------- SDP
+
+/// Porta do `opusVoiceSdp.ts`: FEC em banda, DTX e teto de 48 kbit/s no
+/// fmtp do Opus, `ptime:20`/`maxptime:60` na seção de áudio.
+pub fn opus_voice_sdp(sdp: &str) -> String {
+    if !sdp.contains("m=audio") {
+        return sdp.to_string();
+    }
+    let newline = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = sdp.split(newline).collect();
+    let parameters = [
+        ("useinbandfec", "1"),
+        ("packetlossperc", "10"),
+        ("usedtx", "1"),
+        ("maxaveragebitrate", "48000"),
+        ("minptime", "10"),
+    ];
+    let mut result: Vec<String> = Vec::new();
+    let mut start = 0;
+    while start < lines.len() {
+        let end = (start + 1..lines.len())
+            .find(|&index| lines[index].starts_with("m="))
+            .unwrap_or(lines.len());
+        let mut section: Vec<String> = lines[start..end].iter().map(|l| l.to_string()).collect();
+        if section
+            .first()
+            .is_some_and(|line| line.starts_with("m=audio "))
+        {
+            let advertised: Vec<&str> = section[0].split_whitespace().skip(3).collect();
+            let opus_payloads: Vec<String> = section
+                .iter()
+                .filter_map(|line| {
+                    let rest = line.strip_prefix("a=rtpmap:")?;
+                    let (payload, codec) = rest.split_once(' ')?;
+                    let codec = codec.trim().to_ascii_lowercase();
+                    (matches!(codec.as_str(), "opus/48000" | "opus/48000/2")
+                        && advertised.contains(&payload))
+                    .then(|| payload.to_string())
+                })
+                .collect();
+            for payload in &opus_payloads {
+                let prefix = format!("a=fmtp:{payload} ");
+                let index = section.iter().position(|line| line.starts_with(&prefix));
+                let mut values: Vec<(String, String)> = Vec::new();
+                if let Some(index) = index {
+                    for part in section[index][prefix.len()..].split(';') {
+                        if let Some((key, value)) = part.trim().split_once('=') {
+                            values.push((key.to_ascii_lowercase(), value.to_string()));
+                        }
+                    }
+                }
+                for (key, value) in parameters {
+                    match values.iter_mut().find(|(existing, _)| existing == key) {
+                        Some(existing) => existing.1 = value.to_string(),
+                        None => values.push((key.to_string(), value.to_string())),
+                    }
+                }
+                let fmtp = format!(
+                    "{prefix}{}",
+                    values
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                );
+                match index {
+                    Some(index) => section[index] = fmtp,
+                    None => {
+                        let rtpmap = format!("a=rtpmap:{payload} ");
+                        match section.iter().position(|line| line.starts_with(&rtpmap)) {
+                            Some(position) => section.insert(position + 1, fmtp),
+                            None => section.push(fmtp),
+                        }
+                    }
+                }
+            }
+            if !opus_payloads.is_empty() {
+                match section.iter().position(|line| line.starts_with("a=ptime:")) {
+                    Some(index) => section[index] = "a=ptime:20".to_string(),
+                    None => {
+                        let insert = section
+                            .iter()
+                            .rposition(|line| {
+                                line.starts_with("a=fmtp:") || line.starts_with("a=rtpmap:")
+                            })
+                            .map(|position| position + 1)
+                            .unwrap_or(section.len());
+                        section.insert(insert, "a=ptime:20".to_string());
+                    }
+                }
+                match section
+                    .iter()
+                    .position(|line| line.starts_with("a=maxptime:"))
+                {
+                    Some(index) => section[index] = "a=maxptime:60".to_string(),
+                    None => {
+                        let insert = section
+                            .iter()
+                            .position(|line| line.starts_with("a=ptime:"))
+                            .map(|position| position + 1)
+                            .unwrap_or(section.len());
+                        section.insert(insert, "a=maxptime:60".to_string());
+                    }
+                }
+            }
+        }
+        result.extend(section);
+        start = end;
+    }
+    result.join(newline)
+}
+
+/// Reordena os payload types da seção `m=video` por preferência
+/// H264 > VP9 > VP8 (depois os demais, na ordem original), como o
+/// `prioritizeCodecInSdp` do Lira com aceleração de hardware.
+pub fn prioritize_video_codecs_sdp(sdp: &str) -> String {
+    let newline = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = sdp.split(newline).map(str::to_string).collect();
+    let mut start = 0;
+    while start < lines.len() {
+        let end = (start + 1..lines.len())
+            .find(|&index| lines[index].starts_with("m="))
+            .unwrap_or(lines.len());
+        if lines[start].starts_with("m=video ") {
+            let codec_of = |payload: &str| -> String {
+                let prefix = format!("a=rtpmap:{payload} ");
+                lines[start..end]
+                    .iter()
+                    .find_map(|line| line.strip_prefix(&prefix))
+                    .and_then(|rest| rest.split('/').next())
+                    .unwrap_or_default()
+                    .to_ascii_uppercase()
+            };
+            let rank = |codec: &str| match codec {
+                "H264" => 0,
+                "VP9" => 1,
+                "VP8" => 2,
+                _ => 3,
+            };
+            let mut parts: Vec<String> = lines[start]
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            if parts.len() > 4 {
+                let mut payloads: Vec<String> = parts.split_off(3);
+                // sort_by_key é estável: mantém a ordem dentro do mesmo codec.
+                payloads.sort_by_key(|payload| rank(&codec_of(payload)));
+                parts.extend(payloads);
+                lines[start] = parts.join(" ");
+            }
+        }
+        start = end;
+    }
+    lines.join(newline)
+}
+
+/// Transformação completa aplicada ao nosso offer/answer, como o
+/// `sdpTransform` do Lira: `opusVoiceSdp(zoneVideoSdp(sdp))`.
+pub fn lira_media_sdp(sdp: &str) -> String {
+    opus_voice_sdp(&prioritize_video_codecs_sdp(sdp))
+}
+
+// -------------------------------------------------------------- voz Opus
+
+/// Amostras por frame de voz: 20 ms a 48 kHz mono.
+pub const VOICE_FRAME_SAMPLES: usize = 960;
+pub const VOICE_FRAME_DURATION: Duration = Duration::from_millis(20);
+
+/// Codificador de voz: tom senoidal sintético ou silêncio, Opus VoIP
+/// 48 kbit/s mono (o SDP anuncia FEC/DTX como o Lira).
+pub struct VoiceEncoder {
+    encoder: opus::Encoder,
+    tone_hz: Option<f32>,
+    phase: f64,
+}
+
+impl VoiceEncoder {
+    pub fn new(tone_hz: Option<f32>) -> Result<Self, String> {
+        let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)
+            .map_err(|error| error.to_string())?;
+        encoder
+            .set_bitrate(opus::Bitrate::Bits(48_000))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            encoder,
+            tone_hz,
+            phase: 0.0,
+        })
+    }
+
+    /// Próximo frame Opus de 20 ms.
+    pub fn next_frame(&mut self) -> Result<Vec<u8>, String> {
+        let mut pcm = [0_i16; VOICE_FRAME_SAMPLES];
+        if let Some(hz) = self.tone_hz {
+            let step = 2.0 * std::f64::consts::PI * f64::from(hz) / 48_000.0;
+            for sample in &mut pcm {
+                *sample = (self.phase.sin() * 0.25 * f64::from(i16::MAX)) as i16;
+                self.phase += step;
+                if self.phase > 2.0 * std::f64::consts::PI {
+                    self.phase -= 2.0 * std::f64::consts::PI;
+                }
+            }
+        }
+        self.encoder
+            .encode_vec(&pcm, 1275)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Decodificador Opus para medir energia do áudio recebido.
+pub struct VoiceDecoder {
+    decoder: Option<opus::Decoder>,
+    buffer: Vec<i16>,
+}
+
+impl Default for VoiceDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VoiceDecoder {
+    pub fn new() -> Self {
+        // Estéreo: aceita pacotes mono e estéreo do navegador. Sem
+        // libopus o RMS fica zero (decode_energy devolve None).
+        Self {
+            decoder: opus::Decoder::new(48_000, opus::Channels::Stereo).ok(),
+            buffer: vec![0; 5760 * 2],
+        }
+    }
+
+    /// Decodifica um pacote e devolve `(rms, pico)` normalizados 0..=1,
+    /// ou `None` se o pacote não decodifica (DTX/FEC corrompido etc.).
+    pub fn decode_energy(&mut self, packet: &[u8]) -> Option<(f64, f64)> {
+        let samples = self
+            .decoder
+            .as_mut()?
+            .decode(packet, &mut self.buffer, false)
+            .ok()?;
+        let count = samples.saturating_mul(2).min(self.buffer.len());
+        if count == 0 {
+            return Some((0.0, 0.0));
+        }
+        let mut sum_squares = 0.0_f64;
+        let mut peak = 0.0_f64;
+        for sample in &self.buffer[..count] {
+            let value = f64::from(*sample) / f64::from(i16::MAX);
+            sum_squares += value * value;
+            peak = peak.max(value.abs());
+        }
+        Some(((sum_squares / count as f64).sqrt(), peak))
+    }
+}
+
+// ------------------------------------------------- depacketização vídeo
+
+/// Monta frames de vídeo a partir de payloads RTP (H264/VP8), contando
+/// frames/keyframes. VP9 só conta (sem reconstruir o bitstream).
+#[derive(Default)]
+pub struct VideoFrameAssembler {
+    current: Vec<u8>,
+    current_keyframe: bool,
+    pub frames: u64,
+    pub keyframes: u64,
+}
+
+impl VideoFrameAssembler {
+    /// Alimenta um payload RTP; devolve o frame completo no marker.
+    pub fn push(
+        &mut self,
+        codec_mime: &str,
+        payload: &[u8],
+        marker: bool,
+    ) -> Option<(Vec<u8>, bool)> {
+        match codec_mime.to_ascii_lowercase().as_str() {
+            "video/h264" => self.push_h264(payload),
+            "video/vp8" => self.push_vp8(payload),
+            _ => {}
+        }
+        if !marker {
+            return None;
+        }
+        self.frames += 1;
+        if self.current_keyframe {
+            self.keyframes += 1;
+        }
+        let frame = std::mem::take(&mut self.current);
+        let keyframe = std::mem::replace(&mut self.current_keyframe, false);
+        (!frame.is_empty()).then_some((frame, keyframe))
+    }
+
+    fn push_h264(&mut self, payload: &[u8]) {
+        let Some(&first) = payload.first() else {
+            return;
+        };
+        match first & 0x1F {
+            // STAP-A: NALs com tamanho de 2 bytes.
+            24 => {
+                let mut offset = 1;
+                while offset + 2 <= payload.len() {
+                    let size =
+                        usize::from(u16::from_be_bytes([payload[offset], payload[offset + 1]]));
+                    offset += 2;
+                    if size == 0 || offset + size > payload.len() {
+                        return;
+                    }
+                    self.push_nal(&payload[offset..offset + size]);
+                    offset += size;
+                }
+            }
+            // FU-A: fragmentos de um NAL.
+            28 if payload.len() >= 2 => {
+                let header = payload[1];
+                if header & 0x80 != 0 {
+                    let nal_header = (first & 0xE0) | (header & 0x1F);
+                    self.current.extend_from_slice(&[0, 0, 0, 1, nal_header]);
+                    if header & 0x1F == 5 {
+                        self.current_keyframe = true;
+                    }
+                }
+                self.current.extend_from_slice(&payload[2..]);
+            }
+            // NAL único.
+            _ => self.push_nal(payload),
+        }
+    }
+
+    fn push_nal(&mut self, nal: &[u8]) {
+        if nal.first().is_some_and(|byte| byte & 0x1F == 5) {
+            self.current_keyframe = true;
+        }
+        self.current.extend_from_slice(&[0, 0, 0, 1]);
+        self.current.extend_from_slice(nal);
+    }
+
+    fn push_vp8(&mut self, payload: &[u8]) {
+        // Descritor RFC 7741: X(1) R(1) N(1) S(1) PartID(4), extensões
+        // opcionais I/L/T/K conforme os bits.
+        let Some(&first) = payload.first() else {
+            return;
+        };
+        let mut offset = 1;
+        if first & 0x80 != 0 {
+            let Some(&extension) = payload.get(offset) else {
+                return;
+            };
+            offset += 1;
+            if extension & 0x80 != 0 {
+                // PictureID: 1 byte, ou 2 se o bit M estiver setado.
+                let Some(&picture_id) = payload.get(offset) else {
+                    return;
+                };
+                offset += if picture_id & 0x80 != 0 { 2 } else { 1 };
+            }
+            if extension & 0x40 != 0 {
+                offset += 1; // TL0PICIDX
+            }
+            if extension & 0x20 != 0 || extension & 0x10 != 0 {
+                offset += 1; // TID/KEYIDX
+            }
+        }
+        if offset >= payload.len() {
+            return;
+        }
+        let frame = &payload[offset..];
+        // Bit 0 do primeiro byte do frame VP8: 0 = keyframe (só no
+        // primeiro fragmento, S=1 e PartID=0).
+        if first & 0x10 != 0 && first & 0x0F == 0 && frame[0] & 0x01 == 0 {
+            self.current_keyframe = true;
+        }
+        self.current.extend_from_slice(frame);
+    }
+}
+
+/// Divide um fluxo H264 Annex-B (saída do ffmpeg) em access units,
+/// usando AUD (NAL tipo 9) como fronteira quando presente.
+#[derive(Default)]
+pub struct AnnexBAccessUnits {
+    buffer: Vec<u8>,
+}
+
+impl AnnexBAccessUnits {
+    /// Alimenta bytes; devolve os access units completos (sem o AUD).
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.buffer.extend_from_slice(bytes);
+        let mut units = Vec::new();
+        while let Some((aud_start, _)) = find_aud(&self.buffer, 1) {
+            let unit: Vec<u8> = self.buffer.drain(..aud_start).collect();
+            let unit = strip_leading_aud(&unit);
+            if !unit.is_empty() {
+                units.push(unit);
+            }
+        }
+        units
+    }
+
+    /// Esvazia o restante no fim do fluxo.
+    pub fn finish(&mut self) -> Option<Vec<u8>> {
+        let unit = strip_leading_aud(&std::mem::take(&mut self.buffer));
+        (!unit.is_empty()).then_some(unit)
+    }
+}
+
+fn nal_starts(buffer: &[u8]) -> Vec<(usize, usize)> {
+    // (início do start code, início do NAL)
+    let mut starts = Vec::new();
+    let mut index = 0;
+    while index + 3 <= buffer.len() {
+        if buffer[index] == 0 && buffer[index + 1] == 0 {
+            if buffer[index + 2] == 1 {
+                starts.push((index, index + 3));
+                index += 3;
+                continue;
+            }
+            if index + 4 <= buffer.len() && buffer[index + 2] == 0 && buffer[index + 3] == 1 {
+                starts.push((index, index + 4));
+                index += 4;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    starts
+}
+
+fn find_aud(buffer: &[u8], skip_first: usize) -> Option<(usize, usize)> {
+    nal_starts(buffer)
+        .into_iter()
+        .skip(skip_first)
+        .find(|&(_, nal)| buffer.get(nal).is_some_and(|byte| byte & 0x1F == 9))
+}
+
+fn strip_leading_aud(unit: &[u8]) -> Vec<u8> {
+    let starts = nal_starts(unit);
+    if let Some(&(start, nal)) = starts.first()
+        && unit.get(nal).is_some_and(|byte| byte & 0x1F == 9)
+    {
+        if let Some(&(next_start, _)) = starts.get(1) {
+            let mut stripped = unit[..start].to_vec();
+            stripped.extend_from_slice(&unit[next_start..]);
+            return stripped;
+        }
+        return Vec::new();
+    }
+    unit.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    const SDP: &str = "v=0\r\n\
+        m=audio 9 UDP/TLS/RTP/SAVPF 111 126\r\n\
+        a=rtpmap:111 opus/48000/2\r\n\
+        a=fmtp:111 minptime=10;useinbandfec=1\r\n\
+        a=rtpmap:126 telephone-event/8000\r\n\
+        m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 102 103\r\n\
+        a=rtpmap:96 VP8/90000\r\n\
+        a=rtpmap:97 rtx/90000\r\n\
+        a=fmtp:97 apt=96\r\n\
+        a=rtpmap:98 VP9/90000\r\n\
+        a=rtpmap:102 H264/90000\r\n\
+        a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n\
+        a=rtpmap:103 rtx/90000\r\n\
+        a=fmtp:103 apt=102\r\n";
+
+    #[test]
+    fn opus_sdp_matches_lira_voice_parameters() {
+        let transformed = lira_media_sdp(SDP);
+        assert!(transformed.contains(
+            "a=fmtp:111 minptime=10;useinbandfec=1;packetlossperc=10;usedtx=1;maxaveragebitrate=48000"
+        ));
+        assert!(transformed.contains("a=ptime:20"));
+        assert!(transformed.contains("a=maxptime:60"));
+        // H264 primeiro, depois VP9, VP8; rtx mantém posição relativa.
+        assert!(transformed.contains("m=video 9 UDP/TLS/RTP/SAVPF 102 98 96 97 103"));
+    }
+
+    #[test]
+    fn media_offer_metadata_is_honest_about_sframe() {
+        let offer = media_offer_signal("lira-ROOM-host", "mc_abc", "v=0");
+        assert_eq!(offer["payload"]["type"], "media");
+        assert_eq!(offer["payload"]["metadata"]["e2eeMedia"], false);
+        assert_eq!(offer["payload"]["sdp"]["type"], "offer");
+        let embedded = embedded_signal("lira-ROOM-peer-1", &offer);
+        let (src, dst, inner) = parse_embedded_signal(&embedded).unwrap();
+        assert_eq!(src, "lira-ROOM-peer-1");
+        assert_eq!(dst, "lira-ROOM-host");
+        assert_eq!(inner["payload"]["connectionId"], "mc_abc");
+        assert!(parse_embedded_signal(&serde_json::json!({"__liraSignal": 1})).is_none());
+        assert!(parse_embedded_signal(&serde_json::json!({"type": "PLAYER_JOIN"})).is_none());
+    }
+
+    #[test]
+    fn glare_matches_lira_rule() {
+        // Saída nossa + id menor: descarta a de entrada.
+        assert!(drop_incoming_for_glare("a-peer", "b-peer", true));
+        // Saída nossa + id maior: a de entrada substitui.
+        assert!(!drop_incoming_for_glare("b-peer", "a-peer", true));
+        // Existente de entrada: nova entrada substitui.
+        assert!(!drop_incoming_for_glare("a-peer", "b-peer", false));
+    }
+
+    #[test]
+    fn eligibility_zone_and_corridor_proximity() {
+        let local = PlayerPosition::default();
+        let near = PlayerPosition {
+            x: 24.0,
+            y: 19.0,
+            ..Default::default()
+        };
+        assert!(call_eligible(&local, &near, false)); // distância 10
+        let far = PlayerPosition {
+            x: 29.0,
+            y: 11.0,
+            ..Default::default()
+        };
+        assert!(!call_eligible(&local, &far, false));
+        assert!(call_eligible(&local, &far, true)); // histerese
+        let zoned = PlayerPosition {
+            x: 100.0,
+            y: 100.0,
+            zone_id: Some("zone:1".to_string()),
+            house_id: None,
+        };
+        // Convidado no corredor não chama quem está numa zona.
+        assert!(!call_eligible(&local, &zoned, false));
+        let local_zoned = PlayerPosition {
+            zone_id: Some("zone:1".to_string()),
+            ..Default::default()
+        };
+        assert!(call_eligible(&local_zoned, &zoned, false));
+    }
+
+    #[test]
+    fn tone_encodes_and_decodes_with_energy() {
+        let mut encoder = VoiceEncoder::new(Some(440.0)).unwrap();
+        let mut decoder = VoiceDecoder::new();
+        let mut energy = (0.0, 0.0);
+        for _ in 0..10 {
+            let frame = encoder.next_frame().unwrap();
+            assert!(!frame.is_empty());
+            energy = decoder.decode_energy(&frame).unwrap();
+        }
+        assert!(energy.0 > 0.05, "RMS do tom: {}", energy.0);
+        assert!(energy.1 > 0.1);
+
+        let mut silence = VoiceEncoder::new(None).unwrap();
+        let mut decoder = VoiceDecoder::new();
+        let mut energy = (1.0, 1.0);
+        for _ in 0..10 {
+            let frame = silence.next_frame().unwrap();
+            energy = decoder.decode_energy(&frame).unwrap();
+        }
+        assert!(energy.0 < 0.01, "RMS do silêncio: {}", energy.0);
+    }
+
+    #[test]
+    fn h264_depacketizes_stap_a_and_fu_a() {
+        let mut assembler = VideoFrameAssembler::default();
+        // STAP-A com SPS(7) + PPS(8), sem marker.
+        let stap = [0x78, 0, 3, 0x67, 0x42, 0x00, 0, 2, 0x68, 0xce];
+        assert!(assembler.push("video/H264", &stap, false).is_none());
+        // FU-A IDR (tipo 5) em dois fragmentos, marker no segundo.
+        assert!(
+            assembler
+                .push("video/H264", &[0x7c, 0x85, 0x88, 0x84], false)
+                .is_none()
+        );
+        let (frame, keyframe) = assembler
+            .push("video/H264", &[0x7c, 0x45, 0x21], true)
+            .unwrap();
+        assert!(keyframe);
+        assert_eq!(
+            frame,
+            [
+                0, 0, 0, 1, 0x67, 0x42, 0x00, //
+                0, 0, 0, 1, 0x68, 0xce, //
+                0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+            ]
+        );
+        assert_eq!(assembler.frames, 1);
+        assert_eq!(assembler.keyframes, 1);
+    }
+
+    #[test]
+    fn vp8_depacketizes_descriptor() {
+        let mut assembler = VideoFrameAssembler::default();
+        // X=1, S=1, PartID=0; extensão I=1 com PictureID de 1 byte;
+        // frame keyframe (bit0=0).
+        let payload = [0x90, 0x80, 0x2a, 0x10, 0x02, 0x00];
+        let (frame, keyframe) = assembler.push("video/VP8", &payload, true).unwrap();
+        assert!(keyframe);
+        assert_eq!(frame, [0x10, 0x02, 0x00]);
+    }
+
+    #[test]
+    fn annex_b_splits_access_units_on_aud() {
+        let aud = [0, 0, 0, 1, 0x09, 0x10];
+        let sps = [0, 0, 0, 1, 0x67, 0x42];
+        let idr = [0, 0, 0, 1, 0x65, 0x88];
+        let p = [0, 0, 0, 1, 0x41, 0x9a];
+        let mut stream = Vec::new();
+        for part in [aud, sps, idr, aud, p, aud] {
+            stream.extend_from_slice(&part);
+        }
+        let mut splitter = AnnexBAccessUnits::default();
+        // Alimenta em pedaços para exercitar fronteiras de chunk.
+        let mut units = Vec::new();
+        for chunk in stream.chunks(5) {
+            units.extend(splitter.push(chunk));
+        }
+        assert_eq!(units.len(), 2);
+        assert!(units[0].windows(2).any(|w| w == [0x65, 0x88]));
+        assert!(units[1].windows(2).any(|w| w == [0x41, 0x9a]));
+        assert!(splitter.finish().is_none());
+    }
+
+    #[test]
+    fn stats_json_is_parseable() {
+        let stats = MediaStats {
+            peer_id: "lira-ROOM-host".to_string(),
+            kind: "audio".to_string(),
+            codec: "audio/opus".to_string(),
+            packets: 50,
+            bytes: 6000,
+            audio_rms: 0.123456,
+            audio_peak: 0.25,
+            frames: 0,
+            keyframes: 0,
+        };
+        let json = stats.to_json();
+        assert_eq!(json["peerId"], "lira-ROOM-host");
+        assert_eq!(json["packets"], 50);
+        assert_eq!(json["audioRms"], 0.1235);
+    }
+}

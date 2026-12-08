@@ -17,7 +17,7 @@ git apply C:/Users/clean/lira-clean/patches/lira-signaling-clean-reports.patch
 npm test
 ```
 
-O serviço precisa ser publicado na Render após aplicar o patch. Seu token de relatórios precisa ter permissão de criar issues em `C1ean-dev/lira-clean` e de criar Gists.
+O serviço precisa ser publicado no code.run após aplicar o patch. Seu token de relatórios precisa ter permissão de criar issues em `C1ean-dev/lira-clean` e de criar Gists.
 
 O Nativo não utiliza mais a rota legada como fallback. Antes da atualização do serviço, a rota nova retorna erro e o aplicativo preserva o relato, permitindo salvar o arquivo ou concluir pelo formulário web de `lira-clean`. Isso impede o envio acidental ao repositório `Lira`.
 

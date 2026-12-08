@@ -63,8 +63,17 @@ test('rate and node limits bound the public cache',()=>{
   for(let i=0;i<120;i++)assert.equal(call().statusCode,200)
   assert.equal(call().statusCode,429)
 })
-test('an independent source can omit Render and cannot be forced to federate through registrations',async t=>{
-  const url=await serverFor(t,{env:{RENDER_EXTERNAL_HOSTNAME:'independent.example.com',LIRA_P2P_FEDERATE_RENDER:'false'}})
-  const response=await post(url,{version:1,nodes:[],sources:['https://lira-signaling.onrender.com/p2p/catalog/v1']})
+test('an independent source does not federate to the code.run catalog by default',async t=>{
+  const url=await serverFor(t,{env:{LIRA_P2P_CATALOG_URL:'https://independent.example.com/p2p/catalog/v1'}})
+  const response=await post(url,{version:1,nodes:[],sources:[]})
   assert.deepEqual((await response.json()).sources,['https://independent.example.com/p2p/catalog/v1'])
+})
+test('legacy signaling sources are rewritten to the code.run host keeping the path',async t=>{
+  const url=await serverFor(t,{env:{}})
+  const legacyHost='lira-signaling.onrender.com'
+  const response=await post(url,{version:1,nodes:[],sources:[`https://${legacyHost}/custom/catalog`,`https://${legacyHost}.evil.example.com/catalog`]})
+  const sources=(await response.json()).sources
+  assert.ok(sources.includes('https://p01--lira--tj9yvq5j5cgs.code.run/custom/catalog'))
+  assert.ok(sources.includes(`https://${legacyHost}.evil.example.com/catalog`))
+  assert.ok(!sources.some(source=>new URL(source).hostname===legacyHost))
 })

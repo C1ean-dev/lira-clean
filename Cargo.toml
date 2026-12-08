@@ -7,6 +7,8 @@ default-run = "lira-clean"
 
 [features]
 native-media = ["dep:libp2p-stream", "dep:opus", "dep:webrtc", "dep:bytes", "dep:rustls"]
+# Cliente convidado do Lira normal (PeerJS/WebRTC) 100% Rust; ver docs/lira-compat.md.
+lira-compat-transport = ["dep:webrtc", "dep:bytes", "dep:rustls", "dep:webpki-roots", "dep:soketto", "dep:futures-rustls", "dep:tokio-util", "dep:opus"]
 
 [dependencies]
 axum = "0.8"
@@ -21,11 +23,27 @@ opus = { version = "0.4", optional = true }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
 webrtc = { version = "=0.14.0", optional = true }
+# Núcleo de compatibilidade com o Lira normal (src/lira_compat.rs). Versões
+# alinhadas às já presentes no Cargo.lock como transitivas.
+aes-gcm = "0.10"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh"] }
+sha2 = "0.10"
+webpki-roots = { version = "=1.0.11", optional = true }
+# Cliente WSS do PeerServer sem crate nova no lock (já transitivas via libp2p).
+soketto = { version = "=0.8.1", optional = true }
+futures-rustls = { version = "=0.26.0", default-features = false, features = ["aws-lc-rs", "tls12"], optional = true }
+tokio-util = { version = "=0.7.20", default-features = false, features = ["compat"], optional = true }
+
+[[bin]]
+name = "lira-guest"
+path = "src/bin/lira-guest.rs"
+required-features = ["lira-compat-transport"]
 
 [dev-dependencies]
 jpeg-decoder = "0.3"
@@ -40,3 +58,12 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# webrtc-ice 0.14 stock não coleta candidato relay via TURN/TCP (gather só
+# UDP; transport=tcp cai num TODO). Vendor local com patch mínimo em
+# src/agent/agent_gather.rs (branch TCP + TcpTurnConn com framing RFC 4571
+# entregue ao turn::client), provado contra TURN/TCP local relay-only
+# (Chromium x webrtc-rs). Útil em rede restritiva (só TCP/443); manter ou
+# não é decisão do Clean. Ver docs/lira-compat.md.
+[patch.crates-io]
+webrtc-ice = { path = "vendor/webrtc-ice-0.14.0" }

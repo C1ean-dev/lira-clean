@@ -35,11 +35,13 @@ export function createP2PRelayProxy({ upstream = process.env.LIRA_P2P_RELAY_UPST
 
 export function startManagedP2PRelay({env=process.env,spawnProcess=spawn}={}) {
   if(!env.LIRA_P2P_RELAY_BIN)return ()=>{}
-  const advertise=env.LIRA_P2P_RELAY_ADVERTISE || (env.RENDER_EXTERNAL_HOSTNAME ? `/dns4/${env.RENDER_EXTERNAL_HOSTNAME}/tcp/443/tls/x-parity-ws/%2Fp2p%2Frelay` : '')
-  if(!advertise)throw new Error('LIRA_P2P_RELAY_ADVERTISE or RENDER_EXTERNAL_HOSTNAME is required for the managed native relay')
-  const ownCatalog=env.LIRA_P2P_CATALOG_URL || (env.RENDER_EXTERNAL_HOSTNAME ? `https://${env.RENDER_EXTERNAL_HOSTNAME}/p2p/catalog/v1` : 'https://lira-signaling.onrender.com/p2p/catalog/v1')
-  const args=['--data',env.LIRA_P2P_RELAY_DATA || '/var/lib/lira/relay','--listen',env.LIRA_P2P_RELAY_LISTEN || '/ip4/127.0.0.1/tcp/9001/ws','--advertise',advertise]
-  for(const url of new Set([ownCatalog,...(env.LIRA_P2P_FEDERATE_RENDER==='false'?[]:['https://lira-signaling.onrender.com/p2p/catalog/v1'])]))args.push('--catalog-url',url)
+  // The advertised WSS address is deployment-specific, so it must be set
+  // explicitly (for the code.run signaling service:
+  // /dns4/p01--lira--tj9yvq5j5cgs.code.run/tcp/443/tls/x-parity-ws/%2Fp2p%2Frelay).
+  const advertise=env.LIRA_P2P_RELAY_ADVERTISE || ''
+  if(!advertise)throw new Error('LIRA_P2P_RELAY_ADVERTISE is required for the managed native relay')
+  const ownCatalog=env.LIRA_P2P_CATALOG_URL || 'https://p01--lira--tj9yvq5j5cgs.code.run/p2p/catalog/v1'
+  const args=['--data',env.LIRA_P2P_RELAY_DATA || '/var/lib/lira/relay','--listen',env.LIRA_P2P_RELAY_LISTEN || '/ip4/127.0.0.1/tcp/9001/ws','--advertise',advertise,'--catalog-url',ownCatalog]
   let child,stopped=false,timer
   const start=()=>{
     child=spawnProcess(env.LIRA_P2P_RELAY_BIN,args,{stdio:'inherit',windowsHide:true})

@@ -4,7 +4,12 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 
 export const CATALOG_PATH = '/p2p/catalog/v1'
-const DEFAULT_URL = 'https://lira-signaling.onrender.com' + CATALOG_PATH
+const DEFAULT_URL = 'https://p01--lira--tj9yvq5j5cgs.code.run' + CATALOG_PATH
+// Signaling host used before the move to code.run; sources naming exactly
+// this host (persisted cache, older clients) are rewritten to the current
+// host, keeping the path. No other host is rewritten.
+const LEGACY_SIGNALING_HOST = 'lira-signaling.onrender.com'
+const SIGNALING_HOST = 'p01--lira--tj9yvq5j5cgs.code.run'
 const MAX_NODES = 128
 const MAX_SOURCES = 8
 
@@ -23,6 +28,7 @@ function sourceURL(value) {
   try {
     const url = new URL(value)
     if (value.length > 512 || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || !publicHost(url.hostname.replace(/^\[|\]$/g,''))) return null
+    if (url.hostname === LEGACY_SIGNALING_HOST) { url.hostname = SIGNALING_HOST; url.port = '' }
     return url.href
   } catch { return null }
 }
@@ -69,8 +75,11 @@ export function verifyAdvertisement(record, now = Math.floor(Date.now()/1000), l
 
 export function createP2PCatalog({ env = process.env, now = () => Math.floor(Date.now()/1000), allowLocal = false } = {}) {
   const records = new Map()
-  const ownURL=env.LIRA_P2P_CATALOG_URL || (env.RENDER_EXTERNAL_HOSTNAME ? `https://${env.RENDER_EXTERNAL_HOSTNAME}${CATALOG_PATH}` : DEFAULT_URL)
-  const sources = new Set([sourceURL(ownURL),...(env.LIRA_P2P_FEDERATE_RENDER==='false'?[]:[DEFAULT_URL])].filter(Boolean))
+  // The catalog lists itself plus sources learned from registrations; it
+  // never federates to a hardcoded second catalog by default. Independent
+  // deployments set LIRA_P2P_CATALOG_URL to their own public catalog URL.
+  const ownURL=env.LIRA_P2P_CATALOG_URL || DEFAULT_URL
+  const sources = new Set([sourceURL(ownURL)].filter(Boolean))
   const rates = new Map()
   const file = env.LIRA_P2P_CATALOG_FILE
   const prune = () => { for (const [peer,record] of records) if (!verifyAdvertisement(record,now(),allowLocal)) records.delete(peer) }
@@ -82,7 +91,7 @@ export function createP2PCatalog({ env = process.env, now = () => Math.floor(Dat
       const previous = old && verifyAdvertisement(old,now(),allowLocal)
       if ((!previous || node.issued >= previous.issued) && (old || records.size < MAX_NODES)) records.set(node.peer_id,{ payload:record.payload,signature:record.signature })
     }
-    for (const candidate of body.sources) { const url = typeof candidate === 'string' && sourceURL(candidate); if (url && sources.size < MAX_SOURCES && !(env.LIRA_P2P_FEDERATE_RENDER==='false' && ownURL!==DEFAULT_URL && url===DEFAULT_URL)) sources.add(url) }
+    for (const candidate of body.sources) { const url = typeof candidate === 'string' && sourceURL(candidate); if (url && sources.size < MAX_SOURCES) sources.add(url) }
   }
   try { if (file) { const text=readFileSync(file,'utf8'); if (text.length <= 1024*1024) { const body=JSON.parse(text); if (Array.isArray(body.nodes) && body.nodes.length<=MAX_NODES && Array.isArray(body.sources) && body.sources.length<=MAX_SOURCES) merge(body) } } } catch { /* Clients repopulate an unavailable or expired cache. */ }
   const document = () => ({ version:1,nodes:[...records.values()],sources:[...sources] })

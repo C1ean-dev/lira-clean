@@ -195,7 +195,7 @@ index 87d7080..4a836e4 100644
 -app.all('/report-issue/lira-clean', express.json({ limit: '10mb' }), createIssueReporterHandler({ targetRepository: 'C1ean-dev/lira-clean' }))
 +app.all('/report-issue/lira-clean', express.json({ limit: '10mb' }), createIssueReporterHandler({
 +  targetRepository: 'C1ean-dev/lira-clean',
-+  attachmentBaseUrl: 'https://lira-signaling.onrender.com/report-issue/lira-clean/attachments',
++  attachmentBaseUrl: 'https://p01--lira--tj9yvq5j5cgs.code.run/report-issue/lira-clean/attachments',
 +}))
 +app.get('/report-issue/lira-clean/attachments/:gistId/:index', createReportAttachmentHandler())
  const httpServer = createServer(app)
@@ -220,7 +220,7 @@ index 01e6066..40881a4 100644
 +  const calls = []
 +  const handler = createIssueReporterHandler({
 +    env: { GITHUB_REPORT_TOKEN: 'test-token' }, targetRepository: 'C1ean-dev/lira-clean',
-+    attachmentBaseUrl: 'https://lira-signaling.onrender.com/report-issue/lira-clean/attachments',
++    attachmentBaseUrl: 'https://p01--lira--tj9yvq5j5cgs.code.run/report-issue/lira-clean/attachments',
 +    fetch: async (url, options) => {
 +      calls.push({ url, options })
 +      return { ok: true, json: async () => ({ html_url: url.endsWith('/gists') ? 'https://gist.github.com/test/abcdef1234' : 'https://github.com/C1ean-dev/lira-clean/issues/1', number: 1 }) }
@@ -235,7 +235,7 @@ index 01e6066..40881a4 100644
 +    ],
 +  } }, response)
 +  const issue = JSON.parse(calls[1].options.body)
-+  assert.match(issue.body, /!\[image\.png\]\(https:\/\/lira-signaling.onrender.com\/report-issue\/lira-clean\/attachments\/abcdef1234\/0\)/)
++  assert.match(issue.body, /!\[image\.png\]\(https:\/\/p01--lira--tj9yvq5j5cgs.code.run\/report-issue\/lira-clean\/attachments\/abcdef1234\/0\)/)
 +  assert.match(issue.body, /Baixar image\.png/)
 +  assert.equal(response.body.attachments[0].name, 'image.png')
 +  assert.equal(response.body.attachments[0].size, data.length)
@@ -263,7 +263,7 @@ index 0000000..ee77aed
 +}
 +test('report images have a downloadable original and an inline GitHub image', async () => {
 +  const raw = files()
-+  const links = buildAttachmentLinks('https://gist.github.com/lira/abcdef1234', raw, 'https://lira-signaling.onrender.com/report-issue/lira-clean/attachments')
++  const links = buildAttachmentLinks('https://gist.github.com/lira/abcdef1234', raw, 'https://p01--lira--tj9yvq5j5cgs.code.run/report-issue/lira-clean/attachments')
 +  assert.match(attachmentMarkdown(links), /!\[image\.png\]\(https:/)
 +  assert.match(attachmentMarkdown(links), /Baixar image\.png/)
 +  const handler = createReportAttachmentHandler({ fetch: async () => new Response(JSON.stringify({ description: 'Logs da Issue: native', files: Object.fromEntries(raw.map(file => [file.name, file])) })) })

@@ -130,7 +130,7 @@ o menu da bandeja manualmente, minimize, clique no ícone do Lira e escolha
 **Abrir Lira Clean**; depois minimize novamente e escolha **Sair do Lira Clean**.
 
 Em **Editar perfil → Rede P2P e catálogos**, a fonte padrão é
-`https://lira-signaling.onrender.com/p2p/catalog/v1`. É possível consultar os nós,
+`https://p01--lira--tj9yvq5j5cgs.code.run/p2p/catalog/v1`. É possível consultar os nós,
 editar ou adicionar endpoints, ativar/desativar fontes, removê-las e solicitar
 sincronização. As alterações são aplicadas em **Salvar rede P2P**. Fontes públicas
 usam HTTPS, sem credenciais, query ou fragmento; HTTP fica restrito a endereços
@@ -158,7 +158,7 @@ o cache guarda até 128 identidades e oito fontes. São armazenados no perfil em
 `p2p-catalogs.json` e `p2p-catalog-cache.json`. Endereços assinados antigos podem
 ser tentados por até sete dias como último caminho local, mas anúncios expirados
 não são republicados. Os anúncios recebidos em convites e pelo canal criptografado
-da sala alimentam o mesmo cache e acionam o envio automático à Render e às demais
+da sala alimentam o mesmo cache e acionam o envio automático ao serviço de sinalização e às demais
 fontes habilitadas.
 Uma fonte desativada não é reativada ao reaparecer em um convite.
 
@@ -168,11 +168,11 @@ requisições por IP. O campo `sources` permite descobrir fontes alternativas.
 Com `LIRA_P2P_CATALOG_FILE`, persiste o cache em disco; sem armazenamento
 persistente, os clientes o recompõem após a recriação da instância.
 
-## WSS e publicação na Render
+## WSS e publicação no code.run
 
 O cliente e o nó suportam WebSocket seguro, com verificação normal de certificado
 TLS, autenticação Noise do PeerID e multiplexação Yamux. QUIC e TCP continuam
-disponíveis. Na Render, TLS termina na borda; `/p2p/relay` encaminha a conexão
+disponíveis. No code.run, TLS termina na borda; `/p2p/relay` encaminha a conexão
 WebSocket a um nó Rust em `127.0.0.1:9001`. O proxy só aceita upstream local fixo,
 mantém os dados binários e a contrapressão e não encaminha cookies do cliente.
 
@@ -184,17 +184,15 @@ do nó e aprender outros nós. Preserve a pasta `--data` para manter a identidad
 
 O serviço `lira-signaling` precisa receber os módulos `p2pCatalog.mjs` e
 `p2pRelay.mjs` e o roteamento correspondente em `server.js`; a alteração completa
-está em `patches/lira-signaling-p2p-catalog-wss.patch`. Para reunir os dois códigos:
+está em `patches/lira-signaling-p2p-catalog-wss.patch`.
 
-```powershell
-./scripts/Prepare-Render-P2P.ps1 -SignalingSource CAMINHO_DO_LIRA_SIGNALING_ATUALIZADO
-```
-
-O pacote produzido contém `Dockerfile`, `relay/` e o serviço Node na raiz, sem `.env`, chaves
-privadas ou `node_modules`. Publique sua raiz como serviço Docker e use `/health`
+O pacote publicado contém `Dockerfile`, `relay/` e o serviço Node na raiz, sem `.env`, chaves
+privadas ou `node_modules`. Publique sua raiz como serviço Docker no code.run e use `/health`
 no health check. O contêiner inicia Node e o relay Rust, reiniciando o relay se
-ele parar. Na Render, `RENDER_EXTERNAL_HOSTNAME` fornece o endereço WSS público;
-em outros provedores, configure `LIRA_P2P_RELAY_ADVERTISE`. Guarde `/var/lib/lira`
+ele parar. Configure `LIRA_P2P_RELAY_ADVERTISE` com o endereço WSS público
+(`/dns4/p01--lira--tj9yvq5j5cgs.code.run/tcp/443/tls/x-parity-ws/%2Fp2p%2Frelay` no serviço atual);
+catálogos independentes também definem `LIRA_P2P_CATALOG_URL` com a própria URL
+pública, pois não há federação automática para um segundo catálogo. Guarde `/var/lib/lira`
 em armazenamento persistente quando precisar preservar identidade e catálogo.
 Os segredos de relatórios/atualizações continuam exclusivamente nas variáveis do
 serviço. O relay não recebe chaves privadas de participantes nem segredos de salas.
@@ -242,7 +240,7 @@ O catálogo compartilhado não exige uma chave central incorporada ao executáve
 O manifesto abaixo continua disponível para operadores que também queiram fixar
 uma lista administrativa inicial.
 
-Gere a chave de assinatura fora da Render. Guarde a chave privada somente no
+Gere a chave de assinatura fora do servidor de sinalização. Guarde a chave privada somente no
 ambiente de publicação da lista:
 
 ```powershell
@@ -282,8 +280,8 @@ usado pelo instalador existente. No serviço `lira-signaling`, configure as mesm
 variáveis com a chave **pública** e o manifesto assinado. A nova rota
 `GET /p2p/bootstrap/v1` apenas entrega o documento. O cliente verifica assinatura,
 validade, revisão e endereços, consulta em segundo plano e guarda uma cópia no
-perfil. A Render não recebe convites ou contatos dos grupos. Um catálogo válido
-já instalado ou em cache permite descoberta durante a indisponibilidade da Render.
+perfil. O serviço de sinalização não recebe convites ou contatos dos grupos. Um catálogo válido
+já instalado ou em cache permite descoberta durante a indisponibilidade do serviço.
 
 Para um ambiente de teste sem recompilar a chave, `--p2p-config ARQUIVO` aceita
 `{"public_key":"CHAVE_PUBLICA", "manifest":{...}}`. Endereços explícitos podem
@@ -354,7 +352,7 @@ cargo test --locked --release --manifest-path src/native-prototype/Cargo.toml --
 
 Os testes de rede locais não substituem a validação em duas redes distintas.
 A liberação pública depende de dois nós de operadores independentes na lista
-distribuída, testes entre redes de rota direta e relay, falha de nó e da Render,
+distribuída, testes entre redes de rota direta e relay, falha de nó e do serviço de sinalização,
 e validação de voz/live sob congestionamento real. Esta documentação não fornece
 endereços públicos fictícios nem considera os relays TURN existentes compatíveis
 com esta rede.
