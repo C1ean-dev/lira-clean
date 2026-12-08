@@ -1,7 +1,12 @@
 # Publicação local e atualizações
 
-Dê um duplo clique em **Publicar-Atualizacao.cmd**, na raiz do projeto.
-O processo não depende de GitHub Actions. Os três workflows foram removidos.
+Dê um duplo clique em **Publicar-Atualizacao.cmd**, na raiz do projeto. Após a
+publicação de uma release estável, o workflow GitHub Actions `Release packages`
+recompila o instalador Windows e o APK Android ARM64 do commit marcado e atualiza
+esses dois arquivos e `SHA256SUMS.txt` na release. Pré-releases são ignoradas.
+O APK gerado pelo runner é uma prévia assinada por uma chave de depuração nova;
+instalações existentes só podem ser atualizadas por um APK com a mesma chave de
+assinatura que já usam.
 
 ## O que o clique faz
 
