@@ -1,0 +1,133 @@
+name: Release packages
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.event.release.prerelease == false
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install NSIS
+        run: choco install nsis --no-progress -y
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $tag = '${{ github.event.release.tag_name }}'
+          if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw "Invalid release tag: $tag" }
+          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
+      - name: Build Windows installer
+        shell: pwsh
+        env:
+          LIRA_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}\target\native-prototype
+        run: |
+          cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --bin lira-native
+          node scripts/windows-resources.cjs src/native-prototype/Cargo.toml target/native-prototype
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $makensisCommand = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          $makensis = if ($makensisCommand) { $makensisCommand.Source } else { Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe' }
+          & $makensis "/DROOT=$env:GITHUB_WORKSPACE" /DNATIVE_APP "/DAPP_VERSION=${{ steps.version.outputs.version }}" src/native-prototype/installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS installer build failed.' }
+          $installer = 'dist/Lira-Clean-Nativo-Windows-x64-Setup.exe'
+          if (!(Test-Path $installer) -or (Get-Item $installer).Length -lt 1024) { throw 'Windows installer is missing or invalid.' }
+          $signature = [IO.File]::ReadAllBytes($installer)
+          if ($signature[0] -ne 0x4d -or $signature[1] -ne 0x5a) { throw 'Windows installer has an invalid executable signature.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/Lira-Clean-Nativo-Windows-x64-Setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    if: github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android build tools
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Validate release version
+        id: version
+        shell: bash
+        run: |
+          tag='${{ github.event.release.tag_name }}'
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid release tag: $tag" >&2; exit 1; }
+          version="${tag#v}"
+          IFS=. read -r major minor patch <<< "$version"
+          (( minor <= 999 && patch <= 999 )) || { echo 'Android version is out of range.' >&2; exit 1; }
+          code=$((major * 1000000 + minor * 1000 + patch))
+          (( code > 0 && code <= 2100000000 )) || { echo 'Android version code is out of range.' >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+      - name: Build Android ARM64 preview APK
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/android/rust/target
+        run: |
+          cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release --locked --manifest-path android/rust/Cargo.toml
+          node scripts/android-notices.mjs
+          chmod +x android/gradlew
+          ./android/gradlew -p android --no-daemon \
+            -PliraVersionName=${{ steps.version.outputs.version }}-preview \
+            -PliraVersionCode=${{ steps.version.outputs.code }} \
+            -PliraAbis=arm64-v8a assembleDebug
+          mkdir -p dist/android
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/Lira-Clean-Android-ARM64-preview.apk
+          unzip -t dist/android/Lira-Clean-Android-ARM64-preview.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-preview-apk
+          path: dist/android/Lira-Clean-Android-ARM64-preview.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  attach:
+    if: github.event.release.prerelease == false
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*'
+          path: dist
+          merge-multiple: true
+      - name: Verify packages and upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          installer='dist/Lira-Clean-Nativo-Windows-x64-Setup.exe'
+          apk='dist/Lira-Clean-Android-ARM64-preview.apk'
+          test -s "$installer"
+          test -s "$apk"
+          test "$(dd if="$installer" bs=1 count=2 2>/dev/null)" = 'MZ'
+          unzip -t "$apk"
+          sha256sum "$installer" "$apk" > dist/SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" "$installer" "$apk" dist/SHA256SUMS.txt --repo "$GH_REPO" --clobber
