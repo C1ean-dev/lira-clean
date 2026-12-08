@@ -2,15 +2,23 @@
 //!
 //! Uso:
 //!   lira-guest --invite '<LIRA-ALL:...|lira://join?invite=...|SALA>' \
-//!              --name Clean [--identity-file caminho] [--channel general]
+//!              --name Clean [--identity-file caminho] [--channel general] \
+//!              [--signaling-url ws://127.0.0.1:9000/peerjs] \
+//!              [--turn-url turn:127.0.0.1:3478?transport=tcp \
+//!               --turn-user lira --turn-pass lira-local --ice-relay-only] \
+//!              [--voice-tone 440] [--screen-test]
 //! Linhas do stdin viram chat de grupo cifrado no canal; eventos da sala
-//! são impressos no stdout. A identidade P-256 é persistida (hex do
-//! escalar) no arquivo indicado, criado com permissão 0600 no Unix.
+//! são impressos no stdout. Mídia mesh (voz/tela) é aceita/iniciada com
+//! pares elegíveis; estatísticas recebidas saem como linhas parseáveis
+//! `MEDIA {json}` e conexões como `MEDIA_CONNECTED {json}`. A identidade
+//! P-256 é persistida (hex do escalar) no arquivo indicado, criado com
+//! permissão 0600 no Unix.
 
 use std::io::{BufRead, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lira_clean::lira_compat::transport::{GuestConfig, GuestEvent, connect_guest};
+use lira_clean::lira_compat::IceServer;
+use lira_clean::lira_compat::transport::{GuestConfig, GuestEvent, MediaConfig, connect_guest};
 use lira_clean::lira_compat::{Identity, parse_invite};
 
 fn now_ms() -> i64 {
@@ -56,6 +64,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut name = "Clean".to_string();
     let mut channel = "general".to_string();
     let mut identity_file: Option<String> = None;
+    let mut signaling_url: Option<String> = None;
+    let mut turn_url: Option<String> = None;
+    let mut turn_user: Option<String> = None;
+    let mut turn_pass: Option<String> = None;
+    let mut ice_relay_only = false;
+    let mut voice_tone_hz: Option<f32> = None;
+    let mut screen_test = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -75,6 +90,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 index += 1;
                 identity_file = args.get(index).cloned();
             }
+            "--signaling-url" => {
+                index += 1;
+                signaling_url = args.get(index).cloned();
+            }
+            "--turn-url" => {
+                index += 1;
+                turn_url = args.get(index).cloned();
+            }
+            "--turn-user" => {
+                index += 1;
+                turn_user = args.get(index).cloned();
+            }
+            "--turn-pass" => {
+                index += 1;
+                turn_pass = args.get(index).cloned();
+            }
+            "--ice-relay-only" => ice_relay_only = true,
+            "--voice-tone" => {
+                index += 1;
+                voice_tone_hz = args
+                    .get(index)
+                    .and_then(|value| value.parse::<f32>().ok())
+                    .filter(|hz| *hz > 0.0 && *hz < 20_000.0);
+                if voice_tone_hz.is_none() {
+                    return Err("--voice-tone espera frequência em Hz (ex.: 440)".into());
+                }
+            }
+            "--screen-test" => screen_test = true,
             other => return Err(format!("argumento desconhecido: {other}").into()),
         }
         index += 1;
@@ -91,8 +134,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         name,
         game_id,
         identity,
-        signaling_url: None,
-        ice_servers: None,
+        signaling_url,
+        ice_servers: turn_url.map(|url| {
+            vec![IceServer {
+                urls: vec![url],
+                username: turn_user,
+                credential: turn_pass,
+            }]
+        }),
+        ice_relay_only,
+        media: MediaConfig {
+            enabled: true,
+            voice_tone_hz,
+            screen_test,
+            emit_video_frames: false,
+        },
     })
     .await?;
     println!(
@@ -139,6 +195,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             message.get("channelId").and_then(|v| v.as_str()).unwrap_or("?"),
                             message.get("senderName").and_then(|v| v.as_str()).unwrap_or("?"),
                             message.get("content").and_then(|v| v.as_str()).unwrap_or_default(),
+                        );
+                    }
+                    GuestEvent::MediaConnected { peer_id, kind, direction, e2ee_media } => {
+                        println!(
+                            "MEDIA_CONNECTED {}",
+                            serde_json::json!({
+                                "peerId": peer_id,
+                                "kind": kind,
+                                "direction": direction,
+                                "e2eeMedia": e2ee_media,
+                            })
+                        );
+                    }
+                    GuestEvent::MediaStats(stats) => {
+                        println!("MEDIA {}", stats.to_json());
+                    }
+                    GuestEvent::MediaVideoFrame { peer_id, codec, keyframe, data } => {
+                        println!(
+                            "MEDIA_FRAME {}",
+                            serde_json::json!({
+                                "peerId": peer_id,
+                                "codec": codec,
+                                "keyframe": keyframe,
+                                "bytes": data.len(),
+                            })
+                        );
+                    }
+                    GuestEvent::MediaClosed { peer_id, kind, reason } => {
+                        println!(
+                            "MEDIA_CLOSED {}",
+                            serde_json::json!({
+                                "peerId": peer_id,
+                                "kind": kind,
+                                "reason": reason,
+                            })
                         );
                     }
                     GuestEvent::System(text) => println!("sistema: {text}"),

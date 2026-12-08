@@ -24,23 +24,41 @@ use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::compat::TokioAsyncReadCompatExt;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::{APIBuilder, setting_engine::SettingEngine};
 use webrtc::data_channel::{RTCDataChannel, data_channel_init::RTCDataChannelInit};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::policy::bundle_policy::RTCBundlePolicy;
+use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+use webrtc::peer_connection::policy::rtcp_mux_policy::RTCRtcpMuxPolicy;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
+use super::media::{
+    AnnexBAccessUnits, VideoFrameAssembler, VoiceDecoder, VoiceEncoder, call_eligible,
+    drop_incoming_for_glare, embedded_signal, lira_media_sdp, media_answer_signal,
+    media_candidate_signal, media_offer_signal, parse_embedded_signal,
+};
 use super::{
     CompatError, GroupEnvelope, HandshakePayload, IceServer, Identity, PairwiseRatchets,
     ParsedInvite, PeerSignal, SIGNALING_HOST, SenderKeyDistribution, SenderKeys, SessionManager,
     TURN_CREDENTIALS_URL, TURN_METERED_URL, build_candidate_signal, build_group_chat_payload,
-    build_heartbeat_signal, build_leave_signal, build_offer_signal, build_player_join,
+    build_heartbeat_signal, build_leave_signal, build_offer_signal, build_player_join_at,
     default_stun_servers, dtls_fingerprint_from_sdp, fingerprint_of_public_key_b64, guest_peer_id,
     network_message, parse_peer_signal, parse_turn_response, random_uuid_v4, validate_chat_message,
 };
+
+pub use super::media::{EncodedVideoFrame, MediaConfig, MediaStats, VideoCodec};
 
 /// Teto do serializer JSON do PeerJS (chunkedMTU); acima disso o host
 /// recusa a mensagem.
@@ -82,7 +100,12 @@ pub struct PlayerInfo {
     pub identity_key: Option<String>,
     pub e2ee_version: u64,
     pub is_host: bool,
+    /// Posição/zona publicadas no roster (elegibilidade de mídia).
+    pub position: PlayerPosition,
+    pub is_screen_sharing: bool,
 }
+
+pub use super::media::PlayerPosition;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChannelInfo {
@@ -100,6 +123,31 @@ pub enum GuestEvent {
     Roster(Vec<PlayerInfo>),
     Channels(Vec<ChannelInfo>),
     Chat(Value),
+    /// Chamada de mídia mesh conectada (DTLS-SRTP; `e2ee_media` é
+    /// sempre `false` enquanto não há SFrame — ver docs/lira-compat.md).
+    MediaConnected {
+        peer_id: String,
+        /// `"main"` ou `"live-voice"`.
+        kind: String,
+        /// `"in"` ou `"out"`.
+        direction: String,
+        e2ee_media: bool,
+    },
+    /// Estatísticas cumulativas de uma trilha recebida (áudio/vídeo).
+    MediaStats(MediaStats),
+    /// Frame de vídeo codificado recebido (só com
+    /// `MediaConfig::emit_video_frames`): H264 Annex-B ou VP8 cru.
+    MediaVideoFrame {
+        peer_id: String,
+        codec: String,
+        keyframe: bool,
+        data: Vec<u8>,
+    },
+    MediaClosed {
+        peer_id: String,
+        kind: String,
+        reason: String,
+    },
     System(String),
     Closed(String),
 }
@@ -115,6 +163,10 @@ pub struct GuestConfig {
     /// ICE servers explícitos; `None` busca TURN nos endpoints do
     /// signaling e junta com os STUN padrão do Lira.
     pub ice_servers: Option<Vec<IceServer>>,
+    /// Só candidatos relay (TURN) no data channel e na mídia.
+    pub ice_relay_only: bool,
+    /// Voz/tela mesh (aceitar/iniciar chamadas, tom, tela sintética).
+    pub media: MediaConfig,
 }
 
 enum Command {
@@ -123,6 +175,8 @@ enum Command {
         content: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    SendScreenFrame(EncodedVideoFrame),
+    SetScreenSharing(bool),
     Close,
 }
 
@@ -164,6 +218,26 @@ impl GuestClient {
         result
             .await
             .map_err(|_| TransportError("cliente encerrado".to_string()))?
+    }
+
+    /// Envia um frame de tela já codificado para todas as chamadas
+    /// principais ativas (a captura/encode é do chamador; no Windows,
+    /// do native-prototype). Declare `set_screen_sharing(true)` antes
+    /// para o Lira exibir a tela.
+    pub async fn send_screen_frame(&self, frame: EncodedVideoFrame) -> Result<()> {
+        self.commands
+            .send(Command::SendScreenFrame(frame))
+            .await
+            .map_err(|_| TransportError("cliente encerrado".to_string()))
+    }
+
+    /// Declara (ou retira) `isScreenSharing` via `PLAYER_UPDATE`, como o
+    /// Lira faz ao compartilhar tela.
+    pub async fn set_screen_sharing(&self, sharing: bool) -> Result<()> {
+        self.commands
+            .send(Command::SetScreenSharing(sharing))
+            .await
+            .map_err(|_| TransportError("cliente encerrado".to_string()))
     }
 
     pub async fn close(self) {
@@ -306,6 +380,27 @@ fn fetch_turn_servers() -> Vec<IceServer> {
     servers
 }
 
+fn rtc_configuration(ice_servers: &[IceServer], relay_only: bool) -> RTCConfiguration {
+    RTCConfiguration {
+        ice_servers: ice_servers
+            .iter()
+            .map(|server| RTCIceServer {
+                urls: server.urls.clone(),
+                username: server.username.clone().unwrap_or_default(),
+                credential: server.credential.clone().unwrap_or_default(),
+            })
+            .collect(),
+        ice_transport_policy: if relay_only {
+            RTCIceTransportPolicy::Relay
+        } else {
+            RTCIceTransportPolicy::All
+        },
+        bundle_policy: RTCBundlePolicy::MaxBundle,
+        rtcp_mux_policy: RTCRtcpMuxPolicy::Require,
+        ..Default::default()
+    }
+}
+
 /// Conecta como convidado e só retorna depois do handshake E2EE com o
 /// host verificado e do `PLAYER_JOIN` enviado.
 pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
@@ -347,17 +442,7 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
     settings.set_include_loopback_candidate(true);
     settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
     let api = APIBuilder::new().with_setting_engine(settings).build();
-    let rtc_config = RTCConfiguration {
-        ice_servers: ice_servers
-            .iter()
-            .map(|server| RTCIceServer {
-                urls: server.urls.clone(),
-                username: server.username.clone().unwrap_or_default(),
-                credential: server.credential.clone().unwrap_or_default(),
-            })
-            .collect(),
-        ..Default::default()
-    };
+    let rtc_config = rtc_configuration(&ice_servers, config.ice_relay_only);
     let peer = Arc::new(
         api.new_peer_connection(rtc_config)
             .await
@@ -505,6 +590,7 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
                     src,
                     connection_id: answer_connection,
                     sdp,
+                    ..
                 }) if src == invite.host_peer_id && answer_connection == connection_id => {
                     remote_sdp = Some(sdp);
                 }
@@ -512,6 +598,7 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
                     src,
                     connection_id: candidate_connection,
                     candidate,
+                    ..
                 }) if src == invite.host_peer_id && candidate_connection == connection_id => {
                     if queued_candidates.len() < 64 {
                         queued_candidates.push(candidate);
@@ -566,6 +653,7 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
                         src,
                         connection_id: candidate_connection,
                         candidate,
+                        ..
                     })) if src == invite.host_peer_id
                         && candidate_connection == connection_id =>
                     {
@@ -594,7 +682,16 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
     let (events_tx, events_rx) = mpsc::channel::<GuestEvent>(256);
     let (commands_tx, commands_rx) = mpsc::channel::<Command>(32);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+    let (media_internal_tx, media_internal_rx) = mpsc::channel::<MediaInternal>(64);
     let state = GuestState {
+        ice_servers,
+        media_calls: BTreeMap::new(),
+        media_attempts: BTreeMap::new(),
+        media_internal_tx,
+        media_announced: false,
+        local_position: PlayerPosition::default(),
+        positioned_near_host: false,
+        pending_media_candidates: BTreeMap::new(),
         config,
         peer_id: peer_id.clone(),
         connection_id,
@@ -613,7 +710,13 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
         events: events_tx,
         ready: Some(ready_tx),
     };
-    tokio::spawn(state.run(ws_incoming, dc_rx, closed_rx, commands_rx));
+    tokio::spawn(state.run(
+        ws_incoming,
+        dc_rx,
+        closed_rx,
+        commands_rx,
+        media_internal_rx,
+    ));
     match tokio::time::timeout(Duration::from_secs(20), ready_rx).await {
         Ok(Ok(Ok(()))) => Ok(GuestClient {
             peer_id,
@@ -627,6 +730,365 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
     }
 }
 
+// ------------------------------------------------------------ mídia mesh
+
+enum MediaInternal {
+    Connected {
+        peer_id: String,
+        kind: String,
+        connection_id: String,
+    },
+    Closed {
+        peer_id: String,
+        kind: String,
+        connection_id: String,
+        reason: String,
+    },
+}
+
+struct MediaCall {
+    connection_id: String,
+    outgoing: bool,
+    pc: Arc<RTCPeerConnection>,
+    video_track: Option<Arc<TrackLocalStaticSample>>,
+    created: tokio::time::Instant,
+    connected: bool,
+    remote_set: bool,
+    queued_candidates: Vec<Value>,
+    candidate_gate: Arc<Mutex<Option<Vec<Value>>>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl MediaCall {
+    async fn shutdown(mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        let _ = self.pc.close().await;
+    }
+}
+
+/// API WebRTC de mídia: Opus + H264 > VP9 > VP8 (ordem de registro é a
+/// preferência no SDP), interceptores padrão (NACK/PLI/TWCC).
+fn media_api() -> Result<webrtc::api::API> {
+    let mut media_engine = MediaEngine::default();
+    let video_feedback = vec![
+        webrtc::rtp_transceiver::RTCPFeedback {
+            typ: "goog-remb".to_string(),
+            parameter: String::new(),
+        },
+        webrtc::rtp_transceiver::RTCPFeedback {
+            typ: "ccm".to_string(),
+            parameter: "fir".to_string(),
+        },
+        webrtc::rtp_transceiver::RTCPFeedback {
+            typ: "nack".to_string(),
+            parameter: String::new(),
+        },
+        webrtc::rtp_transceiver::RTCPFeedback {
+            typ: "nack".to_string(),
+            parameter: "pli".to_string(),
+        },
+    ];
+    let codecs = [
+        (
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: "audio/opus".to_string(),
+                    clock_rate: 48000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_string(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        ),
+        (
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: "video/H264".to_string(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line:
+                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+                            .to_string(),
+                    rtcp_feedback: video_feedback.clone(),
+                },
+                payload_type: 102,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        ),
+        (
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: "video/VP9".to_string(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line: "profile-id=0".to_string(),
+                    rtcp_feedback: video_feedback.clone(),
+                },
+                payload_type: 98,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        ),
+        (
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: "video/VP8".to_string(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line: String::new(),
+                    rtcp_feedback: video_feedback,
+                },
+                payload_type: 96,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        ),
+    ];
+    for (codec, kind) in codecs {
+        media_engine
+            .register_codec(codec, kind)
+            .map_err(|error| TransportError(error.to_string()))?;
+    }
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)
+        .map_err(|error| TransportError(error.to_string()))?;
+    let mut settings = SettingEngine::default();
+    settings.set_include_loopback_candidate(true);
+    settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
+    Ok(APIBuilder::new()
+        .with_setting_engine(settings)
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .build())
+}
+
+/// Envia um sinal de mídia pela rota embutida no data channel do host
+/// (como o `directSignaling` do Lira, que encaminha entre convidados);
+/// cai para o PeerServer se o pacote não couber no JSON do PeerJS ou o
+/// canal falhar. Uma rota só por sinal: duplicar OFFER fecha a chamada
+/// existente no PeerJS do outro lado.
+async fn send_media_signal_route(
+    channel: &Arc<RTCDataChannel>,
+    ws_sender: &Arc<Mutex<WsSender>>,
+    src: &str,
+    signal: &Value,
+) -> Result<()> {
+    let embedded = embedded_signal(src, signal);
+    if let Ok(bytes) = serde_json::to_vec(&embedded) {
+        if bytes.len() <= MAX_JSON_MESSAGE_BYTES && channel.send(&Bytes::from(bytes)).await.is_ok()
+        {
+            return Ok(());
+        }
+    }
+    ws_send(ws_sender, signal).await
+}
+
+fn spawn_audio_sender(
+    track: Arc<TrackLocalStaticSample>,
+    tone_hz: Option<f32>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(mut encoder) = VoiceEncoder::new(tone_hz) else {
+            return;
+        };
+        let mut interval = tokio::time::interval(super::media::VOICE_FRAME_DURATION);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut consecutive_errors = 0_u32;
+        loop {
+            interval.tick().await;
+            let Ok(frame) = encoder.next_frame() else {
+                return;
+            };
+            let sample = Sample {
+                data: Bytes::from(frame),
+                duration: super::media::VOICE_FRAME_DURATION,
+                ..Default::default()
+            };
+            match track.write_sample(&sample).await {
+                Ok(()) => consecutive_errors = 0,
+                Err(_) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors > 250 {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Tela sintética: ffmpeg externo gerando H264 Annex-B (testsrc 640x360
+/// 10 fps), access units alimentando a trilha. Sem ffmpeg, avisa e sai.
+/// A leitura do stdout roda numa thread (tokio sem feature `process`).
+fn spawn_screen_test_sender(
+    track: Arc<TrackLocalStaticSample>,
+    events: mpsc::Sender<GuestEvent>,
+) -> tokio::task::JoinHandle<()> {
+    let (unit_tx, mut unit_rx) = mpsc::channel::<Vec<u8>>(32);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut child = match std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=640x360:rate=10",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "baseline",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "10",
+                "-bf",
+                "0",
+                "-b:v",
+                "800k",
+                "-maxrate",
+                "800k",
+                "-bufsize",
+                "1600k",
+                "-x264-params",
+                "aud=1:repeat-headers=1",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = events.blocking_send(GuestEvent::System(format!(
+                    "tela sintética indisponível (ffmpeg): {error}"
+                )));
+                return;
+            }
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            return;
+        };
+        let mut splitter = AnnexBAccessUnits::default();
+        let mut buffer = [0_u8; 16384];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    for unit in splitter.push(&buffer[..read]) {
+                        if unit_tx.blocking_send(unit).is_err() {
+                            let _ = child.kill();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+    });
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while let Some(unit) = unit_rx.recv().await {
+            ticker.tick().await;
+            let sample = Sample {
+                data: Bytes::from(unit),
+                duration: Duration::from_millis(100),
+                ..Default::default()
+            };
+            if track.write_sample(&sample).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Loop de recepção de uma trilha remota: conta pacotes/bytes, decodifica
+/// Opus medindo RMS/pico, monta frames de vídeo e emite estatísticas
+/// cumulativas (a cada ~1 s e no fim).
+fn spawn_media_receiver(
+    track: Arc<webrtc::track::track_remote::TrackRemote>,
+    peer_id: String,
+    events: mpsc::Sender<GuestEvent>,
+    emit_video_frames: bool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let codec = track.codec().capability.mime_type.clone();
+        let kind = if codec.to_ascii_lowercase().starts_with("audio/") {
+            "audio"
+        } else {
+            "video"
+        }
+        .to_string();
+        let mut stats = MediaStats {
+            peer_id: peer_id.clone(),
+            kind: kind.clone(),
+            codec: codec.clone(),
+            packets: 0,
+            bytes: 0,
+            audio_rms: 0.0,
+            audio_peak: 0.0,
+            frames: 0,
+            keyframes: 0,
+        };
+        let mut decoder = VoiceDecoder::new();
+        let mut assembler = VideoFrameAssembler::default();
+        let mut energy_sum_squares = 0.0_f64;
+        let mut energy_packets = 0_u64;
+        let mut buffer = vec![0_u8; 8192];
+        let mut last_emit = tokio::time::Instant::now();
+        loop {
+            let packet = match track.read(&mut buffer).await {
+                Ok((packet, _)) => packet,
+                Err(_) => break,
+            };
+            stats.packets += 1;
+            stats.bytes += packet.payload.len() as u64;
+            if kind == "audio" {
+                if let Some((rms, peak)) = decoder.decode_energy(&packet.payload) {
+                    energy_sum_squares += rms * rms;
+                    energy_packets += 1;
+                    stats.audio_rms = (energy_sum_squares / energy_packets as f64).sqrt();
+                    stats.audio_peak = stats.audio_peak.max(peak);
+                }
+            } else if let Some((frame, keyframe)) =
+                assembler.push(&codec, &packet.payload, packet.header.marker)
+            {
+                if emit_video_frames {
+                    let _ = events
+                        .send(GuestEvent::MediaVideoFrame {
+                            peer_id: peer_id.clone(),
+                            codec: codec.clone(),
+                            keyframe,
+                            data: frame,
+                        })
+                        .await;
+                }
+            }
+            if kind == "video" {
+                stats.frames = assembler.frames;
+                stats.keyframes = assembler.keyframes;
+            }
+            if last_emit.elapsed() >= Duration::from_secs(1) {
+                last_emit = tokio::time::Instant::now();
+                let _ = events.send(GuestEvent::MediaStats(stats.clone())).await;
+            }
+        }
+        if stats.packets > 0 {
+            let _ = events.send(GuestEvent::MediaStats(stats)).await;
+        }
+    })
+}
+
 struct PendingChat {
     channel_id: String,
     content: String,
@@ -636,6 +1098,14 @@ struct PendingChat {
 
 struct GuestState {
     config: GuestConfig,
+    ice_servers: Vec<IceServer>,
+    media_calls: BTreeMap<(String, String), MediaCall>,
+    media_attempts: BTreeMap<String, (u32, tokio::time::Instant)>,
+    media_internal_tx: mpsc::Sender<MediaInternal>,
+    media_announced: bool,
+    local_position: PlayerPosition,
+    positioned_near_host: bool,
+    pending_media_candidates: BTreeMap<String, Vec<Value>>,
     peer_id: String,
     connection_id: String,
     local_dtls: Option<String>,
@@ -712,17 +1182,20 @@ impl GuestState {
         if peer_id == self.host_peer_id() && !self.joined {
             let fingerprint = session.remote_fingerprint.clone();
             let sas_code = session.sas_code.clone();
-            let join = build_player_join(
+            let join = build_player_join_at(
                 &self.peer_id,
                 &self.config.game_id,
                 &self.config.name,
                 &self.config.identity,
                 now_ms(),
+                self.local_position.x,
+                self.local_position.y,
             );
             match join {
                 Ok(join) => match self.send_dc(&join).await {
                     Ok(()) => {
                         self.joined = true;
+                        self.announce_media_state().await;
                         let _ = self
                             .events
                             .send(GuestEvent::HostVerified {
@@ -888,10 +1361,64 @@ impl GuestState {
         }
     }
 
+    async fn handle_media_signal(&mut self, src: &str, signal: &Value) {
+        let payload = signal.get("payload").cloned().unwrap_or(Value::Null);
+        if payload.get("type").and_then(Value::as_str) != Some("media") {
+            return;
+        }
+        let connection_id = payload
+            .get("connectionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        match signal.get("type").and_then(Value::as_str) {
+            Some("OFFER") => {
+                let sdp = payload
+                    .pointer("/sdp/sdp")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let metadata = payload.get("metadata").cloned().unwrap_or(Value::Null);
+                self.handle_media_offer(src, &connection_id, &sdp, &metadata)
+                    .await;
+            }
+            Some("ANSWER") => {
+                let sdp = payload
+                    .pointer("/sdp/sdp")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                self.handle_media_answer(src, &connection_id, &sdp).await;
+            }
+            Some("CANDIDATE") => {
+                if let Some(candidate) = payload.get("candidate").cloned() {
+                    self.handle_media_candidate(src, &connection_id, candidate)
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn handle_dc_message(&mut self, bytes: &[u8]) {
         let Ok(message) = serde_json::from_slice::<Value>(bytes) else {
             return;
         };
+        // Sinalização direta embutida (directSignaling do Lira): o host
+        // encaminha OFFER/ANSWER/CANDIDATE de mídia entre convidados.
+        if message.get("__liraSignalHello").is_some() {
+            return;
+        }
+        if message.get("__liraSignal").is_some() {
+            if let Some((src, dst, inner)) = parse_embedded_signal(&message) {
+                if dst == self.peer_id
+                    && (src == self.host_peer_id() || self.roster.contains_key(&src))
+                {
+                    self.handle_media_signal(&src, &inner).await;
+                }
+            }
+            return;
+        }
         let Some(kind) = message.get("type").and_then(Value::as_str) else {
             return;
         };
@@ -938,26 +1465,53 @@ impl GuestState {
                         sender_id.clone()
                     };
                     if !peer_id.is_empty() && peer_id != self.peer_id && self.roster.len() < 512 {
+                        let existing = self.roster.get(&peer_id).cloned();
+                        let text_field = |field: &str| {
+                            player
+                                .get(field)
+                                .and_then(Value::as_str)
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_string)
+                        };
+                        let position =
+                            PlayerPosition {
+                                x: player.get("x").and_then(Value::as_f64).unwrap_or_else(|| {
+                                    existing.as_ref().map_or(0.0, |p| p.position.x)
+                                }),
+                                y: player.get("y").and_then(Value::as_f64).unwrap_or_else(|| {
+                                    existing.as_ref().map_or(0.0, |p| p.position.y)
+                                }),
+                                zone_id: text_field("currentZoneId").or_else(|| {
+                                    existing.as_ref().and_then(|p| p.position.zone_id.clone())
+                                }),
+                                house_id: text_field("currentHouseId").or_else(|| {
+                                    existing.as_ref().and_then(|p| p.position.house_id.clone())
+                                }),
+                            };
                         let info = PlayerInfo {
                             name: player
                                 .get("name")
                                 .and_then(Value::as_str)
-                                .unwrap_or("Player")
-                                .chars()
-                                .take(64)
-                                .collect(),
-                            identity_key: player
-                                .get("identityKey")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
+                                .map(|name| name.chars().take(64).collect())
+                                .or_else(|| existing.as_ref().map(|p| p.name.clone()))
+                                .unwrap_or_else(|| "Player".to_string()),
+                            identity_key: text_field("identityKey")
+                                .or_else(|| existing.as_ref().and_then(|p| p.identity_key.clone())),
                             e2ee_version: player
                                 .get("e2eeVersion")
                                 .and_then(Value::as_u64)
-                                .unwrap_or(0),
+                                .unwrap_or_else(|| existing.as_ref().map_or(0, |p| p.e2ee_version)),
                             is_host: peer_id == self.host_peer_id(),
+                            position,
+                            is_screen_sharing: player
+                                .get("isScreenSharing")
+                                .and_then(Value::as_bool)
+                                .unwrap_or_else(|| {
+                                    existing.as_ref().is_some_and(|p| p.is_screen_sharing)
+                                }),
                             peer_id: peer_id.clone(),
                         };
-                        let is_new = !self.roster.contains_key(&peer_id);
+                        let is_new = existing.is_none();
                         self.roster.insert(peer_id.clone(), info);
                         let roster: Vec<PlayerInfo> = self.roster.values().cloned().collect();
                         let _ = self.events.send(GuestEvent::Roster(roster)).await;
@@ -968,8 +1522,55 @@ impl GuestState {
                         {
                             let _ = self.start_handshake_with(&peer_id).await;
                         }
+                        // Sem mapa (MAP_SYNC não cabe no canal JSON), o
+                        // convidado se posiciona junto ao host no corredor:
+                        // é onde um cliente novo apareceria (spawn) e o que
+                        // torna a chamada de proximidade elegível. Host em
+                        // zona/casa não é seguido (lock/knock são dele).
+                        if peer_id == self.host_peer_id() && !self.positioned_near_host {
+                            let host = self.roster[&peer_id].position.clone();
+                            if host.zone_id.is_none() && host.house_id.is_none() {
+                                self.positioned_near_host = true;
+                                self.local_position = host.clone();
+                                let _ = self
+                                    .send_dc(&network_message(
+                                        "PLAYER_UPDATE",
+                                        &self.peer_id.clone(),
+                                        serde_json::json!({ "player": {
+                                            "id": self.peer_id,
+                                            "x": host.x, "y": host.y,
+                                            "currentZoneId": null, "currentHouseId": null,
+                                        }}),
+                                        now_ms(),
+                                    ))
+                                    .await;
+                                let _ = self
+                                    .send_dc(&network_message(
+                                        "PLAYER_MOVE",
+                                        &self.peer_id.clone(),
+                                        serde_json::json!({
+                                            "x": host.x, "y": host.y,
+                                            "direction": "down", "isMoving": false,
+                                        }),
+                                        now_ms(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                        self.reconcile_media().await;
                     }
                 }
+            }
+            "PLAYER_MOVE" => {
+                if let Some(player) = self.roster.get_mut(&sender_id) {
+                    if let Some(x) = payload.get("x").and_then(Value::as_f64) {
+                        player.position.x = x;
+                    }
+                    if let Some(y) = payload.get("y").and_then(Value::as_f64) {
+                        player.position.y = y;
+                    }
+                }
+                self.reconcile_media().await;
             }
             "PLAYER_LEAVE" => {
                 let peer_id = payload
@@ -977,6 +1578,10 @@ impl GuestState {
                     .and_then(Value::as_str)
                     .unwrap_or(&sender_id)
                     .to_string();
+                self.close_media_call(&peer_id, "main", "participante saiu")
+                    .await;
+                self.close_media_call(&peer_id, "live-voice", "participante saiu")
+                    .await;
                 if self.roster.remove(&peer_id).is_some() {
                     self.sessions.remove_peer(&peer_id);
                     self.ratchets.remove_session(&peer_id);
@@ -1153,13 +1758,551 @@ impl GuestState {
         Ok(true)
     }
 
+    async fn send_media_signal(&self, signal: &Value) -> Result<()> {
+        send_media_signal_route(&self.channel, &self.ws_sender, &self.peer_id, signal).await
+    }
+
+    async fn flush_media_candidates(&self, peer_id: &str, kind: &str) {
+        let Some(call) = self
+            .media_calls
+            .get(&(peer_id.to_string(), kind.to_string()))
+        else {
+            return;
+        };
+        let connection_id = call.connection_id.clone();
+        let held = call.candidate_gate.lock().await.take().unwrap_or_default();
+        for candidate in held {
+            let _ = self
+                .send_media_signal(&media_candidate_signal(peer_id, &connection_id, candidate))
+                .await;
+        }
+    }
+
+    async fn close_media_call(&mut self, peer_id: &str, kind: &str, reason: &str) {
+        if let Some(call) = self
+            .media_calls
+            .remove(&(peer_id.to_string(), kind.to_string()))
+        {
+            call.shutdown().await;
+            let _ = self
+                .events
+                .send(GuestEvent::MediaClosed {
+                    peer_id: peer_id.to_string(),
+                    kind: kind.to_string(),
+                    reason: reason.to_string(),
+                })
+                .await;
+        }
+    }
+
+    /// Cria a PeerConnection de mídia (áudio sempre; vídeo na chamada
+    /// principal) com trilhas de envio e recepção ligadas.
+    async fn create_media_call(
+        &mut self,
+        peer_id: &str,
+        kind: &str,
+        outgoing: bool,
+        connection_id: String,
+    ) -> Result<()> {
+        let api = media_api()?;
+        let pc = Arc::new(
+            api.new_peer_connection(rtc_configuration(
+                &self.ice_servers,
+                self.config.ice_relay_only,
+            ))
+            .await
+            .map_err(|error| TransportError(error.to_string()))?,
+        );
+        let stream_id = "lira-clean".to_string();
+        let audio_track = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: "audio/opus".to_string(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_string(),
+                rtcp_feedback: vec![],
+            },
+            format!("audio-{connection_id}"),
+            stream_id.clone(),
+        ));
+        pc.add_track(audio_track.clone())
+            .await
+            .map_err(|error| TransportError(error.to_string()))?;
+        let video_track = if kind == "main" {
+            let track = Arc::new(TrackLocalStaticSample::new(
+                RTCRtpCodecCapability {
+                    mime_type: "video/H264".to_string(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line:
+                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+                            .to_string(),
+                    rtcp_feedback: vec![],
+                },
+                format!("video-{connection_id}"),
+                stream_id,
+            ));
+            pc.add_track(track.clone())
+                .await
+                .map_err(|error| TransportError(error.to_string()))?;
+            Some(track)
+        } else {
+            None
+        };
+
+        // Trickle ICE com gate até o OFFER/ANSWER sair (o PeerJS descarta
+        // CANDIDATE de conexão desconhecida).
+        let candidate_gate: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(Some(Vec::new())));
+        {
+            let channel = self.channel.clone();
+            let ws_sender = self.ws_sender.clone();
+            let src = self.peer_id.clone();
+            let dst = peer_id.to_string();
+            let connection_id = connection_id.clone();
+            let candidate_gate = candidate_gate.clone();
+            pc.on_ice_candidate(Box::new(move |candidate| {
+                let channel = channel.clone();
+                let ws_sender = ws_sender.clone();
+                let src = src.clone();
+                let dst = dst.clone();
+                let connection_id = connection_id.clone();
+                let candidate_gate = candidate_gate.clone();
+                Box::pin(async move {
+                    if let Some(candidate) = candidate {
+                        if let Ok(mut init) = candidate.to_json() {
+                            if init.sdp_mid.as_deref() == Some("") {
+                                init.sdp_mid = Some("0".to_string());
+                            }
+                            if let Ok(value) = serde_json::to_value(&init) {
+                                let queued = {
+                                    let mut gate = candidate_gate.lock().await;
+                                    match gate.as_mut() {
+                                        Some(queue) => {
+                                            if queue.len() < 64 {
+                                                queue.push(value.clone());
+                                            }
+                                            true
+                                        }
+                                        None => false,
+                                    }
+                                };
+                                if !queued {
+                                    let _ = send_media_signal_route(
+                                        &channel,
+                                        &ws_sender,
+                                        &src,
+                                        &media_candidate_signal(&dst, &connection_id, value),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                })
+            }));
+        }
+        {
+            let events = self.events.clone();
+            let peer_id = peer_id.to_string();
+            let emit_video_frames = self.config.media.emit_video_frames;
+            pc.on_track(Box::new(move |track, _receiver, _transceiver| {
+                let codec = track.codec().capability.mime_type.to_ascii_lowercase();
+                // RTX/RED/ULPFEC não são mídia exibível; drena sem stats.
+                if !codec.ends_with("/rtx")
+                    && !codec.ends_with("/red")
+                    && !codec.ends_with("/ulpfec")
+                {
+                    spawn_media_receiver(track, peer_id.clone(), events.clone(), emit_video_frames);
+                }
+                Box::pin(async {})
+            }));
+        }
+        {
+            let internal = self.media_internal_tx.clone();
+            let peer_id = peer_id.to_string();
+            let kind = kind.to_string();
+            let connection_id = connection_id.clone();
+            pc.on_peer_connection_state_change(Box::new(move |state| {
+                let internal = internal.clone();
+                let peer_id = peer_id.clone();
+                let kind = kind.clone();
+                let connection_id = connection_id.clone();
+                Box::pin(async move {
+                    match state {
+                        RTCPeerConnectionState::Connected => {
+                            let _ = internal
+                                .send(MediaInternal::Connected {
+                                    peer_id,
+                                    kind,
+                                    connection_id,
+                                })
+                                .await;
+                        }
+                        RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                            let _ = internal
+                                .send(MediaInternal::Closed {
+                                    peer_id,
+                                    kind,
+                                    connection_id,
+                                    reason: format!("WebRTC {state}"),
+                                })
+                                .await;
+                        }
+                        _ => {}
+                    }
+                })
+            }));
+        }
+
+        let mut tasks = Vec::new();
+        // Voz: tom sintético na chamada principal; silêncio no resto
+        // (mutado como o Lira, mas com RTP fluindo para readiness).
+        let tone = if kind == "main" {
+            self.config.media.voice_tone_hz
+        } else {
+            None
+        };
+        tasks.push(spawn_audio_sender(audio_track, tone));
+        if kind == "main" && self.config.media.screen_test {
+            if let Some(track) = &video_track {
+                tasks.push(spawn_screen_test_sender(track.clone(), self.events.clone()));
+            }
+        }
+        self.media_calls.insert(
+            (peer_id.to_string(), kind.to_string()),
+            MediaCall {
+                connection_id,
+                outgoing,
+                pc,
+                video_track,
+                created: tokio::time::Instant::now(),
+                connected: false,
+                remote_set: false,
+                queued_candidates: Vec::new(),
+                candidate_gate,
+                tasks,
+            },
+        );
+        Ok(())
+    }
+
+    async fn dial_media(&mut self, peer_id: &str) -> Result<()> {
+        let connection_id = format!("mc_{}", random_uuid_v4()?.replace('-', ""));
+        self.create_media_call(peer_id, "main", true, connection_id.clone())
+            .await?;
+        let result = async {
+            let pc = self
+                .media_calls
+                .get(&(peer_id.to_string(), "main".to_string()))
+                .map(|call| call.pc.clone())
+                .ok_or_else(|| TransportError("chamada de mídia sumiu".to_string()))?;
+            let offer = pc
+                .create_offer(None)
+                .await
+                .map_err(|error| TransportError(error.to_string()))?;
+            // webrtc-rs recusa set_local_description com SDP alterado
+            // (ErrSDPDoesNotMatchOffer); o transform do Lira vai só no
+            // SDP enviado ao par, como o sdpTransform do PeerJS.
+            let sdp = lira_media_sdp(&offer.sdp);
+            pc.set_local_description(offer)
+                .await
+                .map_err(|error| TransportError(error.to_string()))?;
+            self.send_media_signal(&media_offer_signal(peer_id, &connection_id, &sdp))
+                .await
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.flush_media_candidates(peer_id, "main").await;
+                Ok(())
+            }
+            Err(error) => {
+                self.close_media_call(peer_id, "main", &format!("falha ao discar: {error}"))
+                    .await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn handle_media_offer(
+        &mut self,
+        src: &str,
+        connection_id: &str,
+        sdp: &str,
+        metadata: &Value,
+    ) {
+        if !self.config.media.enabled || !self.joined {
+            return;
+        }
+        if src != self.host_peer_id() && !self.roster.contains_key(src) {
+            return;
+        }
+        let kind = metadata
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_string();
+        if kind != "main" && kind != "live-voice" {
+            return;
+        }
+        // Sem SFrame não decodificamos mídia transformada: recusa a
+        // chamada protegida e redisca anunciando e2eeMedia:false, que o
+        // Lira aceita com alerta (só DTLS-SRTP).
+        if metadata.get("e2eeMedia").and_then(Value::as_bool) == Some(true) {
+            let _ = self
+                .events
+                .send(GuestEvent::System(format!(
+                    "chamada de mídia de {src} recusada: e2eeMedia=true sem SFrame neste cliente; rediscando com e2eeMedia=false"
+                )))
+                .await;
+            self.media_attempts.remove(src);
+            self.reconcile_media().await;
+            return;
+        }
+        let key = (src.to_string(), kind.clone());
+        if let Some(existing) = self.media_calls.get(&key) {
+            if existing.connection_id == connection_id {
+                return; // duplicada (PeerServer + embutida)
+            }
+            if kind == "main" && drop_incoming_for_glare(&self.peer_id, src, existing.outgoing) {
+                return;
+            }
+            self.close_media_call(src, &kind, "substituída por nova chamada")
+                .await;
+        }
+        let result = async {
+            self.create_media_call(src, &kind, false, connection_id.to_string())
+                .await?;
+            let pc = self
+                .media_calls
+                .get(&key)
+                .map(|call| call.pc.clone())
+                .ok_or_else(|| TransportError("chamada de mídia sumiu".to_string()))?;
+            let offer = RTCSessionDescription::offer(sdp.to_string())
+                .map_err(|error| TransportError(error.to_string()))?;
+            pc.set_remote_description(offer)
+                .await
+                .map_err(|error| TransportError(error.to_string()))?;
+            if let Some(call) = self.media_calls.get_mut(&key) {
+                call.remote_set = true;
+            }
+            self.apply_pending_media_candidates(src, &kind).await;
+            let answer = pc
+                .create_answer(None)
+                .await
+                .map_err(|error| TransportError(error.to_string()))?;
+            let answer_sdp = lira_media_sdp(&answer.sdp);
+            pc.set_local_description(answer)
+                .await
+                .map_err(|error| TransportError(error.to_string()))?;
+            self.send_media_signal(&media_answer_signal(src, connection_id, &answer_sdp))
+                .await
+        }
+        .await;
+        match result {
+            Ok(()) => self.flush_media_candidates(src, &kind).await,
+            Err(error) => {
+                self.close_media_call(src, &kind, &format!("falha ao atender: {error}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn apply_pending_media_candidates(&mut self, peer_id: &str, kind: &str) {
+        let key = (peer_id.to_string(), kind.to_string());
+        let Some(call) = self.media_calls.get_mut(&key) else {
+            return;
+        };
+        let connection_id = call.connection_id.clone();
+        let mut candidates = std::mem::take(&mut call.queued_candidates);
+        if let Some(pending) = self.pending_media_candidates.remove(&connection_id) {
+            candidates.extend(pending);
+        }
+        let pc = call.pc.clone();
+        for candidate in candidates {
+            if let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(candidate) {
+                let _ = pc.add_ice_candidate(init).await;
+            }
+        }
+    }
+
+    async fn handle_media_answer(&mut self, src: &str, connection_id: &str, sdp: &str) {
+        let key = self
+            .media_calls
+            .iter()
+            .find(|((peer, _), call)| peer == src && call.connection_id == connection_id)
+            .map(|(key, _)| key.clone());
+        let Some(key) = key else {
+            return;
+        };
+        if self
+            .media_calls
+            .get(&key)
+            .is_some_and(|call| call.remote_set)
+        {
+            return;
+        }
+        let pc = match self.media_calls.get(&key) {
+            Some(call) => call.pc.clone(),
+            None => return,
+        };
+        let answer = match RTCSessionDescription::answer(sdp.to_string()) {
+            Ok(answer) => answer,
+            Err(_) => return,
+        };
+        if pc.set_remote_description(answer).await.is_ok() {
+            if let Some(call) = self.media_calls.get_mut(&key) {
+                call.remote_set = true;
+            }
+            let (peer_id, kind) = key;
+            self.apply_pending_media_candidates(&peer_id, &kind).await;
+        }
+    }
+
+    async fn handle_media_candidate(&mut self, src: &str, connection_id: &str, candidate: Value) {
+        let key = self
+            .media_calls
+            .iter()
+            .find(|((peer, _), call)| peer == src && call.connection_id == connection_id)
+            .map(|(key, _)| key.clone());
+        match key {
+            Some(key) => {
+                let (pc, remote_set) = match self.media_calls.get(&key) {
+                    Some(call) => (call.pc.clone(), call.remote_set),
+                    None => return,
+                };
+                if remote_set {
+                    if let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(candidate) {
+                        let _ = pc.add_ice_candidate(init).await;
+                    }
+                } else if let Some(call) = self.media_calls.get_mut(&key) {
+                    if call.queued_candidates.len() < 64 {
+                        call.queued_candidates.push(candidate);
+                    }
+                }
+            }
+            None => {
+                // CANDIDATE antes do OFFER (trickle): guarda como o
+                // lost-messages do PeerJS.
+                if self.pending_media_candidates.len() <= 64 {
+                    let pending = self
+                        .pending_media_candidates
+                        .entry(connection_id.to_string())
+                        .or_default();
+                    if pending.len() < 64 {
+                        pending.push(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Disca para pares elegíveis sem chamada principal, encerra as de
+    /// saída que ficaram inelegíveis/expiradas. Chamadas de entrada não
+    /// são encerradas por posição (quem discou julgou a elegibilidade).
+    async fn reconcile_media(&mut self) {
+        if !self.config.media.enabled || !self.joined {
+            return;
+        }
+        let local = self.local_position.clone();
+        let mut to_close: Vec<(String, String)> = Vec::new();
+        for ((peer_id, kind), call) in &self.media_calls {
+            if kind != "main" || !call.outgoing {
+                continue;
+            }
+            let eligible = self
+                .roster
+                .get(peer_id)
+                .is_some_and(|player| call_eligible(&local, &player.position, true));
+            let negotiating_too_long =
+                !call.connected && call.created.elapsed() > Duration::from_secs(20);
+            if !eligible || negotiating_too_long {
+                to_close.push((peer_id.clone(), kind.clone()));
+            }
+        }
+        for (peer_id, kind) in to_close {
+            self.close_media_call(&peer_id, &kind, "inelegível ou negociação expirada")
+                .await;
+            self.media_attempts.insert(
+                peer_id,
+                (1, tokio::time::Instant::now() + Duration::from_secs(5)),
+            );
+        }
+        let now = tokio::time::Instant::now();
+        let targets: Vec<String> = self
+            .roster
+            .values()
+            .filter(|player| {
+                call_eligible(&local, &player.position, false)
+                    && !self
+                        .media_calls
+                        .contains_key(&(player.peer_id.clone(), "main".to_string()))
+                    && self
+                        .media_attempts
+                        .get(&player.peer_id)
+                        .is_none_or(|(attempts, next)| *attempts < 20 && now >= *next)
+            })
+            .map(|player| player.peer_id.clone())
+            .collect();
+        for peer_id in targets {
+            match self.dial_media(&peer_id).await {
+                Ok(()) => {
+                    self.media_attempts.remove(&peer_id);
+                }
+                Err(_) => {
+                    let attempts = self
+                        .media_attempts
+                        .get(&peer_id)
+                        .map(|(attempts, _)| *attempts)
+                        .unwrap_or(0)
+                        + 1;
+                    let backoff = Duration::from_secs((5 * u64::from(attempts)).min(30));
+                    self.media_attempts
+                        .insert(peer_id, (attempts, now + backoff));
+                }
+            }
+        }
+    }
+
+    /// Declara estado de mídia (tom/tela) via PLAYER_UPDATE parcial,
+    /// como o Lira faz ao desmutar/compartilhar.
+    async fn announce_media_state(&mut self) {
+        if self.media_announced || !self.joined {
+            return;
+        }
+        if self.config.media.voice_tone_hz.is_none() && !self.config.media.screen_test {
+            return;
+        }
+        self.media_announced = true;
+        let player = serde_json::json!({
+            "id": self.peer_id,
+            "isMuted": self.config.media.voice_tone_hz.is_none(),
+            "isCameraOff": !self.config.media.screen_test,
+            "isScreenSharing": self.config.media.screen_test,
+        });
+        let _ = self
+            .send_dc(&network_message(
+                "PLAYER_UPDATE",
+                &self.peer_id,
+                serde_json::json!({ "player": player }),
+                now_ms(),
+            ))
+            .await;
+    }
+
     async fn run(
         mut self,
         mut ws_incoming: mpsc::Receiver<String>,
         mut dc_incoming: mpsc::Receiver<Vec<u8>>,
         mut closed: mpsc::Receiver<String>,
         mut commands: mpsc::Receiver<Command>,
+        mut media_internal: mpsc::Receiver<MediaInternal>,
     ) {
+        // Registra o link de sinalização direta no host (sem o hello, o
+        // host descarta sinais embutidos e não encaminha os nossos).
+        let _ = self
+            .send_dc(&serde_json::json!({ "__liraSignalHello": 1 }))
+            .await;
         // Handshake com o host antes de qualquer PLAYER_JOIN.
         if let Err(error) = self
             .start_handshake_with(&self.host_peer_id().to_string())
@@ -1176,7 +2319,19 @@ impl GuestState {
             tokio::select! {
                 Some(text) = ws_incoming.recv() => {
                     match parse_peer_signal(&text) {
-                        Ok(PeerSignal::Candidate { src, connection_id, candidate })
+                        Ok(PeerSignal::Offer { src, connection_id, connection_type, sdp, metadata, .. })
+                            if connection_type == "media" => {
+                            self.handle_media_offer(&src, &connection_id, &sdp, &metadata).await;
+                        }
+                        Ok(PeerSignal::Answer { src, connection_id, connection_type, sdp })
+                            if connection_type == "media" => {
+                            self.handle_media_answer(&src, &connection_id, &sdp).await;
+                        }
+                        Ok(PeerSignal::Candidate { src, connection_id, connection_type, candidate })
+                            if connection_type == "media" => {
+                            self.handle_media_candidate(&src, &connection_id, candidate).await;
+                        }
+                        Ok(PeerSignal::Candidate { src, connection_id, candidate, .. })
                             if src == self.host_peer_id() && connection_id == self.connection_id => {
                             if let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(candidate) {
                                 let _ = self.peer.add_ice_candidate(init).await;
@@ -1187,7 +2342,45 @@ impl GuestState {
                             let _ = self.events.send(GuestEvent::Closed("host saiu".to_string())).await;
                             break;
                         }
+                        Ok(PeerSignal::Leave { src }) => {
+                            self.close_media_call(&src, "main", "par saiu do PeerServer").await;
+                            self.close_media_call(&src, "live-voice", "par saiu do PeerServer").await;
+                        }
                         _ => {}
+                    }
+                }
+                Some(internal) = media_internal.recv() => {
+                    match internal {
+                        MediaInternal::Connected { peer_id, kind, connection_id } => {
+                            let key = (peer_id.clone(), kind.clone());
+                            if let Some(call) = self.media_calls.get_mut(&key) {
+                                if call.connection_id == connection_id && !call.connected {
+                                    call.connected = true;
+                                    self.media_attempts.remove(&peer_id);
+                                    let direction = if call.outgoing { "out" } else { "in" };
+                                    let _ = self.events.send(GuestEvent::MediaConnected {
+                                        peer_id,
+                                        kind,
+                                        direction: direction.to_string(),
+                                        e2ee_media: false,
+                                    }).await;
+                                }
+                            }
+                        }
+                        MediaInternal::Closed { peer_id, kind, connection_id, reason } => {
+                            let key = (peer_id.clone(), kind.clone());
+                            let current = self.media_calls.get(&key)
+                                .is_some_and(|call| call.connection_id == connection_id);
+                            if current {
+                                self.close_media_call(&peer_id, &kind, &reason).await;
+                                let attempts = self.media_attempts.get(&peer_id)
+                                    .map(|(attempts, _)| *attempts).unwrap_or(0) + 1;
+                                self.media_attempts.insert(peer_id, (
+                                    attempts,
+                                    tokio::time::Instant::now() + Duration::from_secs(5),
+                                ));
+                            }
+                        }
                     }
                 }
                 Some(bytes) = dc_incoming.recv() => {
@@ -1208,6 +2401,31 @@ impl GuestState {
                             });
                             self.flush_pending_chats().await;
                         }
+                        Command::SendScreenFrame(frame) => {
+                            let sample = Sample {
+                                data: Bytes::from(frame.data),
+                                duration: frame.duration,
+                                ..Default::default()
+                            };
+                            for ((_, kind), call) in &self.media_calls {
+                                if kind == "main" {
+                                    if let Some(track) = &call.video_track {
+                                        let _ = track.write_sample(&sample).await;
+                                    }
+                                }
+                            }
+                        }
+                        Command::SetScreenSharing(sharing) => {
+                            let player = serde_json::json!({
+                                "id": self.peer_id,
+                                "isCameraOff": !sharing,
+                                "isScreenSharing": sharing,
+                            });
+                            let _ = self.send_dc(&network_message(
+                                "PLAYER_UPDATE", &self.peer_id,
+                                serde_json::json!({ "player": player }), now_ms(),
+                            )).await;
+                        }
                         Command::Close => break,
                     }
                 }
@@ -1218,6 +2436,7 @@ impl GuestState {
                         )).await;
                     }
                     self.flush_pending_chats().await;
+                    self.reconcile_media().await;
                 }
                 _ = ws_heartbeat.tick() => {
                     let _ = ws_send(&self.ws_sender, &build_heartbeat_signal()).await;
@@ -1229,6 +2448,11 @@ impl GuestState {
             let _ = ready.send(Err(TransportError(
                 "conexão encerrada antes do handshake".to_string(),
             )));
+        }
+        let media_keys: Vec<(String, String)> = self.media_calls.keys().cloned().collect();
+        for (peer_id, kind) in media_keys {
+            self.close_media_call(&peer_id, &kind, "cliente encerrado")
+                .await;
         }
         let _ = self
             .send_dc(&serde_json::json!({ "__peerData": { "type": "close" } }))
@@ -1247,10 +2471,84 @@ mod tests {
 
     /// Host fake em loopback: PeerServer WS local (soketto server) +
     /// PeerConnection webrtc-rs respondendo como o host do Lira
-    /// (handshake E2EE, PLAYER_JOIN, roster, canais, chat de grupo).
+    /// (handshake E2EE, PLAYER_JOIN, roster, canais, chat de grupo) e
+    /// atendendo a chamada de mídia mesh (tom Opus + tela sintética nos
+    /// dois sentidos, sinalização embutida no data channel).
     /// Exercita o cliente convidado de ponta a ponta sem rede externa.
-    // Requer UDP loopback (ICE): na VM de desenvolvimento o envio UDP
-    // é bloqueado (EPERM), então roda com --ignored onde houver UDP.
+    // Requer UDP loopback (ICE) ou TURN/TCP relay-only via
+    // LIRA_TEST_TURN_URL (ex.: turn:127.0.0.1:3478?transport=tcp, user/
+    // pass LIRA_TEST_TURN_USER/PASS, padrão lira/lira-local): na VM de
+    // desenvolvimento o envio UDP é bloqueado (EPERM), então roda com
+    // --ignored onde houver UDP ou com o TURN local de pé.
+    /// Offer/answer de mídia com SDP transformado (Opus FEC/DTX +
+    /// H264>VP9>VP8) é aceito pelo webrtc-rs dos dois lados.
+    #[tokio::test]
+    async fn media_offer_answer_sdp_transform_accepted() {
+        async fn peer_with_tracks() -> Arc<RTCPeerConnection> {
+            let pc = Arc::new(
+                media_api()
+                    .unwrap()
+                    .new_peer_connection(RTCConfiguration::default())
+                    .await
+                    .unwrap(),
+            );
+            for (mime, clock, channels, fmtp, id) in [
+                ("audio/opus", 48000, 2, "minptime=10;useinbandfec=1", "a1"),
+                (
+                    "video/H264",
+                    90000,
+                    0,
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+                    "v1",
+                ),
+            ] {
+                let track = Arc::new(TrackLocalStaticSample::new(
+                    RTCRtpCodecCapability {
+                        mime_type: mime.to_string(),
+                        clock_rate: clock,
+                        channels,
+                        sdp_fmtp_line: fmtp.to_string(),
+                        rtcp_feedback: vec![],
+                    },
+                    id.to_string(),
+                    "stream".to_string(),
+                ));
+                pc.add_track(track).await.unwrap();
+            }
+            pc
+        }
+        let caller = peer_with_tracks().await;
+        let offer = caller.create_offer(None).await.unwrap();
+        let offer_sdp = lira_media_sdp(&offer.sdp);
+        assert!(offer_sdp.contains("usedtx=1"), "{offer_sdp}");
+        assert!(offer_sdp.contains("maxaveragebitrate=48000"));
+        let video_line = offer_sdp
+            .lines()
+            .find(|line| line.starts_with("m=video"))
+            .unwrap();
+        let payloads: Vec<&str> = video_line.split_whitespace().skip(3).collect();
+        assert_eq!(
+            payloads.first(),
+            Some(&"102"),
+            "H264 primeiro: {video_line}"
+        );
+        caller.set_local_description(offer).await.unwrap();
+        let callee = peer_with_tracks().await;
+        callee
+            .set_remote_description(RTCSessionDescription::offer(offer_sdp).unwrap())
+            .await
+            .unwrap();
+        let answer = callee.create_answer(None).await.unwrap();
+        let answer_sdp = lira_media_sdp(&answer.sdp);
+        callee.set_local_description(answer).await.unwrap();
+        caller
+            .set_remote_description(RTCSessionDescription::answer(answer_sdp).unwrap())
+            .await
+            .unwrap();
+        let _ = caller.close().await;
+        let _ = callee.close().await;
+    }
+
     #[tokio::test]
     #[ignore = "requer UDP loopback para ICE"]
     async fn guest_talks_to_fake_lira_host_over_loopback() {
@@ -1335,6 +2633,21 @@ mod tests {
         let invite = parse_invite(&invite_text, now_ms()).unwrap();
         let host_peer_id = invite.host_peer_id.clone();
 
+        let turn_servers: Vec<IceServer> = std::env::var("LIRA_TEST_TURN_URL")
+            .map(|url| {
+                vec![IceServer {
+                    urls: vec![url],
+                    username: Some(
+                        std::env::var("LIRA_TEST_TURN_USER").unwrap_or_else(|_| "lira".into()),
+                    ),
+                    credential: Some(
+                        std::env::var("LIRA_TEST_TURN_PASS")
+                            .unwrap_or_else(|_| "lira-local".into()),
+                    ),
+                }]
+            })
+            .unwrap_or_default();
+        let relay_only = !turn_servers.is_empty();
         let guest_identity = Identity::generate().unwrap();
         let guest_fingerprint = guest_identity.fingerprint();
         let mut connect = tokio::spawn(connect_guest(GuestConfig {
@@ -1343,7 +2656,14 @@ mod tests {
             game_id: "game-clean".to_string(),
             identity: guest_identity,
             signaling_url: Some(format!("ws://127.0.0.1:{port}/peerjs")),
-            ice_servers: Some(vec![]),
+            ice_servers: Some(turn_servers.clone()),
+            ice_relay_only: relay_only,
+            media: MediaConfig {
+                enabled: true,
+                voice_tone_hz: Some(440.0),
+                screen_test: true,
+                emit_video_frames: true,
+            },
         }));
 
         // Espera OFFER, cria PC do host e responde ANSWER + candidatos.
@@ -1379,7 +2699,7 @@ mod tests {
         settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
         let api = APIBuilder::new().with_setting_engine(settings).build();
         let host_pc = Arc::new(
-            api.new_peer_connection(RTCConfiguration::default())
+            api.new_peer_connection(rtc_configuration(&turn_servers, relay_only))
                 .await
                 .unwrap(),
         );
@@ -1448,7 +2768,7 @@ mod tests {
                 }
             });
         }
-        let host_channel = tokio::time::timeout(Duration::from_secs(10), host_dc_rx.recv())
+        let host_channel = tokio::time::timeout(Duration::from_secs(30), host_dc_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1472,7 +2792,7 @@ mod tests {
                 }
             })
         }));
-        tokio::time::timeout(Duration::from_secs(10), host_open_rx)
+        tokio::time::timeout(Duration::from_secs(30), host_open_rx)
             .await
             .unwrap()
             .unwrap();
@@ -1487,9 +2807,25 @@ mod tests {
         let mut joined = false;
         let mut chat_received: Option<Value> = None;
         let mut client: Option<GuestClient> = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        // Mídia: host fake atende a chamada mesh do convidado.
+        let (host_media_events_tx, mut host_media_events_rx) = mpsc::channel::<GuestEvent>(256);
+        let mut host_media_pc: Option<Arc<RTCPeerConnection>> = None;
+        let mut host_media_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut screen_sharing_announced = false;
+        let mut guest_audio_rms = 0.0_f64;
+        let mut guest_video_frames = 0_u64;
+        let mut guest_video_keyframe = false;
+        let mut guest_media_connected = false;
+        let mut host_audio_rms = 0.0_f64;
+        let mut host_video_frames = 0_u64;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         // primeiro descobre o peer id do convidado pelo handshake dele
-        while chat_received.is_none() {
+        while chat_received.is_none()
+            || guest_audio_rms <= 0.01
+            || guest_video_frames == 0
+            || host_audio_rms <= 0.01
+            || host_video_frames == 0
+        {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "timeout no fluxo host fake"
@@ -1519,7 +2855,148 @@ mod tests {
                         )).unwrap();
                         host_channel.send(&Bytes::from(bytes)).await.unwrap();
                     }
+                    if message.get("__liraSignal").is_some() {
+                        if let Some((src, _dst, inner)) = parse_embedded_signal(&message) {
+                            let payload = inner["payload"].clone();
+                            let connection_id =
+                                payload["connectionId"].as_str().unwrap_or_default().to_string();
+                            match inner["type"].as_str() {
+                                Some("OFFER") => {
+                                    assert_eq!(payload["type"], "media");
+                                    assert_eq!(payload["metadata"]["e2eeMedia"], false);
+                                    let media_pc = Arc::new(
+                                        media_api()
+                                            .unwrap()
+                                            .new_peer_connection(rtc_configuration(
+                                                &turn_servers,
+                                                relay_only,
+                                            ))
+                                            .await
+                                            .unwrap(),
+                                    );
+                                    let audio_track = Arc::new(TrackLocalStaticSample::new(
+                                        RTCRtpCodecCapability {
+                                            mime_type: "audio/opus".to_string(),
+                                            clock_rate: 48000,
+                                            channels: 2,
+                                            sdp_fmtp_line: "minptime=10;useinbandfec=1"
+                                                .to_string(),
+                                            rtcp_feedback: vec![],
+                                        },
+                                        "host-audio".to_string(),
+                                        "host-stream".to_string(),
+                                    ));
+                                    media_pc.add_track(audio_track.clone()).await.unwrap();
+                                    let video_track = Arc::new(TrackLocalStaticSample::new(
+                                        RTCRtpCodecCapability {
+                                            mime_type: "video/H264".to_string(),
+                                            clock_rate: 90000,
+                                            channels: 0,
+                                            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f".to_string(),
+                                            rtcp_feedback: vec![],
+                                        },
+                                        "host-video".to_string(),
+                                        "host-stream".to_string(),
+                                    ));
+                                    media_pc.add_track(video_track.clone()).await.unwrap();
+                                    {
+                                        let events = host_media_events_tx.clone();
+                                        let src = src.clone();
+                                        media_pc.on_track(Box::new(move |track, _, _| {
+                                            spawn_media_receiver(
+                                                track,
+                                                src.clone(),
+                                                events.clone(),
+                                                false,
+                                            );
+                                            Box::pin(async {})
+                                        }));
+                                    }
+                                    {
+                                        let channel = host_channel.clone();
+                                        let host_peer_id = host_peer_id.clone();
+                                        let guest_id = src.clone();
+                                        let connection_id = connection_id.clone();
+                                        media_pc.on_ice_candidate(Box::new(move |candidate| {
+                                            let channel = channel.clone();
+                                            let host_peer_id = host_peer_id.clone();
+                                            let guest_id = guest_id.clone();
+                                            let connection_id = connection_id.clone();
+                                            Box::pin(async move {
+                                                if let Some(candidate) = candidate {
+                                                    if let Ok(mut init) = candidate.to_json() {
+                                                        if init.sdp_mid.as_deref() == Some("") {
+                                                            init.sdp_mid = Some("0".to_string());
+                                                        }
+                                                        let signal = embedded_signal(
+                                                            &host_peer_id,
+                                                            &media_candidate_signal(
+                                                                &guest_id,
+                                                                &connection_id,
+                                                                serde_json::to_value(&init)
+                                                                    .unwrap(),
+                                                            ),
+                                                        );
+                                                        let bytes =
+                                                            serde_json::to_vec(&signal).unwrap();
+                                                        let _ = channel
+                                                            .send(&Bytes::from(bytes))
+                                                            .await;
+                                                    }
+                                                }
+                                            })
+                                        }));
+                                    }
+                                    media_pc
+                                        .set_remote_description(
+                                            RTCSessionDescription::offer(
+                                                payload["sdp"]["sdp"]
+                                                    .as_str()
+                                                    .unwrap()
+                                                    .to_string(),
+                                            )
+                                            .unwrap(),
+                                        )
+                                        .await
+                                        .unwrap();
+                                    let answer = media_pc.create_answer(None).await.unwrap();
+                                    let answer_sdp = lira_media_sdp(&answer.sdp);
+                                    media_pc.set_local_description(answer).await.unwrap();
+                                    host_media_tasks
+                                        .push(spawn_audio_sender(audio_track, Some(660.0)));
+                                    host_media_tasks.push(spawn_screen_test_sender(
+                                        video_track,
+                                        host_media_events_tx.clone(),
+                                    ));
+                                    host_media_pc = Some(media_pc);
+                                    let signal = embedded_signal(
+                                        &host_peer_id,
+                                        &media_answer_signal(&src, &connection_id, &answer_sdp),
+                                    );
+                                    let bytes = serde_json::to_vec(&signal).unwrap();
+                                    host_channel.send(&Bytes::from(bytes)).await.unwrap();
+                                }
+                                Some("CANDIDATE") => {
+                                    if let Some(media_pc) = &host_media_pc {
+                                        if let Ok(init) =
+                                            serde_json::from_value::<RTCIceCandidateInit>(
+                                                payload["candidate"].clone(),
+                                            )
+                                        {
+                                            let _ = media_pc.add_ice_candidate(init).await;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     match kind.as_str() {
+                        "PLAYER_UPDATE" => {
+                            if message["payload"]["player"]["isScreenSharing"] == true {
+                                screen_sharing_announced = true;
+                            }
+                        }
                         "E2EE_HANDSHAKE" => {
                             let payload: HandshakePayload =
                                 serde_json::from_value(message["payload"].clone()).unwrap();
@@ -1544,6 +3021,7 @@ mod tests {
                                 for outgoing in [
                                     network_message("PLAYER_JOIN", &host_peer_id, serde_json::json!({
                                         "player": { "id": host_peer_id, "name": "Host",
+                                            "x": 0, "y": 0,
                                             "identityKey": host_identity.public_key_b64(),
                                             "e2eeVersion": 2, "appVersion": "1.1.218" }
                                     }), now_ms()),
@@ -1584,13 +3062,55 @@ mod tests {
                         _ => {}
                     }
                 }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if let Some(client) = client.as_mut() {
+                        while let Ok(event) = client.events().try_recv() {
+                            match event {
+                                GuestEvent::MediaConnected { e2ee_media, .. } => {
+                                    assert!(!e2ee_media, "sem SFrame, e2eeMedia deve ser false");
+                                    guest_media_connected = true;
+                                }
+                                GuestEvent::MediaStats(stats) => {
+                                    if stats.kind == "audio" {
+                                        guest_audio_rms = guest_audio_rms.max(stats.audio_rms);
+                                    } else {
+                                        guest_video_frames = guest_video_frames.max(stats.frames);
+                                    }
+                                }
+                                GuestEvent::MediaVideoFrame { keyframe, data, .. } => {
+                                    assert!(!data.is_empty());
+                                    guest_video_keyframe |= keyframe;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    while let Ok(event) = host_media_events_rx.try_recv() {
+                        if let GuestEvent::MediaStats(stats) = event {
+                            if stats.kind == "audio" {
+                                host_audio_rms = host_audio_rms.max(stats.audio_rms);
+                            } else {
+                                host_video_frames = host_video_frames.max(stats.frames);
+                            }
+                        }
+                    }
+                }
                 else => break,
             }
         }
         assert!(joined, "PLAYER_JOIN não chegou ao host");
+        assert!(
+            screen_sharing_announced,
+            "PLAYER_UPDATE isScreenSharing não chegou"
+        );
+        assert!(guest_media_connected, "chamada de mídia não conectou");
+        assert!(guest_video_keyframe, "nenhum keyframe de vídeo recebido");
         let chat = chat_received.unwrap();
         assert_eq!(chat["content"], "olá do clean");
         assert_eq!(chat["channelId"], "general");
+        for task in host_media_tasks {
+            task.abort();
+        }
         if let Some(client) = client {
             client.close().await;
         }

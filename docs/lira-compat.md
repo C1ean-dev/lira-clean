@@ -33,26 +33,67 @@ só em variáveis de ambiente do servidor, que devolve credenciais efêmeras.
   WebRTC (webrtc 0.14) com data channel reliable e serialização `json`,
   ICE com STUN padrão + TURN buscado de `/turn/credentials` e
   `/turn/metered-credentials`, handshake com o host antes do
-  `PLAYER_JOIN`, roster/canais, heartbeat/ack e chat de grupo cifrado
-  (handshake pairwise via relay do host com cada participante).
+  `PLAYER_JOIN`, roster/canais, heartbeat/ack, chat de grupo cifrado
+  (handshake pairwise via relay do host com cada participante) e mídia
+  mesh (abaixo).
+- `src/lira_compat/media.rs` — peças de mídia testáveis: SDP de voz
+  Opus (FEC/DTX, porta do `opusVoiceSdp.ts`), preferência de vídeo
+  H264 > VP9 > VP8, sinalização PeerJS `media` + embutida
+  (`__liraSignal`), elegibilidade zona/proximidade, glare, tom/silêncio
+  Opus 48 kHz, depacketização H264 (STAP-A/FU-A) e VP8, estatísticas.
 - `src/bin/lira-guest.rs` — binário headless de referência
-  (`--invite`, `--name`, `--identity-file`, `--channel`); linhas do stdin
-  viram chat cifrado. A UI nativa consome a mesma API
-  (`connect_guest`, `GuestClient::send_group_chat`, eventos) na próxima
-  rodada.
+  (`--invite`, `--name`, `--identity-file`, `--channel`,
+  `--signaling-url`, `--turn-url/--turn-user/--turn-pass`,
+  `--ice-relay-only`, `--voice-tone <hz>`, `--screen-test`); linhas do
+  stdin viram chat cifrado e estatísticas de mídia recebida saem como
+  linhas parseáveis `MEDIA {json}` (mais `MEDIA_CONNECTED`/
+  `MEDIA_CLOSED`). A UI nativa consome a mesma API (`connect_guest`,
+  `GuestClient::send_group_chat`, `send_screen_frame`,
+  `set_screen_sharing`, eventos) na próxima rodada.
+- `vendor/webrtc-ice-0.14.0` — patch local via `[patch.crates-io]`: o
+  webrtc-ice 0.14 stock não coleta candidato relay via TURN/TCP (gather
+  só UDP; `transport=tcp` cai num TODO). O vendor muda só
+  `src/agent/agent_gather.rs` (branch TCP + `TcpTurnConn` com framing
+  RFC 4571 entregue ao `turn::client`), provado contra TURN/TCP local
+  relay-only (Chromium × webrtc-rs e guest × host fake). Útil em rede
+  restritiva (só TCP); manter ou não é decisão do Clean — remover é
+  apagar o vendor e o `[patch.crates-io]` do `Cargo.toml`.
 
 ## O que já conversa
 
 Entrar numa sala do Lira normal por convite, provar/conferir identidade
 (hostKeyFp + SAS), aparecer no roster, listar canais, receber e enviar
 chat de grupo cifrado de ponta a ponta (Sender Keys), heartbeat e saída
-limpa. Mensagens de mapa/assets/mídia são ignoradas com segurança (nada é
+limpa. Mensagens de mapa/assets são ignoradas com segurança (nada é
 executado/renderizado), o que mantém memória e CPU baixos.
+
+Voz/tela mesh: aceita e inicia chamadas PeerJS `media` com participantes
+elegíveis (mesma zona ou corredor a ≤10 tiles; o convidado sem mapa fica
+no spawn/corredor), negociação OFFER/ANSWER/CANDIDATE embutida no data
+channel do host (`__liraSignal`, com hello de registro do link; o host
+encaminha entre convidados) e/ou pelo PeerServer, glare pela comparação
+de ids do Lira e chamada auxiliar `live-voice` aceita. Voz Opus 48 kHz
+FEC/DTX: envia tom sintético (`--voice-tone`) ou silêncio, recebe
+decodificando e medindo RMS/pico. Tela: recebe vídeo (pacotes/frames/
+keyframes, frames codificados H264 Annex-B/VP8 via
+`GuestEvent::MediaVideoFrame` com `emit_video_frames`) e envia tela
+sintética H264 (`--screen-test`, ffmpeg externo) ou frames codificados
+da API (`send_screen_frame`; captura/encode de produção no
+native-prototype), declarando `isScreenSharing` via `PLAYER_UPDATE`.
+Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
 
 ## O que falta
 
 - Hospedar sala (host estrela, MAP_SYNC, moderação) — hoje só convidado.
-- Voz/tela (SFrame/mídia E2EE) e zonas (`zone:<id>`).
+- **SFrame/mídia E2EE**: não implementado. O cliente anuncia
+  honestamente `e2eeMedia: false` nas chamadas que disca (o Lira aceita
+  com alerta; só DTLS-SRTP protege a mídia) e recusa chamada recebida
+  com `e2eeMedia: true`, rediscando com `false`. Nunca anunciar `true`
+  sem transformar os frames. Pendência de segurança explícita.
+- Áudio de tela separado + chamada `live-voice` de saída ao compartilhar
+  (hoje a voz vai na chamada principal junto do vídeo), VP9 só conta
+  frames (sem reconstruir bitstream), tela enviada só H264.
+- Zonas (`zone:<id>`) para chat; mídia já respeita zona/proximidade.
 - Amigos/DM, conta/sync (`/account`), histórico persistente da sala.
 - Convite LAN/IPv6 e rota direta por SDP embutido (o parser já valida o
   `LIRA-DIRECT`, mas o transporte usa a rota PeerServer).
@@ -74,7 +115,15 @@ executado/renderizado), o que mantém memória e CPU baixos.
   escolhe a serialização; o JSON do PeerJS viaja como frame **binário**
   SCTP e mensagens ≥ 16300 bytes são recusadas pelo serializer (sem
   chunking no modo json). Mapa/assets grandes do host não chegam — o que
-  para o cliente leve é aceitável — e nosso envio respeita o teto.
+  para o cliente leve é aceitável — e nosso envio respeita o teto
+  (`send_dc` recusa acima de 16299 bytes; sinal de mídia embutido grande
+  demais cai para o PeerServer). O erro `Message too big for JSON
+  channel` no host ao conectar é o MAP_SYNC/assets dele sendo recusado
+  pelo serializer json, não mensagem nossa.
+- Armadilha webrtc-rs: `set_local_description` recusa SDP transformado
+  (`ErrSDPDoesNotMatchOffer`). O transform de voz/vídeo do Lira vai só
+  no SDP enviado ao par (como o `sdpTransform` do PeerJS); localmente
+  fica o SDP original.
 - JSON canônico do room-control replica o `JSON.stringify` + chaves
   ordenadas do JS (ordem UTF-16, escapes e números no formato JS).
 - Fontes de catálogo legadas salvas em perfil apontando para o Render são
@@ -94,5 +143,31 @@ cargo test --lib --features lira-compat-transport lira_compat
 Os testes do núcleo usam vetores cruzados gerados com Node WebCrypto
 replicando as primitivas do Lira normal (constantes embutidas), cobrem
 tamper/replay/downgrade, convites inválidos/expirados e anúncio forjado.
-O transporte tem E2E em loopback: PeerServer WS local + host fake
-webrtc-rs respondendo handshake/roster/canais e recebendo o chat cifrado.
+Mídia tem unitários de SDP/metadata/glare/elegibilidade, encode-decode
+do tom Opus e depacketização H264/VP8/Annex-B. O transporte tem E2E em
+loopback (`--ignored`): PeerServer WS local + host fake webrtc-rs
+respondendo handshake/roster/canais, recebendo o chat cifrado e
+atendendo a chamada de mídia (tom + tela sintética nos dois sentidos,
+sinalização embutida). Sem UDP, roda relay-only contra TURN/TCP local:
+
+```sh
+node ~/workspace/lira-local-e2e/turn/turn-server.mjs --port 3479 &
+LIRA_TEST_TURN_URL='turn:127.0.0.1:3479?transport=tcp' \
+  cargo test -j 2 --lib --features lira-compat-transport \
+  guest_talks_to_fake_lira_host_over_loopback -- --ignored --nocapture
+```
+
+### Validação local contra o Lira real (2026-12-08)
+
+Harness em `~/workspace/lira-local-e2e/` (fora do repo): signaling local,
+TURN/TCP local relay-only (a VM bloqueia UDP `sendto`, então ICE host não
+fecha; o relay valida protocolo/mídia, **não** NAT/WAN), 1 host Lira real
+(Electron) + 2 `lira-guest` na mesma sala. Resultado `EXIT=0`, 18/18 PASS:
+presença dos três, chat cifrado nos três sentidos, voz Opus Clean→host
+(host ouve RMS ≈0,177 dos dois), voz do host→Clean (RMS ≈0,18), tela dos
+Clean exibida no host (640×360, >330 frames decodificados por guest) e
+tela do host recebida nos dois Clean (frames H264 com keyframes). O
+convidado sem mapa se posiciona junto ao host no corredor (posição do
+roster dele, no `PLAYER_JOIN` ou `PLAYER_UPDATE`) para a chamada de
+proximidade ser elegível; host em zona/casa não é seguido. Falta validar
+fora da LAN (NAT/TURN de produção) e SFrame continua pendente.

@@ -8,7 +8,7 @@ default-run = "lira-clean"
 [features]
 native-media = ["dep:libp2p-stream", "dep:opus", "dep:webrtc", "dep:bytes", "dep:rustls"]
 # Cliente convidado do Lira normal (PeerJS/WebRTC) 100% Rust; ver docs/lira-compat.md.
-lira-compat-transport = ["dep:webrtc", "dep:bytes", "dep:rustls", "dep:webpki-roots", "dep:soketto", "dep:futures-rustls", "dep:tokio-util"]
+lira-compat-transport = ["dep:webrtc", "dep:bytes", "dep:rustls", "dep:webpki-roots", "dep:soketto", "dep:futures-rustls", "dep:tokio-util", "dep:opus"]
 
 [dependencies]
 axum = "0.8"
@@ -58,3 +58,12 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# webrtc-ice 0.14 stock não coleta candidato relay via TURN/TCP (gather só
+# UDP; transport=tcp cai num TODO). Vendor local com patch mínimo em
+# src/agent/agent_gather.rs (branch TCP + TcpTurnConn com framing RFC 4571
+# entregue ao turn::client), provado contra TURN/TCP local relay-only
+# (Chromium x webrtc-rs). Útil em rede restritiva (só TCP/443); manter ou
+# não é decisão do Clean. Ver docs/lira-compat.md.
+[patch.crates-io]
+webrtc-ice = { path = "vendor/webrtc-ice-0.14.0" }

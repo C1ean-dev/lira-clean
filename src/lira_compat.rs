@@ -30,6 +30,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "lira-compat-transport")]
+pub mod media;
+#[cfg(feature = "lira-compat-transport")]
 pub mod transport;
 
 /// Host público atual do lira-signaling (code.run). O Render está morto;
@@ -1941,6 +1943,20 @@ pub fn build_player_join(
     identity: &Identity,
     now_ms: i64,
 ) -> Result<Value> {
+    build_player_join_at(peer_id, game_id, name, identity, now_ms, 18.0, 11.0)
+}
+
+/// `PLAYER_JOIN` numa posição do corredor (ex.: junto ao host, cujo
+/// roster chega na introdução antes do join).
+pub fn build_player_join_at(
+    peer_id: &str,
+    game_id: &str,
+    name: &str,
+    identity: &Identity,
+    now_ms: i64,
+    x: f64,
+    y: f64,
+) -> Result<Value> {
     if !valid_id(peer_id) || !valid_id(game_id) {
         return invalid("player id");
     }
@@ -1956,7 +1972,7 @@ pub fn build_player_join(
             "id": peer_id,
             "gameId": game_id,
             "name": name,
-            "x": 0, "y": 0,
+            "x": x, "y": y, "currentZoneId": null, "currentHouseId": null,
             "direction": "down",
             "isMoving": false,
             "status": "available",
@@ -2157,6 +2173,8 @@ pub enum PeerSignal {
     Offer {
         src: String,
         connection_id: String,
+        /// `"data"` ou `"media"` (payload.type do PeerJS).
+        connection_type: String,
         serialization: String,
         sdp: String,
         metadata: Value,
@@ -2164,11 +2182,13 @@ pub enum PeerSignal {
     Answer {
         src: String,
         connection_id: String,
+        connection_type: String,
         sdp: String,
     },
     Candidate {
         src: String,
         connection_id: String,
+        connection_type: String,
         candidate: Value,
     },
     Heartbeat,
@@ -2200,6 +2220,11 @@ pub fn parse_peer_signal(text: &str) -> Result<PeerSignal> {
         .unwrap_or_default()
         .to_string();
     let payload = value.get("payload").cloned().unwrap_or(Value::Null);
+    let connection_type = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let connection_id = payload
         .get("connectionId")
         .and_then(Value::as_str)
@@ -2215,6 +2240,7 @@ pub fn parse_peer_signal(text: &str) -> Result<PeerSignal> {
         "OFFER" => Ok(PeerSignal::Offer {
             src,
             connection_id,
+            connection_type,
             serialization: payload
                 .get("serialization")
                 .and_then(Value::as_str)
@@ -2230,6 +2256,7 @@ pub fn parse_peer_signal(text: &str) -> Result<PeerSignal> {
         "ANSWER" => Ok(PeerSignal::Answer {
             src,
             connection_id,
+            connection_type,
             sdp: payload
                 .pointer("/sdp/sdp")
                 .and_then(Value::as_str)
@@ -2239,6 +2266,7 @@ pub fn parse_peer_signal(text: &str) -> Result<PeerSignal> {
         "CANDIDATE" => Ok(PeerSignal::Candidate {
             src,
             connection_id,
+            connection_type,
             candidate: payload.get("candidate").cloned().unwrap_or(Value::Null),
         }),
         "HEARTBEAT" => Ok(PeerSignal::Heartbeat),
