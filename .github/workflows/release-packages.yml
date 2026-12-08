@@ -1,6 +1,7 @@
 name: Release packages
 
 on:
+  pull_request:
   release:
     types: [published]
 
@@ -8,8 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  pull-request-checks:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify release workflow contract
+        run: node --test tests/release-workflow.test.mjs
+
   windows:
-    if: github.event.release.prerelease == false
+    if: github.event_name == 'release' && github.event.release.prerelease == false
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +63,7 @@ jobs:
           retention-days: 7
 
   android:
-    if: github.event.release.prerelease == false
+    if: github.event_name == 'release' && github.event.release.prerelease == false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,7 +117,7 @@ jobs:
           retention-days: 7
 
   attach:
-    if: github.event.release.prerelease == false
+    if: github.event_name == 'release' && github.event.release.prerelease == false
     needs: [windows, android]
     runs-on: ubuntu-latest
     permissions:
