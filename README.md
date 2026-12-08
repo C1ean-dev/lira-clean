@@ -133,7 +133,9 @@ cargo deny --locked check advisories licenses
 Os testes Rust cobrem validação de mensagens, isolamento entre salas, troca assinada por QUIC e proteção da interface local. Os testes no Chromium usam o executável Rust e verificam o chat, a navegação por teclado, os três temas, a recuperação de conexão, a largura móvel, o fluxo de chamada com dois nós e regras automatizadas de acessibilidade. O comando `cargo deny --locked check advisories licenses` verifica as licenças e usa a base de alertas do [RustSec](https://rustsec.org/).
 
 O workflow `Release packages` roda em pull requests para validar sua configuração
-e quando uma release estável é publicada. Nesse caso, compila o instalador nativo
+e pode ser iniciado manualmente em **Actions → Release packages → Run workflow**,
+informando a versão X.Y.Z. A execução manual gera artefatos para baixar no resumo
+do run. Quando uma release estável é publicada, compila o instalador nativo
 do Windows e o APK Android ARM64 e atualiza os dois pacotes e seus checksums na
 release. Pré-releases não são alteradas. O APK é uma
 prévia assinada pela chave de depuração efêmera do runner; para atualizar uma

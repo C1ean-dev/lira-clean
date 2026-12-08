@@ -2,6 +2,12 @@ name: Release packages
 
 on:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version X.Y.Z to embed in the Windows installer and Android APK
+        required: true
+        default: '0.1.8'
   release:
     types: [published]
 
@@ -21,12 +27,12 @@ jobs:
         run: node --test tests/release-workflow.test.mjs
 
   windows:
-    if: github.event_name == 'release' && github.event.release.prerelease == false
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && github.event.release.prerelease == false)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.event.release.tag_name || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Install NSIS
@@ -36,8 +42,13 @@ jobs:
         shell: pwsh
         run: |
           $tag = '${{ github.event.release.tag_name }}'
-          if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw "Invalid release tag: $tag" }
-          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
+          $version = '${{ inputs.version }}'
+          if ($env:GITHUB_EVENT_NAME -eq 'release') {
+            if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw "Invalid release tag: $tag" }
+            $version = $tag.Substring(1)
+          }
+          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw "Invalid version: $version" }
+          "version=$version" >> $env:GITHUB_OUTPUT
       - name: Build Windows installer
         shell: pwsh
         env:
@@ -57,18 +68,18 @@ jobs:
           if ($signature[0] -ne 0x4d -or $signature[1] -ne 0x5a) { throw 'Windows installer has an invalid executable signature.' }
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-installer
+          name: windows-installer-${{ steps.version.outputs.version }}
           path: dist/Lira-Clean-Nativo-Windows-x64-Setup.exe
           if-no-files-found: error
           retention-days: 7
 
   android:
-    if: github.event_name == 'release' && github.event.release.prerelease == false
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && github.event.release.prerelease == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.event.release.tag_name || github.ref }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -86,8 +97,12 @@ jobs:
         shell: bash
         run: |
           tag='${{ github.event.release.tag_name }}'
-          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid release tag: $tag" >&2; exit 1; }
-          version="${tag#v}"
+          version='${{ inputs.version }}'
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid release tag: $tag" >&2; exit 1; }
+            version="${tag#v}"
+          fi
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid version: $version" >&2; exit 1; }
           IFS=. read -r major minor patch <<< "$version"
           (( minor <= 999 && patch <= 999 )) || { echo 'Android version is out of range.' >&2; exit 1; }
           code=$((major * 1000000 + minor * 1000 + patch))
@@ -111,7 +126,7 @@ jobs:
           unzip -t dist/android/Lira-Clean-Android-ARM64-preview.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: android-preview-apk
+          name: android-preview-apk-${{ steps.version.outputs.version }}
           path: dist/android/Lira-Clean-Android-ARM64-preview.apk
           if-no-files-found: error
           retention-days: 7
