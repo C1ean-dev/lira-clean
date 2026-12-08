@@ -55,6 +55,27 @@ enum Dialog {
     },
 }
 
+/// Tile de participante no palco da sala do Lira normal.
+struct CompatTile {
+    name: String,
+    is_host: bool,
+    sharing: bool,
+    speaking: bool,
+    /// Só o próprio microfone é conhecido; `None` para os demais.
+    mic_on: Option<bool>,
+    is_self: bool,
+}
+
+/// Retângulo centrado em `area` com a proporção de `image` preservada
+/// (a prévia da tela nunca distorce).
+fn fit_rect(area: egui::Rect, image: egui::Vec2) -> egui::Rect {
+    if image.x <= 0.0 || image.y <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
+        return area;
+    }
+    let scale = (area.width() / image.x).min(area.height() / image.y);
+    egui::Rect::from_center_size(area.center(), image * scale)
+}
+
 #[derive(Clone, Copy)]
 enum ShareSource {
     #[cfg(windows)]
@@ -250,6 +271,11 @@ pub struct App {
     /// Sala do Lira normal (compat, sem mapa 2D) dentro da mesma UI.
     compat: lira_room::Session,
     show_compat: bool,
+    /// Chat da sala do Lira aberto como painel lateral recolhível
+    /// (fechado por padrão para a tela compartilhada dominar o palco).
+    compat_chat_open: bool,
+    /// Prévia da tela compartilhada da sala do Lira em tela cheia.
+    compat_fullscreen: bool,
     compat_channel: String,
     compat_message: String,
     compat_texture: Option<TextureHandle>,
@@ -346,6 +372,8 @@ impl App {
             network: Default::default(),
             compat,
             show_compat: false,
+            compat_chat_open: false,
+            compat_fullscreen: false,
             compat_channel: String::new(),
             compat_message: String::new(),
             compat_texture: None,
@@ -1110,6 +1138,7 @@ impl App {
         self.compat_playback = None;
         self.compat_texture = None;
         self.compat_decoder = None;
+        self.compat_fullscreen = false;
         self.show_compat = false;
     }
 
@@ -1314,7 +1343,276 @@ impl App {
         }
     }
 
-    fn compat_center(&mut self, ui: &mut egui::Ui, theme: &Theme, _frame: &eframe::Frame) {
+    /// Tiles de participantes da sala do Lira (roster + você), na ordem
+    /// host primeiro. `speaking` vem do nível de voz recebido.
+    fn compat_tiles(
+        &self,
+        roster: &[lira_room::RosterEntry],
+        voice_levels: &BTreeMap<String, (f64, Instant)>,
+        screen_peer: Option<&str>,
+    ) -> Vec<CompatTile> {
+        let mut tiles: Vec<CompatTile> = roster
+            .iter()
+            .map(|player| CompatTile {
+                name: player.name.clone(),
+                is_host: player.is_host,
+                sharing: player.is_screen_sharing || screen_peer == Some(player.id.as_str()),
+                speaking: voice_levels
+                    .get(&player.id)
+                    .is_some_and(|(rms, at)| *rms > 0.02 && at.elapsed() < Duration::from_secs(2)),
+                mic_on: None,
+                is_self: false,
+            })
+            .collect();
+        tiles.sort_by_key(|tile| !tile.is_host);
+        tiles.push(CompatTile {
+            name: self.snapshot.local.name.clone(),
+            is_host: false,
+            sharing: self.compat_sharing,
+            speaking: false,
+            mic_on: Some(self.compat_mic.is_some()),
+            is_self: true,
+        });
+        tiles
+    }
+
+    /// Um tile de participante (coluna lateral ou grade sem tela).
+    fn compat_tile(ui: &mut egui::Ui, tile: &CompatTile, size: egui::Vec2, theme: &Theme) {
+        let stroke = if tile.speaking {
+            egui::Stroke::new(2.0_f32, style::ONLINE)
+        } else {
+            egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.65))
+        };
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
+            egui::Frame::new()
+                .fill(style::CONTROL)
+                .stroke(stroke)
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(8, 8))
+                .show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(
+                        (size.x - 18.0).max(40.0),
+                        (size.y - 18.0).max(40.0),
+                    ));
+                    ui.vertical_centered(|ui| {
+                        let avatar_size = if size.y >= 150.0 { 52.0 } else { 34.0 };
+                        style::avatar(ui, &tile.name, avatar_size, theme);
+                        let mut label = tile.name.clone();
+                        if tile.is_self {
+                            label.push_str(" (você)");
+                        }
+                        ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+                        ui.horizontal_wrapped(|ui| {
+                            if tile.is_host {
+                                ui.small(RichText::new("HOST").color(theme.accent).strong());
+                            }
+                            if tile.sharing {
+                                ui.small(
+                                    RichText::new("● AO VIVO · tela")
+                                        .color(style::ERROR)
+                                        .strong(),
+                                );
+                            }
+                            if tile.speaking {
+                                ui.small(RichText::new("Falando").color(style::ONLINE).strong());
+                            }
+                            match tile.mic_on {
+                                Some(true) => {
+                                    ui.small(RichText::new("Microfone ativo").color(style::ONLINE));
+                                }
+                                Some(false) => {
+                                    ui.small(
+                                        RichText::new("Microfone silenciado").color(theme.muted),
+                                    );
+                                }
+                                None => {}
+                            }
+                        });
+                    });
+                });
+        });
+    }
+
+    /// Palco da chamada: com tela compartilhada, a prévia grande domina
+    /// a área e os participantes ficam numa coluna ao lado; sem tela,
+    /// grade de tiles ocupando a área principal.
+    fn compat_stage(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        roster: &[lira_room::RosterEntry],
+        voice_levels: &BTreeMap<String, (f64, Instant)>,
+        screen_peer: Option<&str>,
+        screen_codec: Option<&str>,
+    ) {
+        let tiles = self.compat_tiles(roster, voice_levels, screen_peer);
+        let Some(peer_id) = screen_peer else {
+            // Sem tela: grade de participantes como numa chamada normal.
+            let area = ui.available_size();
+            let count = tiles.len().max(1);
+            let cols = (count as f32).sqrt().ceil() as usize;
+            let rows = count.div_ceil(cols);
+            let spacing = 10.0;
+            let tile_size = egui::vec2(
+                ((area.x - spacing * (cols as f32 + 1.0)) / cols as f32).max(120.0),
+                ((area.y - spacing * (rows as f32 + 1.0)) / rows as f32).max(110.0),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("lira-stage-grid")
+                .show(ui, |ui| {
+                    ui.add_space(spacing);
+                    for row in tiles.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(spacing);
+                            for tile in row {
+                                Self::compat_tile(ui, tile, tile_size, theme);
+                                ui.add_space(spacing);
+                            }
+                        });
+                        ui.add_space(spacing);
+                    }
+                });
+            return;
+        };
+        // Com tela: participantes em coluna ao lado da prévia. Com o
+        // chat aberto a coluna recolhe (a lista da barra lateral segue
+        // visível) para a tela não ficar espremida entre os dois.
+        if !self.compat_chat_open {
+            egui::Panel::right("lira_participants")
+                .exact_size(184.0)
+                .show_separator_line(false)
+                .frame(style::panel(style::CHAT, 8, 8))
+                .show_inside(ui, |ui| {
+                    ui.label(RichText::new("Participantes").color(theme.muted).size(11.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt("lira-participants")
+                        .show(ui, |ui| {
+                            for tile in &tiles {
+                                Self::compat_tile(
+                                    ui,
+                                    tile,
+                                    egui::vec2(ui.available_width(), 108.0),
+                                    theme,
+                                );
+                                ui.add_space(8.0);
+                            }
+                        });
+                });
+        }
+        let name = roster
+            .iter()
+            .find(|player| player.id == peer_id)
+            .map(|player| player.name.as_str())
+            .unwrap_or("Participante");
+        style::panel(style::CHAT, 12, 8).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("Tela de {name}"));
+                ui.small(RichText::new("● AO VIVO").color(style::ERROR).strong());
+            });
+            let area = ui.available_size();
+            let (rect, _) = ui.allocate_exact_size(area, egui::Sense::hover());
+            ui.painter().rect_filled(rect, 10.0, style::RAIL);
+            if let Some(texture) = &self.compat_texture {
+                let image_rect = fit_rect(rect.shrink(4.0), texture.size_vec2());
+                ui.painter().image(
+                    texture.id(),
+                    image_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                let note = if screen_codec
+                    .is_some_and(|codec| !codec.to_ascii_lowercase().contains("h264"))
+                {
+                    "Prévia indisponível para o codec recebido."
+                } else {
+                    "Aguardando imagem…"
+                };
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    note,
+                    egui::FontId::proportional(13.0),
+                    theme.muted,
+                );
+            }
+            let button_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 118.0, rect.bottom() - 42.0),
+                egui::vec2(110.0, 34.0),
+            );
+            if ui
+                .put(button_rect, egui::Button::new("Tela cheia"))
+                .on_hover_text("Ver a tela compartilhada em tela cheia")
+                .clicked()
+            {
+                self.compat_fullscreen = true;
+                ui.ctx().request_repaint();
+            }
+        });
+    }
+
+    /// Tela compartilhada da sala do Lira ocupando a janela inteira
+    /// (viewport em fullscreen; Esc ou o botão restauram o layout).
+    /// Devolve `false` quando não há mais tela para mostrar.
+    fn compat_fullscreen_view(&mut self, ui: &mut egui::Ui, theme: &Theme) -> bool {
+        let (screen_peer, roster) = {
+            let state = self.compat.state();
+            (state.screen_peer.clone(), state.roster.clone())
+        };
+        let Some(peer_id) = screen_peer.filter(|_| self.show_compat) else {
+            self.compat_fullscreen = false;
+            return false;
+        };
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.compat_fullscreen = false;
+            return false;
+        }
+        self.sync_fullscreen_viewport(ui.ctx(), true);
+        let name = roster
+            .iter()
+            .find(|player| player.id == peer_id)
+            .map(|player| player.name.as_str())
+            .unwrap_or("Participante")
+            .to_owned();
+        egui::CentralPanel::default()
+            .frame(style::panel(style::RAIL, 14, 10))
+            .show_inside(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("Tela de {name}"));
+                    ui.small(RichText::new("● AO VIVO").color(style::ERROR).strong());
+                    if ui
+                        .button("Sair da tela cheia")
+                        .on_hover_text("Voltar ao layout da sala (Esc)")
+                        .clicked()
+                    {
+                        self.compat_fullscreen = false;
+                        ui.ctx().request_repaint();
+                    }
+                });
+                let area = ui.available_size();
+                let (rect, _) = ui.allocate_exact_size(area, egui::Sense::hover());
+                if let Some(texture) = &self.compat_texture {
+                    let image_rect = fit_rect(rect, texture.size_vec2());
+                    ui.painter().image(
+                        texture.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Aguardando imagem…",
+                        egui::FontId::proportional(14.0),
+                        theme.muted,
+                    );
+                }
+            });
+        true
+    }
+
+    fn compat_center(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         let (
             channels,
             roster,
@@ -1372,6 +1670,13 @@ impl App {
                         self.theme = (self.theme + 1) % THEMES.len();
                         THEMES[self.theme].apply(ui.ctx());
                     }
+                    if ui
+                        .add(egui::Button::new("Chat").selected(self.compat_chat_open))
+                        .on_hover_text("Mostrar ou ocultar o chat da sala")
+                        .clicked()
+                    {
+                        self.compat_chat_open = !self.compat_chat_open;
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
@@ -1388,145 +1693,148 @@ impl App {
                 });
             });
         theme.rule(ui);
-        // Controles da sala (equivalente ao call_ui do grupo).
-        style::panel(style::CHAT, 20, 8).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(if connecting {
-                    "Conectando à sala do Lira…".to_owned()
-                } else if active {
-                    format!("Na sala do Lira · {} participantes", roster.len() + 1)
-                } else {
-                    "Fora da sala do Lira".to_owned()
-                });
-                if let Some(sas) = &sas {
-                    ui.small(format!("Host verificado · SAS {sas}"));
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                let mic_label = if self.compat_mic.is_some() {
-                    "Silenciar microfone"
-                } else {
-                    "Ativar microfone"
-                };
-                if ui
-                    .add_enabled(active, egui::Button::new(mic_label))
-                    .clicked()
-                {
-                    if self.compat_mic.is_some() {
-                        self.stop_compat_mic();
-                    } else {
-                        self.start_compat_mic();
-                    }
-                }
-                if self.compat_sharing {
-                    if ui.button("Parar compartilhamento").clicked() {
-                        self.stop_share();
-                    }
-                } else if ui
-                    .add_enabled(active, egui::Button::new("Compartilhar tela"))
-                    .clicked()
-                {
-                    self.sources();
-                    self.compat_picker = true;
-                    self.show_share = true;
-                }
-                if ui.button("Sair da sala").clicked() {
-                    self.leave_compat();
-                }
-            });
-            ui.small(if self.compat_mic.is_some() {
-                "Microfone ativo"
-            } else {
-                "Microfone silenciado"
-            });
-            for (peer_id, (rms, at)) in &voice_levels {
-                if *rms > 0.02 && at.elapsed() < Duration::from_secs(2) {
-                    let name = roster
-                        .iter()
-                        .find(|player| &player.id == peer_id)
-                        .map(|player| player.name.as_str())
-                        .unwrap_or("Participante");
-                    ui.small(format!("Voz de {name} recebida"));
-                }
-            }
-            ui.small(
-                RichText::new(
-                    "Chat cifrado de ponta a ponta; voz/tela sem E2EE (sem SFrame), só WebRTC.",
-                )
-                .color(theme.muted),
-            );
-            if let Some(peer_id) = &screen_peer {
-                let name = roster
-                    .iter()
-                    .find(|player| &player.id == peer_id)
-                    .map(|player| player.name.as_str())
-                    .unwrap_or("Participante");
-                ui.small(format!("Tela de {name}"));
-                if let Some(texture) = &self.compat_texture {
-                    ui.add(
-                        egui::Image::new(texture)
-                            .max_width(ui.available_width())
-                            .max_height(210.0),
-                    );
-                } else if screen_codec
-                    .as_deref()
-                    .is_some_and(|codec| !codec.to_ascii_lowercase().contains("h264"))
-                {
-                    ui.small("Prévia indisponível para o codec recebido.");
-                } else {
-                    ui.small("Aguardando imagem…");
-                }
-            }
-            if let Some(error) = &error {
-                ui.colored_label(style::ERROR, error);
-            }
-        });
-        theme.rule(ui);
-        egui::Panel::bottom("lira_composer")
+        // Controles da sala embaixo do palco, como numa chamada:
+        // status/host verificado, microfone, tela, sair e o aviso
+        // de mídia sem E2EE sempre alcançáveis.
+        egui::Panel::bottom("lira_call_controls")
             .show_separator_line(false)
-            .frame(style::panel(style::CHAT, 20, 12))
-            .show_inside(ui, |ui| self.compat_composer(ui, &channel_name, theme));
-        let visible: Vec<_> = messages
-            .iter()
-            .filter(|message| {
-                self.compat_channel.is_empty() || message.channel_id == self.compat_channel
-            })
-            .collect();
-        if visible.is_empty() {
-            style::empty(
-                ui,
-                "Ainda sem mensagens",
-                "Dê um oi para começar a conversa.",
-                Icon::Chat,
-                theme,
-            );
-            return;
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("lira-messages")
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                style::panel(style::CHAT, 20, 12).show(ui, |ui| {
-                    for message in visible {
-                        let sender = if message.mine {
-                            format!("{} (você)", message.sender_name)
-                        } else {
-                            message.sender_name.clone()
-                        };
-                        ui.push_id(("lira-message", &message.id), |ui| {
-                            Self::message_row(
-                                ui,
-                                &sender,
-                                &wire::Content::text(message.content.clone()),
-                                false,
-                                None,
-                                theme,
-                                false,
-                            )
-                        });
+            .frame(style::panel(style::CHAT, 20, 8))
+            .show_inside(ui, |ui| {
+                theme.rule(ui);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if connecting {
+                        "Conectando à sala do Lira…".to_owned()
+                    } else if active {
+                        format!("Na sala do Lira · {} participantes", roster.len() + 1)
+                    } else {
+                        "Fora da sala do Lira".to_owned()
+                    });
+                    if let Some(sas) = &sas {
+                        ui.small(format!("Host verificado · SAS {sas}"));
+                    }
+                    ui.small(if self.compat_mic.is_some() {
+                        "Microfone ativo"
+                    } else {
+                        "Microfone silenciado"
+                    });
+                    for (peer_id, (rms, at)) in &voice_levels {
+                        if *rms > 0.02 && at.elapsed() < Duration::from_secs(2) {
+                            let name = roster
+                                .iter()
+                                .find(|player| &player.id == peer_id)
+                                .map(|player| player.name.as_str())
+                                .unwrap_or("Participante");
+                            ui.small(format!("Voz de {name} recebida"));
+                        }
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    let mic_label = if self.compat_mic.is_some() {
+                        "Silenciar microfone"
+                    } else {
+                        "Ativar microfone"
+                    };
+                    if ui
+                        .add_enabled(active, egui::Button::new(mic_label))
+                        .clicked()
+                    {
+                        if self.compat_mic.is_some() {
+                            self.stop_compat_mic();
+                        } else {
+                            self.start_compat_mic();
+                        }
+                    }
+                    if self.compat_sharing {
+                        if ui.button("Parar compartilhamento").clicked() {
+                            self.stop_share();
+                        }
+                    } else if ui
+                        .add_enabled(active, egui::Button::new("Compartilhar tela"))
+                        .clicked()
+                    {
+                        self.sources();
+                        self.compat_picker = true;
+                        self.show_share = true;
+                    }
+                    if ui.button("Sair da sala").clicked() {
+                        self.leave_compat();
+                    }
+                    ui.small(
+                        RichText::new(
+                            "Chat cifrado de ponta a ponta; voz/tela sem E2EE (sem SFrame), só WebRTC.",
+                        )
+                        .color(theme.muted),
+                    );
+                });
+                if let Some(error) = &error {
+                    ui.colored_label(style::ERROR, error);
+                }
             });
+        // Chat recolhível ao lado do palco: aberto, encolhe o palco;
+        // fechado, a tela compartilhada fica com quase tudo.
+        if self.compat_chat_open {
+            let width = (ui.available_width() * 0.38).clamp(260.0, 340.0);
+            egui::Panel::right("lira_chat")
+                .exact_size(width)
+                .show_separator_line(false)
+                .frame(style::panel(style::SIDEBAR, 0, 0))
+                .show_inside(ui, |ui| {
+                    egui::Panel::bottom("lira_composer")
+                        .show_separator_line(false)
+                        .frame(style::panel(style::SIDEBAR, 12, 12))
+                        .show_inside(ui, |ui| self.compat_composer(ui, &channel_name, theme));
+                    let visible: Vec<_> = messages
+                        .iter()
+                        .filter(|message| {
+                            self.compat_channel.is_empty()
+                                || message.channel_id == self.compat_channel
+                        })
+                        .collect();
+                    if visible.is_empty() {
+                        style::empty(
+                            ui,
+                            "Ainda sem mensagens",
+                            "Dê um oi para começar a conversa.",
+                            Icon::Chat,
+                            theme,
+                        );
+                        return;
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("lira-messages")
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            style::panel(style::SIDEBAR, 12, 12).show(ui, |ui| {
+                                for message in visible {
+                                    let sender = if message.mine {
+                                        format!("{} (você)", message.sender_name)
+                                    } else {
+                                        message.sender_name.clone()
+                                    };
+                                    ui.push_id(("lira-message", &message.id), |ui| {
+                                        Self::message_row(
+                                            ui,
+                                            &sender,
+                                            &wire::Content::text(message.content.clone()),
+                                            false,
+                                            None,
+                                            theme,
+                                            false,
+                                        )
+                                    });
+                                }
+                            });
+                        });
+                });
+        }
+        self.compat_stage(
+            ui,
+            theme,
+            &roster,
+            &voice_levels,
+            screen_peer.as_deref(),
+            screen_codec.as_deref(),
+        );
     }
 
     fn compat_composer(&mut self, ui: &mut egui::Ui, channel_name: &str, theme: &Theme) {
@@ -2155,7 +2463,7 @@ impl App {
 
     fn center(&mut self, ui: &mut egui::Ui, theme: &Theme, frame: &eframe::Frame) {
         if self.show_compat {
-            self.compat_center(ui, theme, frame);
+            self.compat_center(ui, theme);
             return;
         }
         let contact = self.friend.as_ref().and_then(|peer| {
@@ -3624,6 +3932,10 @@ impl eframe::App for App {
         if self.show_compat {
             self.process_compat_video(&ctx);
         }
+        if self.compat_fullscreen && self.compat_fullscreen_view(ui, theme) {
+            style::update_pointer(&ctx);
+            return;
+        }
         if self.call.is_some() {
             self.process_call_video(&ctx);
             if let Some(peer_id) = self.fullscreen_peer.clone()
@@ -4074,5 +4386,142 @@ mod tests {
             let _ = run_app(&mut app, vec![]);
             assert!(app.source_previews.is_empty());
         }
+    }
+    #[test]
+    fn compat_call_layout_chat_and_fullscreen_follow_user_controls() {
+        let data = tempfile::tempdir().unwrap();
+        let mut app = test_app(data.path());
+        app.show_compat = true;
+        {
+            let mut state = app.compat.state();
+            state.active = true;
+            state.name = "Mika".into();
+            state.channels = vec![lira_room::ChannelEntry {
+                id: "general".into(),
+                name: "general".into(),
+            }];
+            state.roster = vec![lira_room::RosterEntry {
+                id: "host-1".into(),
+                name: "Lira".into(),
+                is_host: true,
+                is_screen_sharing: true,
+            }];
+            state.screen_peer = Some("host-1".into());
+            state.screen_codec = Some("video/H264".into());
+            state.sas_code = Some("12345 67890".into());
+            state.messages = vec![lira_room::MessageEntry {
+                id: "msg-1".into(),
+                sender_name: "Lira".into(),
+                channel_id: "general".into(),
+                content: "Olá do Lira normal".into(),
+                mine: false,
+            }];
+        }
+        let ctx = egui::Context::default();
+        configure_ui(&ctx);
+        ctx.enable_accesskit();
+        app.compat_texture = Some(ctx.load_texture(
+            "tela de teste",
+            egui::ColorImage::filled([1280, 720], Color32::from_rgb(124, 58, 237)),
+            TextureOptions::LINEAR,
+        ));
+        let run_app = |app: &mut App, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if app.compat_fullscreen && app.compat_fullscreen_view(ui, &THEMES[0]) {
+                        return;
+                    }
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        app.compat_center(ui, &THEMES[0]);
+                    });
+                },
+            )
+        };
+        let has_label = |output: &egui::FullOutput, label: &str| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|update| {
+                    update
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label() == Some(label))
+                })
+        };
+
+        // Palco com tela: prévia grande, controles e chat recolhido.
+        let _ = run_app(&mut app, vec![]);
+        let output = run_app(&mut app, vec![]);
+        let fullscreen =
+            accesskit_button(&output, "Tela cheia").expect("Fullscreen button on preview");
+        let chat = accesskit_button(&output, "Chat").expect("Chat toggle required");
+        assert!(accesskit_button(&output, "Ativar microfone").is_some());
+        assert!(accesskit_button(&output, "Compartilhar tela").is_some());
+        assert!(accesskit_button(&output, "Sair da sala").is_some());
+        assert!(!has_label(&output, "Mensagem"), "chat starts collapsed");
+
+        // Chat abre ao lado sem tirar a prévia nem o fullscreen.
+        let _ = run_app(&mut app, vec![accesskit_click(chat)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(app.compat_chat_open);
+        assert!(
+            has_label(&output, "Mensagem"),
+            "composer visible with chat open"
+        );
+        assert!(accesskit_button(&output, "Tela cheia").is_some());
+        let chat = accesskit_button(&output, "Chat").unwrap();
+        let _ = run_app(&mut app, vec![accesskit_click(chat)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(!app.compat_chat_open);
+        assert!(!has_label(&output, "Mensagem"));
+
+        // Fullscreen pela prévia e volta pelo botão.
+        let _ = run_app(&mut app, vec![accesskit_click(fullscreen)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(app.compat_fullscreen);
+        let exit =
+            accesskit_button(&output, "Sair da tela cheia").expect("Exit fullscreen required");
+        let _ = run_app(&mut app, vec![accesskit_click(exit)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(!app.compat_fullscreen);
+        assert!(accesskit_button(&output, "Tela cheia").is_some());
+
+        // Esc também sai do fullscreen.
+        let fullscreen = accesskit_button(&output, "Tela cheia").unwrap();
+        let _ = run_app(&mut app, vec![accesskit_click(fullscreen)]);
+        let _ = run_app(&mut app, vec![]);
+        assert!(app.compat_fullscreen);
+        let _ = run_app(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert!(!app.compat_fullscreen);
+
+        // Sem tela compartilhada: grade de participantes, sem fullscreen.
+        {
+            let mut state = app.compat.state();
+            state.screen_peer = None;
+            state.roster[0].is_screen_sharing = false;
+        }
+        let _ = run_app(&mut app, vec![]);
+        let output = run_app(&mut app, vec![]);
+        assert!(accesskit_button(&output, "Tela cheia").is_none());
+        assert!(accesskit_button(&output, "Chat").is_some());
+        assert!(accesskit_button(&output, "Ativar microfone").is_some());
     }
 }
