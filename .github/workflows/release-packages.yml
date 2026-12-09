@@ -32,7 +32,7 @@ jobs:
   prepare:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'release' && github.event.release.prerelease == false) ||
+      (github.event_name == 'release' && github.event.release.prerelease == false && !startsWith(github.event.release.tag_name, 'pr-')) ||
       github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -79,9 +79,11 @@ jobs:
               fi
               [[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid PR number.' >&2; exit 1; }
               tag="pr-$pr-${sha:0:12}"
-              stable=$(gh release list --exclude-drafts --exclude-pre-releases --limit 30 --json tagName \
-                --jq '[.[].tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))] | first // "v0.1.0"')
+              stable=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' \
+                | sed -n '1p')
               version="${stable#v}"
+              version="${version:-0.1.0}"
               ;;
             workflow_dispatch)
               version="$MANUAL_VERSION"
@@ -182,7 +184,8 @@ jobs:
     needs: [prepare, windows, android]
     runs-on: ubuntu-latest
     concurrency:
-      group: release-packages-${{ needs.prepare.outputs.tag }}
+      group: release-packages-${{ github.event_name == 'push' && 'latest-build' || needs.prepare.outputs.tag }}
+      queue: max
     permissions:
       contents: write
     steps:
@@ -215,18 +218,27 @@ jobs:
             exit 0
           fi
 
-          if status=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,targetCommitish \
-            --jq '[.isDraft, .isPrerelease, .targetCommitish] | @tsv'); then
-            IFS=$'\t' read -r draft prerelease target <<< "$status"
-            [[ "$prerelease" == true && "$target" == "$SOURCE_SHA" ]] || { echo 'Existing release has an unexpected type or target.' >&2; exit 1; }
+          if status=$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish \
+            --jq '[.isDraft, .targetCommitish] | @tsv'); then
+            IFS=$'\t' read -r draft target <<< "$status"
+            [[ "$target" == "$SOURCE_SHA" ]] || { echo 'Existing release has an unexpected target.' >&2; exit 1; }
             if [[ "$draft" == false ]]; then
-              echo "Pre-release $RELEASE_TAG is already published."
+              echo "Release $RELEASE_TAG is already published."
               exit 0
             fi
           else
-            gh release create "$RELEASE_TAG" --target "$SOURCE_SHA" --draft --prerelease --latest=false \
+            gh release create "$RELEASE_TAG" --target "$SOURCE_SHA" --draft --latest=false \
               --title "Lira Clean - PR #$PR_NUMBER" \
               --notes "Pacotes do merge de #$PR_NUMBER ($SOURCE_SHA). O APK é assinado com a chave de depuração do runner."
           fi
           gh release upload "$RELEASE_TAG" "$installer" "$apk" SHA256SUMS.txt --clobber
-          gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+
+          latest=true
+          current=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json isLatest,tagName \
+            --jq '[.[] | select(.isLatest) | .tagName] | first // empty')
+          if [[ -n "$current" ]]; then
+            relation=$(gh api "repos/$GH_REPO/compare/$SOURCE_SHA...$current" --jq .status)
+            # An older build can finish after a newer commit has been published.
+            [[ "$relation" != ahead ]] || latest=false
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease=false "--latest=$latest"

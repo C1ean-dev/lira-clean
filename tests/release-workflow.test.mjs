@@ -24,18 +24,20 @@ function runStep(name, cwd, env) {
 sleep() { :; }
 gh() {
   printf 'gh %s\\n' "$*" >&2
-  case "$1 $2" in
-    "api repos/$GH_REPO/commits/$GITHUB_SHA/pulls") [[ -z "$MOCK_PR" ]] || echo "$MOCK_PR" ;;
-    'release list') echo 'v0.1.7' ;;
-    'release view') [[ -n "$MOCK_RELEASE" ]] && printf '%s\\n' "$MOCK_RELEASE" ;;
-    'release create'|'release edit'|'release upload') ;;
+  case "$*" in
+    "api repos/$GH_REPO/commits/$GITHUB_SHA/pulls "*) [[ -z "$MOCK_PR" ]] || echo "$MOCK_PR" ;;
+    "api repos/$GH_REPO/compare/$SOURCE_SHA...$MOCK_CURRENT "*) echo 'ahead' ;;
+    "api --paginate repos/$GH_REPO/releases?per_page=100 "*) printf 'v0.1.7\\nv0.1.6\\n' ;;
+    'release list '*) [[ -z "$MOCK_CURRENT" ]] || echo "$MOCK_CURRENT" ;;
+    'release view '*) [[ -n "$MOCK_RELEASE" ]] && printf '%s\\n' "$MOCK_RELEASE" ;;
+    'release create '*|'release edit '*|'release upload '*) ;;
     *) return 1 ;;
   esac
 }
 `
   const result = spawnSync(bash, ['-s'], {
     cwd,
-    env: {...process.env, GH_REPO: 'example/lira-clean', GITHUB_OUTPUT: 'output', MOCK_PR: '', MOCK_RELEASE: '', ...env},
+    env: {...process.env, GH_REPO: 'example/lira-clean', GITHUB_OUTPUT: 'output', SOURCE_SHA: '', MOCK_CURRENT: '', MOCK_PR: '', MOCK_RELEASE: '', ...env},
     input: gh + script.replace(/^ {10}/gm, ''),
     encoding: 'utf8',
   })
@@ -53,7 +55,7 @@ test('only a push to main, a manual dispatch or a stable release starts package 
   assert.match(workflow, /\n  push:\n    branches: \[main\]/)
   assert.match(workflow, /workflow_dispatch:\n    inputs:\n      version:/)
   assert.match(workflow, /release:\n    types: \[published\]/)
-  assert.match(workflow, /prepare:\n    if: >-\n      github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'release' && github\.event\.release\.prerelease == false\) \|\|\n      github\.event_name == 'push'/)
+  assert.match(workflow, /prepare:\n    if: >-\n      github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'release' && github\.event\.release\.prerelease == false && !startsWith\(github\.event\.release\.tag_name, 'pr-'\)\) \|\|\n      github\.event_name == 'push'/)
   assert.match(workflow, /run: node --test tests\/release-workflow\.test\.mjs/)
   assert.match(workflow, /windows:\n    if: needs\.prepare\.outputs\.version != ''\n    needs: prepare/)
   assert.match(workflow, /android:\n    if: needs\.prepare\.outputs\.version != ''\n    needs: prepare/)
@@ -80,21 +82,27 @@ test('a merged PR publishes both packages and their checksums for the integrated
   const publish = runStep('Verify packages and upload to release', cwd, publishEnv)
   assert.equal(publish.status, 0, publish.stderr)
   const commands = publish.stderr.trim().split('\n')
-  assert.match(commands[1], new RegExp(`^gh release create ${tag} --target ${mergeSha} --draft --prerelease --latest=false `))
+  assert.match(commands[1], new RegExp(`^gh release create ${tag} --target ${mergeSha} --draft --latest=false `))
   assert.equal(commands[2], `gh release upload ${tag} ${installer} ${apk} SHA256SUMS.txt --clobber`)
-  assert.equal(commands[3], `gh release edit ${tag} --draft=false --prerelease --latest=false`)
+  assert.equal(commands.at(-1), `gh release edit ${tag} --draft=false --prerelease=false --latest=true`)
   const sums = readFileSync(join(cwd, 'dist', 'SHA256SUMS.txt'), 'utf8').replaceAll(' *', '  ')
   const checksum = data => createHash('sha256').update(data).digest('hex')
   assert.equal(sums, `${checksum(installerFixture)}  ${installer}\n${checksum(apkFixture)}  ${apk}\n`)
 
-  const retryDraft = runStep('Verify packages and upload to release', cwd, {...publishEnv, MOCK_RELEASE: `true\ttrue\t${mergeSha}`})
+  const retryDraft = runStep('Verify packages and upload to release', cwd, {...publishEnv, MOCK_RELEASE: `true\t${mergeSha}`})
   assert.equal(retryDraft.status, 0, retryDraft.stderr)
   assert.deepEqual(retryDraft.stderr.trim().split('\n').slice(1), commands.slice(2))
 
-  const retryPublished = runStep('Verify packages and upload to release', cwd, {...publishEnv, MOCK_RELEASE: `false\ttrue\t${mergeSha}`})
+  const retryPublished = runStep('Verify packages and upload to release', cwd, {...publishEnv, MOCK_RELEASE: `false\t${mergeSha}`})
   assert.equal(retryPublished.status, 0, retryPublished.stderr)
   assert.match(retryPublished.stdout, /already published/)
   assert.equal(retryPublished.stderr.trim().split('\n').length, 1)
+
+  const newerTag = 'pr-43-bbbbbbbbbbbb'
+  const lateBuild = runStep('Verify packages and upload to release', cwd, {...publishEnv, MOCK_CURRENT: newerTag})
+  assert.equal(lateBuild.status, 0, lateBuild.stderr)
+  assert.match(lateBuild.stderr, new RegExp(`gh api repos/example/lira-clean/compare/${mergeSha}\\.\\.\\.${newerTag} --jq \\.status`))
+  assert.equal(lateBuild.stderr.trim().split('\n').at(-1), `gh release edit ${tag} --draft=false --prerelease=false --latest=false`)
 
   rmSync(join(cwd, 'dist', apk))
   const missingApk = runStep('Verify packages and upload to release', cwd, publishEnv)

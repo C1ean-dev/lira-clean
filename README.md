@@ -135,11 +135,11 @@ Os testes Rust cobrem validação de mensagens, isolamento entre salas, troca as
 O workflow `Release packages` roda em pull requests para validar sua configuração
 e pode ser iniciado manualmente em **Actions → Release packages → Run workflow**,
 informando a versão X.Y.Z. A execução manual gera artefatos para baixar no resumo
-do run. Cada PR integrado à `main` gera uma pré-release em **Releases**, com o
-instalador Windows x64 (`.exe`), o APK Android ARM64 (`.apk`) e `SHA256SUMS.txt`.
-Quando uma release estável é publicada, o workflow compila o instalador nativo
-do Windows e o APK Android ARM64 e atualiza os dois pacotes e seus checksums na
-release. O APK é uma
+do run. Cada PR integrado à `main` gera uma release com o instalador Windows x64
+(`.exe`), o APK Android ARM64 (`.apk`) e `SHA256SUMS.txt`. O GitHub destaca o build
+mais recente como **Latest**. Quando uma release estável é publicada, o workflow
+compila o instalador nativo do Windows e o APK Android ARM64 e atualiza os dois
+pacotes e seus checksums na release. O APK é uma
 prévia assinada pela chave de depuração efêmera do runner; para atualizar uma
 instalação existente, use um APK assinado pela mesma chave da instalação.
 

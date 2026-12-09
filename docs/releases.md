@@ -5,9 +5,9 @@ publicar uma versão estável pela máquina local.
 
 Ao integrar um PR à `main`, o workflow GitHub Actions `Release packages`
 compila o commit integrado e publica os dois pacotes e `SHA256SUMS.txt` em uma
-pré-release `pr-<número>-<sha>`. Os pacotes incorporam a versão da release estável
-mais recente. A pré-release fica disponível em **Releases** e o atualizador
-automático continua consultando as versões estáveis.
+release `pr-<número>-<sha>`. Os pacotes incorporam a versão da release estável
+mais recente. O GitHub destaca a publicação mais recente como **Latest**. O
+atualizador do aplicativo usa as releases versionadas com tags `vX.Y.Z`.
 Para acompanhar a publicação, abra **Actions → Release packages** e, quando
 os dois builds concluírem, procure **Lira Clean - PR #<número>** em **Releases**.
 
