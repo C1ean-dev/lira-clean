@@ -29,6 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+pub mod friends;
+#[cfg(feature = "lira-compat-transport")]
+pub mod friends_transport;
+pub mod hub;
 #[cfg(feature = "lira-compat-transport")]
 pub mod media;
 #[cfg(feature = "lira-compat-transport")]
@@ -700,14 +704,36 @@ pub fn parse_invite(input: &str, now_ms: i64) -> Result<ParsedInvite> {
 
 // --------------------------------------------------------------------- Hub
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubEventKind {
+    Announce,
+    Heartbeat,
+    Unregister,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedRoomAnnouncement {
+    pub kind: HubEventKind,
     pub room_code: String,
     pub host_peer_id: String,
     pub host_name: String,
-    pub host_key_fp: String,
+    /// Fingerprint do assinante; `None` no relay JSON, cujo servidor
+    /// remove a assinatura e sanitiza a metadata (como no Lira).
+    pub host_key_fp: Option<String>,
     pub player_count: u64,
     pub max_players: u64,
+    /// Nome/descrição/cores da sala (vazios num `UNREGISTER_ROOM`).
+    pub name: String,
+    pub description: String,
+    pub host_color: String,
+    pub color: String,
+    pub created_at: i64,
+    pub last_heartbeat: i64,
+    pub zones_count: u64,
+    pub is_official: bool,
+    pub announcement_id: Option<String>,
+    /// Timestamp assinado do evento (frescor ±20 s já conferido).
+    pub timestamp: i64,
 }
 
 /// Verifica um anúncio do Hub `/rooms` (ANNOUNCE_ROOM/HEARTBEAT assinado):
@@ -721,8 +747,13 @@ pub fn verify_hub_announcement(event: &Value, now_ms: i64) -> Result<VerifiedRoo
     let kind = obj
         .get("type")
         .and_then(Value::as_str)
-        .filter(|t| *t == "ANNOUNCE_ROOM" || *t == "HEARTBEAT")
+        .filter(|t| matches!(*t, "ANNOUNCE_ROOM" | "HEARTBEAT" | "UNREGISTER_ROOM"))
         .ok_or(CompatError::Invalid("hub type"))?;
+    let event_kind = match kind {
+        "ANNOUNCE_ROOM" => HubEventKind::Announce,
+        "HEARTBEAT" => HubEventKind::Heartbeat,
+        _ => HubEventKind::Unregister,
+    };
     let timestamp = obj
         .get("timestamp")
         .and_then(Value::as_i64)
@@ -730,10 +761,13 @@ pub fn verify_hub_announcement(event: &Value, now_ms: i64) -> Result<VerifiedRoo
     if (now_ms - timestamp).abs() > HUB_MAX_SKEW_MS {
         return Err(CompatError::Expired);
     }
-    let room_info = obj
-        .get("roomInfo")
-        .and_then(Value::as_object)
-        .ok_or(CompatError::Invalid("hub roomInfo"))?;
+    let empty_info = Map::new();
+    let room_info = match obj.get("roomInfo") {
+        Some(Value::Object(info)) => info,
+        None | Some(Value::Null) if event_kind == HubEventKind::Unregister => &empty_info,
+        _ => return invalid("hub roomInfo"),
+    };
+    let has_room_info = obj.get("roomInfo").is_some_and(Value::is_object);
     let signature = obj
         .get("signature")
         .and_then(Value::as_object)
@@ -803,6 +837,41 @@ pub fn verify_hub_announcement(event: &Value, now_ms: i64) -> Result<VerifiedRoo
         Value::String(text) => write_js_string(text, &mut bytes),
         _ => return invalid("hub roomId"),
     }
+    if !has_room_info {
+        bytes.push_str(",null,");
+        match &avatar_hash {
+            Some(hash) => write_js_string(hash, &mut bytes),
+            None => bytes.push_str("null"),
+        }
+        bytes.push(']');
+        verify_signature_b64(public_key, signature_value, bytes.as_bytes())?;
+        let host_key_fp = fingerprint_of_public_key_b64(public_key)?;
+        let room_code = obj
+            .get("roomId")
+            .and_then(Value::as_str)
+            .filter(|code| valid_room_code(code))
+            .ok_or(CompatError::Invalid("hub roomId"))?
+            .to_string();
+        return Ok(VerifiedRoomAnnouncement {
+            kind: event_kind,
+            room_code,
+            host_peer_id: String::new(),
+            host_name: String::new(),
+            host_key_fp: Some(host_key_fp),
+            player_count: 0,
+            max_players: 0,
+            name: String::new(),
+            description: String::new(),
+            host_color: String::new(),
+            color: String::new(),
+            created_at: 0,
+            last_heartbeat: 0,
+            zones_count: 0,
+            is_official: false,
+            announcement_id: None,
+            timestamp,
+        });
+    }
     bytes.push_str(",{");
     for (index, (key, value)) in metadata.iter().enumerate() {
         if index > 0 {
@@ -835,6 +904,16 @@ pub fn verify_hub_announcement(event: &Value, now_ms: i64) -> Result<VerifiedRoo
             return Err(CompatError::Signature);
         }
     }
+    hub_announcement_fields(room_info, event_kind, timestamp, Some(host_key_fp))
+}
+
+/// Campos validados de um anúncio (assinado ou do relay JSON).
+fn hub_announcement_fields(
+    room_info: &Map<String, Value>,
+    event_kind: HubEventKind,
+    timestamp: i64,
+    host_key_fp: Option<String>,
+) -> Result<VerifiedRoomAnnouncement> {
     let text_field = |name: &str| -> Result<String> {
         room_info
             .get(name)
@@ -850,14 +929,129 @@ pub fn verify_hub_announcement(event: &Value, now_ms: i64) -> Result<VerifiedRoo
             .filter(|count| *count <= 100_000)
             .ok_or(CompatError::Invalid("hub contagem"))
     };
+    let optional_text = |name: &str, max_chars: usize| -> Result<String> {
+        match room_info.get(name) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(text)) if text.chars().count() <= max_chars => Ok(text.clone()),
+            _ => invalid("hub campo opcional"),
+        }
+    };
+    let optional_count = |name: &str| -> Result<u64> {
+        match room_info.get(name) {
+            None | Some(Value::Null) => Ok(0),
+            Some(value) => value
+                .as_u64()
+                .filter(|count| *count <= 100_000)
+                .ok_or(CompatError::Invalid("hub contagem opcional")),
+        }
+    };
+    let optional_time = |name: &str| -> Result<i64> {
+        match room_info.get(name) {
+            None | Some(Value::Null) => Ok(0),
+            Some(value) => value
+                .as_i64()
+                .filter(|time| *time >= 0)
+                .ok_or(CompatError::Invalid("hub tempo opcional")),
+        }
+    };
+    let room_code = text_field("code")?;
+    if !valid_room_code(&room_code) {
+        return invalid("hub code");
+    }
     Ok(VerifiedRoomAnnouncement {
-        room_code: text_field("code")?,
+        kind: event_kind,
+        room_code,
         host_peer_id: text_field("hostId")?,
         host_name: text_field("hostName")?,
         host_key_fp,
         player_count: count_field("playerCount")?,
         max_players: count_field("maxPlayers")?,
+        name: text_field("name")?,
+        description: optional_text("description", 512)?,
+        host_color: optional_text("hostColor", 64)?,
+        color: optional_text("color", 64)?,
+        created_at: optional_time("createdAt")?,
+        last_heartbeat: optional_time("lastHeartbeat")?,
+        zones_count: optional_count("zonesCount")?,
+        is_official: room_info
+            .get("isOfficial")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        announcement_id: match room_info.get("announcementId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if !text.is_empty() && text.chars().count() <= 512 => {
+                Some(text.clone())
+            }
+            _ => return invalid("hub announcementId"),
+        },
+        timestamp,
     })
+}
+
+/// Anúncio sem assinatura do relay JSON `/rooms`: o servidor do
+/// code.run remove `signature`/`hostAvatar`/`hostKeyFp`, sanitiza a
+/// metadata e amarra a sala à conexão do host; o Lira aceita esses
+/// anúncios quando não conhece um assinante para o código. Aqui só
+/// validamos forma/limites/frescor — quem decide pin é o diretório.
+/// Evento com assinatura presente é recusado (deve passar por
+/// [`verify_hub_announcement`]).
+pub fn parse_unsigned_hub_announcement(
+    event: &Value,
+    now_ms: i64,
+) -> Result<VerifiedRoomAnnouncement> {
+    let obj = event.as_object().ok_or(CompatError::Invalid("hub"))?;
+    if obj.get("signature").is_some_and(|value| !value.is_null()) {
+        return invalid("hub assinado");
+    }
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|t| matches!(*t, "ANNOUNCE_ROOM" | "HEARTBEAT" | "UNREGISTER_ROOM"))
+        .ok_or(CompatError::Invalid("hub type"))?;
+    let event_kind = match kind {
+        "ANNOUNCE_ROOM" => HubEventKind::Announce,
+        "HEARTBEAT" => HubEventKind::Heartbeat,
+        _ => HubEventKind::Unregister,
+    };
+    let timestamp = obj
+        .get("timestamp")
+        .and_then(Value::as_i64)
+        .ok_or(CompatError::Invalid("hub timestamp"))?;
+    if (now_ms - timestamp).abs() > HUB_MAX_SKEW_MS {
+        return Err(CompatError::Expired);
+    }
+    if event_kind == HubEventKind::Unregister {
+        let room_code = obj
+            .get("roomId")
+            .and_then(Value::as_str)
+            .filter(|code| valid_room_code(code))
+            .ok_or(CompatError::Invalid("hub roomId"))?
+            .to_string();
+        return Ok(VerifiedRoomAnnouncement {
+            kind: event_kind,
+            room_code,
+            host_peer_id: String::new(),
+            host_name: String::new(),
+            host_key_fp: None,
+            player_count: 0,
+            max_players: 0,
+            name: String::new(),
+            description: String::new(),
+            host_color: String::new(),
+            color: String::new(),
+            created_at: 0,
+            last_heartbeat: 0,
+            zones_count: 0,
+            is_official: false,
+            announcement_id: None,
+            timestamp,
+        });
+    }
+    let room_info = obj
+        .get("roomInfo")
+        .and_then(Value::as_object)
+        .ok_or(CompatError::Invalid("hub roomInfo"))?;
+    hub_announcement_fields(room_info, event_kind, timestamp, None)
 }
 
 // ------------------------------------------------------- handshake e sessão
@@ -2746,7 +2940,7 @@ mod tests {
         let event: Value = serde_json::from_str(r##"{"type": "ANNOUNCE_ROOM", "timestamp": 1765000004000, "roomId": "ROOM", "roomInfo": {"id": "ROOM", "code": "ROOM", "name": "Sala Teste", "description": "desc", "hostId": "lira-ROOM-host", "hostName": "Host", "hostColor": "#fff", "playerCount": 2, "maxPlayers": 20, "color": "#000", "createdAt": 1765000000000, "lastHeartbeat": 1765000004000, "zonesCount": 1, "isOfficial": false, "announcementId": "ann-1", "hostAvatar": {"hair": "x"}, "hostKeyFp": "6fc66a90486171ca69b512be185d66a763a68ff2d34cda639e78cff9e98caeab"}, "signature": {"publicKey": "BNZak5d8qj0bCBhS_1ennkZfFmBXcwS66tUF3TpIWJzzUBheiVNy32Ih6joTdVfkc_3bZ1XwW9UHw8Uz_OnJEoU", "value": "IivNM3UABARNISBZ6yn7al3fN9QBTn04gzn6-GyUEi4StdcMFqtyN7Po9IAo29epjIQXfCnt1ua6ZetK2t5Gsw", "avatarHash": "5af2efed908ab2b718cc51dcd483a774cd422ba39d891f6e1ce101c018e61f28"}}"##).unwrap();
         let verified = verify_hub_announcement(&event, 1765000004000).unwrap();
         assert_eq!(verified.room_code, "ROOM");
-        assert_eq!(verified.host_key_fp, ID_B_FP);
+        assert_eq!(verified.host_key_fp.as_deref(), Some(ID_B_FP));
         assert_eq!(verified.host_peer_id, "lira-ROOM-host");
         // fora da janela de 20s
         assert!(matches!(

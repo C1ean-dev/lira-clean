@@ -97,6 +97,9 @@ fn now_ms() -> i64 {
 pub struct PlayerInfo {
     pub peer_id: String,
     pub name: String,
+    /// `gameId` publicado no roster (`u-…` no Lira atual); é o
+    /// `userId` para adicionar como amigo a partir da sala.
+    pub game_id: Option<String>,
     pub identity_key: Option<String>,
     pub e2ee_version: u64,
     pub is_host: bool,
@@ -357,12 +360,12 @@ impl GuestClient {
     }
 }
 
-trait WsStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait WsStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> WsStream for T {}
 
-type WsSender = soketto::connection::Sender<Box<dyn WsStream>>;
+pub(crate) type WsSender = soketto::connection::Sender<Box<dyn WsStream>>;
 
-async fn connect_websocket(
+pub(crate) async fn connect_websocket(
     signaling_url: Option<&str>,
     peer_id: &str,
 ) -> Result<(WsSender, mpsc::Receiver<String>)> {
@@ -469,7 +472,7 @@ async fn ws_send(sender: &Arc<Mutex<WsSender>>, value: &Value) -> Result<()> {
         .map_err(|error| TransportError(format!("envio ao PeerServer falhou: {error}")))
 }
 
-fn fetch_turn_servers() -> Vec<IceServer> {
+pub(crate) fn fetch_turn_servers() -> Vec<IceServer> {
     let mut servers = default_stun_servers();
     for url in [TURN_CREDENTIALS_URL, TURN_METERED_URL] {
         let agent = ureq::Agent::config_builder()
@@ -492,7 +495,7 @@ fn fetch_turn_servers() -> Vec<IceServer> {
     servers
 }
 
-fn rtc_configuration(ice_servers: &[IceServer], relay_only: bool) -> RTCConfiguration {
+pub(crate) fn rtc_configuration(ice_servers: &[IceServer], relay_only: bool) -> RTCConfiguration {
     RTCConfiguration {
         ice_servers: ice_servers
             .iter()
@@ -1632,6 +1635,9 @@ impl GuestState {
                                 .map(|name| name.chars().take(64).collect())
                                 .or_else(|| existing.as_ref().map(|p| p.name.clone()))
                                 .unwrap_or_else(|| "Player".to_string()),
+                            game_id: text_field("gameId")
+                                .map(|game_id| game_id.chars().take(64).collect())
+                                .or_else(|| existing.as_ref().and_then(|p| p.game_id.clone())),
                             identity_key: text_field("identityKey")
                                 .or_else(|| existing.as_ref().and_then(|p| p.identity_key.clone())),
                             e2ee_version: player

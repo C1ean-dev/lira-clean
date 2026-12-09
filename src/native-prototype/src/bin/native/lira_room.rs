@@ -22,7 +22,9 @@ use std::{
 
 use lira_clean::{
     lira_compat::{
-        CompatError, IceServer, Identity, MAX_INVITE_LEN, parse_invite, random_uuid_v4,
+        CompatError, IceServer, Identity, MAX_INVITE_LEN, ParsedInvite,
+        friends::FriendsStore,
+        parse_invite, random_uuid_v4,
         transport::{
             ChannelInfo, EncodedVideoFrame, GuestConfig, GuestEvent, GuestHandle, MediaConfig,
             PlayerInfo, VideoCodec, VoicePcmSource, connect_guest,
@@ -87,7 +89,7 @@ fn compat_error_pt(error: CompatError) -> String {
 /// Identidade P-256 persistida no perfil: 32 bytes crus do escalar em
 /// `lira-compat-identity.bin` (0600 no Unix). Arquivo corrompido é
 /// regenerado; nunca logar o conteúdo. Mesma regra do Android.
-fn load_or_create_identity(profile_dir: &Path) -> Result<Identity, String> {
+pub fn load_or_create_identity(profile_dir: &Path) -> Result<Identity, String> {
     let path = profile_dir.join(IDENTITY_FILE);
     match std::fs::read(&path) {
         Ok(bytes) if bytes.len() == 32 => {
@@ -137,8 +139,12 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn game_id(identity: &Identity) -> String {
-    format!("clean-{}", &identity.fingerprint()[..16])
+/// `gameId` = `userId` `u-…` persistido (migra do antigo
+/// `clean-<fp16>` sem tocar na identidade P-256).
+pub fn game_id(profile_dir: &Path, identity: &Identity) -> String {
+    FriendsStore::load_or_create(profile_dir)
+        .map(|store| store.user_id)
+        .unwrap_or_else(|_| format!("clean-{}", &identity.fingerprint()[..16]))
 }
 
 fn capped(value: &str, max_chars: usize) -> String {
@@ -149,6 +155,8 @@ fn capped(value: &str, max_chars: usize) -> String {
 pub struct RosterEntry {
     pub id: String,
     pub name: String,
+    /// `gameId` (`u-…`) para adicionar como amigo a partir da sala.
+    pub game_id: Option<String>,
     pub is_host: bool,
     pub is_screen_sharing: bool,
 }
@@ -291,6 +299,7 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                 .map(|player: PlayerInfo| RosterEntry {
                     id: capped(&player.peer_id, 512),
                     name: capped(&player.name, 64),
+                    game_id: player.game_id.as_deref().map(|game_id| capped(game_id, 64)),
                     is_host: player.is_host,
                     is_screen_sharing: player.is_screen_sharing,
                 })
@@ -498,6 +507,17 @@ impl Session {
             return Err("Convite do Lira grande demais.".into());
         }
         let parsed = parse_invite(invite, now_ms()).map_err(compat_error_pt)?;
+        self.join_parsed(runtime, parsed, name)
+    }
+
+    /// Entra com convite já parseado (ex.: sala do Hub ou convite
+    /// recebido de um amigo via room-entry).
+    pub fn join_parsed(
+        &self,
+        runtime: &Handle,
+        parsed: ParsedInvite,
+        name: &str,
+    ) -> Result<(), String> {
         let identity = load_or_create_identity(&self.profile_dir)?;
         let name = capped(name.trim(), 64);
         let name = if name.is_empty() {
@@ -522,7 +542,7 @@ impl Session {
         let config = GuestConfig {
             invite: parsed,
             name,
-            game_id: game_id(&identity),
+            game_id: game_id(&self.profile_dir, &identity),
             identity,
             signaling_url: self.overrides.signaling_url.clone(),
             ice_servers: self.overrides.ice_servers.clone(),

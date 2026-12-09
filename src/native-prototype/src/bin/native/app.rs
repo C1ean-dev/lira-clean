@@ -26,13 +26,16 @@ use lira_native_prototype::{FIXTURE_TITLE, audio, avc, link::Kind, video};
 use windows_capture::{monitor::Monitor, window::Window};
 
 use crate::{
-    Core, context, files, id, lira_room, media::Media, reports, room_error, updates, window,
+    Core, context, files, id, lira_room,
+    lira_social::{self, Screen as LiraScreen},
+    media::Media,
+    reports, room_error, updates, window,
 };
 
 #[path = "avatar.rs"]
 mod avatar;
 #[path = "style.rs"]
-mod style;
+pub(crate) mod style;
 
 use style::{Icon, THEMES, Theme};
 
@@ -51,7 +54,8 @@ enum Dialog {
     },
     Profile {
         profile: social::Profile,
-        audio_tab: bool,
+        /// 0 = perfil, 1 = voz e áudio, 2 = conta do Lira.
+        tab: u8,
     },
 }
 
@@ -290,6 +294,10 @@ pub struct App {
     compat_keyframes: Arc<AtomicU64>,
     fixture_invite: Option<(String, Option<String>)>,
     fixture_join_attempted: bool,
+    /// Salas/amigos/conta do Lira normal (Hub, presença/DM, Supabase).
+    social_lira: lira_social::Social,
+    lira_screen: Option<LiraScreen>,
+    fixture_open_account: bool,
     fixture_chat_sent: bool,
     last_compat_error: String,
 }
@@ -305,7 +313,11 @@ impl App {
         files: files::Files,
         compat: lira_room::Session,
         fixture_invite: Option<(String, Option<String>)>,
+        mut social_lira: lira_social::Social,
+        lira_screen: Option<LiraScreen>,
+        fixture_open_account: bool,
     ) -> Self {
+        social_lira.set_screen(lira_screen, core.runtime.handle());
         let (action_results, actions) = mpsc::channel();
         let reports = core.reports.clone();
         let updater = updates::Updater::new(core.update_config.clone());
@@ -386,6 +398,9 @@ impl App {
             compat_keyframes: Arc::new(AtomicU64::new(0)),
             fixture_invite,
             fixture_join_attempted: false,
+            social_lira,
+            lira_screen,
+            fixture_open_account,
             fixture_chat_sent: false,
             last_compat_error: String::new(),
         }
@@ -907,8 +922,25 @@ impl App {
         }
     }
 
+    fn clear_lira_screen(&mut self) {
+        if self.lira_screen.take().is_some() {
+            let runtime = self.core.runtime.handle().clone();
+            self.social_lira.set_screen(None, &runtime);
+        }
+    }
+
+    fn open_lira_screen(&mut self, screen: LiraScreen) {
+        self.show_compat = false;
+        self.friends = false;
+        self.friend = None;
+        self.lira_screen = Some(screen);
+        let runtime = self.core.runtime.handle().clone();
+        self.social_lira.set_screen(Some(screen), &runtime);
+    }
+
     fn select(&mut self, group: String, channel: String) {
         self.show_compat = false;
+        self.clear_lira_screen();
         self.save_draft();
         if self.friends || self.group != group {
             self.leave();
@@ -924,6 +956,7 @@ impl App {
 
     fn open_friends(&mut self, peer: Option<String>) {
         self.show_compat = false;
+        self.clear_lira_screen();
         self.save_draft();
         if !self.friends || self.friend != peer {
             self.leave();
@@ -1110,6 +1143,29 @@ impl App {
 
     /// Entra numa sala do Lira normal pelo convite colado (ou pelo
     /// convite de fixture). Devolve `true` para fechar o diálogo.
+    fn join_compat_parsed(&mut self, invite: lira_clean::lira_compat::ParsedInvite) -> bool {
+        let name = self.snapshot.local.name.clone();
+        match self
+            .compat
+            .join_parsed(self.core.runtime.handle(), invite, &name)
+        {
+            Ok(()) => {
+                self.notice.clear();
+                self.friends = false;
+                self.friend = None;
+                self.clear_lira_screen();
+                self.show_compat = true;
+                self.compat_channel.clear();
+                self.start_compat_playback();
+                true
+            }
+            Err(error) => {
+                self.notice = error;
+                false
+            }
+        }
+    }
+
     fn join_compat(&mut self, invite: &str) -> bool {
         let name = self.snapshot.local.name.clone();
         match self.compat.join(self.core.runtime.handle(), invite, &name) {
@@ -1117,6 +1173,7 @@ impl App {
                 self.notice.clear();
                 self.friends = false;
                 self.friend = None;
+                self.clear_lira_screen();
                 self.show_compat = true;
                 self.compat_channel.clear();
                 self.start_compat_playback();
@@ -1332,6 +1389,22 @@ impl App {
                     label.push_str(" · tela");
                 }
                 ui.add(egui::Label::new(label).truncate());
+                if let Some(game_id) = &player.game_id
+                    && self.social_lira.can_add(game_id)
+                    && ui
+                        .small_button("+ Amigo")
+                        .on_hover_text("Adicionar como amigo do Lira")
+                        .clicked()
+                {
+                    let runtime = self.core.runtime.handle().clone();
+                    let my_name = self.snapshot.local.name.clone();
+                    if let Err(error) =
+                        self.social_lira
+                            .add_friend(&runtime, game_id, &player.name, &my_name)
+                    {
+                        self.notice = error;
+                    }
+                }
             });
         }
         if let Some(error) = error {
@@ -1919,10 +1992,22 @@ impl App {
     fn group_rail(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         ui.vertical_centered(|ui| {
             if Icon::Lira
-                .button(ui, "Amizades do Lira", 44.0, false, theme)
+                .button(ui, "Amizades", 44.0, false, theme)
                 .clicked()
             {
                 self.open_friends(None);
+            }
+            if Icon::Chat
+                .button(ui, "Salas disponíveis", 44.0, false, theme)
+                .clicked()
+            {
+                self.open_lira_screen(LiraScreen::Rooms);
+            }
+            if Icon::People
+                .button(ui, "Amigos do Lira", 44.0, false, theme)
+                .clicked()
+            {
+                self.open_lira_screen(LiraScreen::Friends);
             }
             theme.rule(ui);
             for group in self.snapshot.groups.clone() {
@@ -2031,6 +2116,7 @@ impl App {
                     )
                 });
                 if response.on_hover_text("Sala do Lira normal").clicked() {
+                    self.clear_lira_screen();
                     self.show_compat = true;
                     self.friends = false;
                     self.friend = None;
@@ -2054,6 +2140,52 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        if let Some(screen) = self.lira_screen {
+            for (label, target) in [
+                ("Salas disponíveis", LiraScreen::Rooms),
+                ("Amigos do Lira", LiraScreen::Friends),
+            ] {
+                let selected = screen == target;
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 36.0],
+                        egui::Button::new(label)
+                            .frame_when_inactive(selected)
+                            .selected(selected),
+                    )
+                    .clicked()
+                {
+                    self.open_lira_screen(target);
+                }
+            }
+            ui.add_space(6.0);
+            theme.rule(ui);
+            ui.label(
+                RichText::new("Seu código de amigo")
+                    .color(theme.muted)
+                    .size(11.0),
+            );
+            ui.label(
+                RichText::new(self.social_lira.user_id())
+                    .monospace()
+                    .small(),
+            );
+            if ui.small_button("Copiar código").clicked() {
+                ui.ctx().copy_text(self.social_lira.user_id().to_string());
+            }
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Salas públicas e amigos do Lira normal, sem mapa 2D. A conta fica em Configurações.",
+                    )
+                    .small()
+                    .color(theme.muted),
+                )
+                .wrap(),
+            );
+            return;
+        }
         if self.show_compat {
             self.compat_sidebar(ui, theme);
             return;
@@ -2172,7 +2304,7 @@ impl App {
 
     fn profile_dock(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         let mut edit = false;
-        let mut audio_tab = false;
+        let mut tab = 0u8;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let name = &self.snapshot.local.name;
@@ -2206,7 +2338,12 @@ impl App {
                         }
                         if ui.button("Configurar áudio").clicked() {
                             edit = true;
-                            audio_tab = true;
+                            tab = 1;
+                            context::close(ui);
+                        }
+                        if ui.button("Conta do Lira").clicked() {
+                            edit = true;
+                            tab = 2;
                             context::close(ui);
                         }
                         if ui.button("Copiar meu nome").clicked() {
@@ -2274,7 +2411,7 @@ impl App {
             self.notice.clear();
             self.dialog = Some(Dialog::Profile {
                 profile: view.profile.clone(),
-                audio_tab,
+                tab,
             });
             self.refresh_devices();
         }
@@ -2475,6 +2612,38 @@ impl App {
     }
 
     fn center(&mut self, ui: &mut egui::Ui, theme: &Theme, frame: &eframe::Frame) {
+        if let Some(screen) = self.lira_screen {
+            let runtime = self.core.runtime.handle().clone();
+            let my_name = self.snapshot.local.name.clone();
+            let participants: Vec<(String, Option<String>)> = self
+                .compat
+                .state()
+                .roster
+                .iter()
+                .map(|player| (player.name.clone(), player.game_id.clone()))
+                .collect();
+            let mut action = None;
+            style::panel(style::CHAT, 18, 14).show(ui, |ui| match screen {
+                LiraScreen::Rooms => {
+                    action = self.social_lira.render_rooms(ui, theme);
+                }
+                LiraScreen::Friends => {
+                    self.social_lira
+                        .render_friends(ui, theme, &runtime, &my_name, &participants);
+                }
+            });
+            if let Some(action) = action {
+                match action {
+                    lira_social::Action::JoinParsed(invite) => {
+                        self.join_compat_parsed(invite);
+                    }
+                    lira_social::Action::JoinInvite(invite) => {
+                        self.join_compat(&invite);
+                    }
+                }
+            }
+            return;
+        }
         if self.show_compat {
             self.compat_center(ui, theme);
             return;
@@ -3543,8 +3712,8 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(360.0)
-            .max_height(440.0)
+            .default_width(420.0)
+            .max_height(560.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 match &mut form {
@@ -3575,8 +3744,8 @@ impl App {
                         }
                         save = ui.button("Confirmar saída do grupo").clicked();
                     }
-                    Dialog::Profile { profile, audio_tab } => {
-                        save = self.profile_form(ui, profile, audio_tab, pick_avatar);
+                    Dialog::Profile { profile, tab } => {
+                        save = self.profile_form(ui, profile, tab, pick_avatar);
                     }
                 }
                 if !self.notice.is_empty() {
@@ -3600,24 +3769,28 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         profile: &mut social::Profile,
-        audio_tab: &mut bool,
+        tab: &mut u8,
         pick_avatar: impl FnOnce() -> Option<PathBuf>,
     ) -> bool {
         ui.horizontal(|ui| {
-            for (label, audio) in [("Seu perfil", false), ("Voz e áudio", true)] {
+            for (label, value) in [("Seu perfil", 0u8), ("Voz e áudio", 1), ("Conta", 2)] {
                 if ui
-                    .add(egui::Button::new(label).selected(*audio_tab == audio))
+                    .add(egui::Button::new(label).selected(*tab == value))
                     .clicked()
                 {
-                    *audio_tab = audio;
+                    *tab = value;
                 }
             }
         });
         ui.separator();
         egui::ScrollArea::vertical()
-            .max_height(300.0)
+            .max_height(400.0)
             .show(ui, |ui| {
-                if *audio_tab {
+                if *tab == 2 {
+                    let theme = &THEMES[self.theme];
+                    let my_name = profile.card.name.clone();
+                    self.social_lira.render_account(ui, theme, &my_name);
+                } else if *tab == 1 {
                     let settings = &mut profile.audio;
                     ui.heading("Dispositivos");
                     device_picker(
@@ -3912,6 +4085,57 @@ impl eframe::App for App {
                 self.fixture_chat_sent = true;
             }
         }
+        // Hub/amigos/conta do Lira normal.
+        {
+            let runtime = self.core.runtime.handle().clone();
+            let my_name = self.snapshot.local.name.clone();
+            let room = {
+                let state = self.compat.state();
+                match (&state.room, &state.host_peer_id) {
+                    (Some(code), Some(host)) if state.active => Some(lira_social::RoomContext {
+                        code: code.clone(),
+                        name: None,
+                        host_peer_id: host.clone(),
+                        host_fingerprint: state.host_fingerprint.clone(),
+                    }),
+                    _ => None,
+                }
+            };
+            for action in self.social_lira.poll(&runtime, &my_name, room) {
+                match action {
+                    lira_social::Action::JoinParsed(invite) => {
+                        self.join_compat_parsed(invite);
+                    }
+                    lira_social::Action::JoinInvite(invite) => {
+                        self.join_compat(&invite);
+                    }
+                }
+            }
+            if let Some(name) = self.social_lira.take_profile_name()
+                && let Some(view) = &self.social
+            {
+                let mut profile = view.profile.clone();
+                profile.card.name = name;
+                let result = self
+                    .core
+                    .action(|reply| Command::SaveProfile(profile.clone(), reply));
+                if result.is_ok()
+                    && let Some(view) = &mut self.social
+                {
+                    view.profile = profile;
+                }
+            }
+            if self.fixture_open_account
+                && self.dialog.is_none()
+                && let Some(view) = &self.social
+            {
+                self.fixture_open_account = false;
+                self.dialog = Some(Dialog::Profile {
+                    profile: view.profile.clone(),
+                    tab: 2,
+                });
+            }
+        }
         self.check_media();
         self.refresh();
         self.record_diagnostics();
@@ -4005,7 +4229,9 @@ impl eframe::App for App {
                                         .iter()
                                         .find(|group| group.code == self.group)
                                         .map_or(self.group.as_str(), |group| &group.name);
-                                    let title = if self.show_compat {
+                                    let title = if self.lira_screen.is_some() {
+                                        "Lira normal"
+                                    } else if self.show_compat {
                                         "Lira normal"
                                     } else if self.friends {
                                         "Amizades"
@@ -4125,6 +4351,10 @@ mod tests {
             lira_turn_user: None,
             lira_turn_pass: None,
             lira_relay_only: false,
+            lira_hub: None,
+            lira_account: None,
+            lira_screen: None,
+            lira_seed: false,
         };
         let reports = reports::Reports::open(&options.profile_path(), None);
         let (core, streams) = Core::start(&options, None, reports).unwrap();
@@ -4151,6 +4381,17 @@ mod tests {
         )
         .unwrap();
         let social = core.ask(|reply| Command::SocialView(None, reply)).unwrap();
+        let social_lira = lira_social::Social::new(
+            directory.into(),
+            lira_social::Overrides {
+                // Teste sem rede: signaling/Hub em loopback morto.
+                signaling_url: Some("ws://127.0.0.1:9/peerjs".into()),
+                hub_url: Some("ws://127.0.0.1:9/rooms".into()),
+                ..Default::default()
+            },
+            core.runtime.handle(),
+            &snapshot.local.name,
+        );
         let mut app = App::new(
             core,
             media,
@@ -4161,6 +4402,9 @@ mod tests {
             files,
             lira_room::Session::new(directory.into(), lira_room::Overrides::default()),
             None,
+            social_lira,
+            None,
+            false,
         );
         app.social = Some(social);
         app
@@ -4193,10 +4437,7 @@ mod tests {
         let mut app = test_app(data.path());
         let mut profile = app.social.as_ref().unwrap().profile.clone();
         profile.card.bio = "Perfil editado pela janela nativa".into();
-        app.dialog = Some(Dialog::Profile {
-            profile,
-            audio_tab: false,
-        });
+        app.dialog = Some(Dialog::Profile { profile, tab: 0 });
         let image = data.path().join("avatar.png");
         image::RgbImage::from_pixel(12, 12, image::Rgb([10, 160, 180]))
             .save(&image)
@@ -4415,6 +4656,7 @@ mod tests {
             }];
             state.roster = vec![lira_room::RosterEntry {
                 id: "host-1".into(),
+                game_id: None,
                 name: "Lira".into(),
                 is_host: true,
                 is_screen_sharing: true,
@@ -4584,5 +4826,87 @@ mod tests {
         assert!(accesskit_button(&output, "Tela cheia").is_none());
         assert!(accesskit_button(&output, "Chat").is_some());
         assert!(accesskit_button(&output, "Ativar microfone").is_some());
+    }
+    #[test]
+    fn lira_rooms_friends_and_account_screens_follow_user_controls() {
+        let data = tempfile::tempdir().unwrap();
+        let mut app = test_app(data.path());
+        let ctx = egui::Context::default();
+        configure_ui(&ctx);
+        ctx.enable_accesskit();
+        let run = |app: &mut App, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::left("test-rail")
+                        .exact_size(66.0)
+                        .show_inside(ui, |ui| app.group_rail(ui, &THEMES[0]));
+                    egui::Panel::left("test-sidebar")
+                        .exact_size(208.0)
+                        .show_inside(ui, |ui| app.sidebar(ui, &THEMES[0]));
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        let runtime = app.core.runtime.handle().clone();
+                        let my_name = app.snapshot.local.name.clone();
+                        match app.lira_screen {
+                            Some(LiraScreen::Rooms) => {
+                                let _ = app.social_lira.render_rooms(ui, &THEMES[0]);
+                            }
+                            Some(LiraScreen::Friends) => {
+                                app.social_lira.render_friends(
+                                    ui,
+                                    &THEMES[0],
+                                    &runtime,
+                                    &my_name,
+                                    &[],
+                                );
+                            }
+                            None => {
+                                ui.label("grupo");
+                            }
+                        }
+                    });
+                    app.forms_with_picker(&ctx, || None);
+                },
+            )
+        };
+
+        // Rail -> Salas disponíveis (Hub em loopback morto no teste:
+        // a tela abre e mostra Atualizar mesmo offline).
+        let _ = run(&mut app, vec![]);
+        let output = run(&mut app, vec![]);
+        let rooms = accesskit_button(&output, "Salas disponíveis")
+            .expect("rail must offer Salas disponíveis");
+        let _ = run(&mut app, vec![accesskit_click(rooms)]);
+        assert_eq!(app.lira_screen, Some(LiraScreen::Rooms));
+        let output = run(&mut app, vec![]);
+        assert!(accesskit_button(&output, "Atualizar").is_some());
+
+        // Sidebar -> Amigos do Lira, com adicionar por código.
+        let friends =
+            accesskit_button(&output, "Amigos do Lira").expect("sidebar must offer Amigos do Lira");
+        let _ = run(&mut app, vec![accesskit_click(friends)]);
+        assert_eq!(app.lira_screen, Some(LiraScreen::Friends));
+        let output = run(&mut app, vec![]);
+        assert!(accesskit_button(&output, "Enviar pedido").is_some());
+        assert!(accesskit_button(&output, "Copiar").is_some());
+
+        // Configurações -> aba Conta com fluxo de entrar.
+        let profile = app.social.as_ref().unwrap().profile.clone();
+        app.dialog = Some(Dialog::Profile { profile, tab: 0 });
+        let _ = run(&mut app, vec![]);
+        let output = run(&mut app, vec![]);
+        let account = accesskit_button(&output, "Conta").expect("settings must offer Conta");
+        let _ = run(&mut app, vec![accesskit_click(account)]);
+        let output = run(&mut app, vec![]);
+        assert!(accesskit_button(&output, "Entrar").is_some());
+        assert!(accesskit_button(&output, "Criar conta").is_some());
+        assert!(accesskit_button(&output, "Esqueci a senha").is_some());
     }
 }
