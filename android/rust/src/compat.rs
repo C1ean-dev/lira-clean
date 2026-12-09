@@ -15,7 +15,9 @@
 
 use lira_clean::{
     lira_compat::{
-        CompatError, Identity, MAX_INVITE_LEN, parse_invite, random_uuid_v4,
+        CompatError, Identity, MAX_INVITE_LEN,
+        friends::FriendsStore,
+        parse_invite, random_uuid_v4,
         transport::{
             ChannelInfo, GuestConfig, GuestEvent, GuestHandle, MediaConfig, PlayerInfo,
             VoicePcmSource, connect_guest,
@@ -138,16 +140,21 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `gameId` estável derivado da identidade persistida (mesma regra do
-/// `lira-guest` headless).
-fn game_id(identity: &Identity) -> String {
-    format!("clean-{}", &identity.fingerprint()[..16])
+/// `gameId` = `userId` `u-…` persistido no perfil (migra do antigo
+/// `clean-<fp16>` sem tocar na identidade P-256; mesma regra da UI
+/// nativa e do `lira-guest`). A API de amigos/conta do núcleo fica
+/// pronta para a UI Android; esta rodada só expõe o `gameId`.
+fn game_id(profile_dir: &Path, identity: &Identity) -> String {
+    FriendsStore::load_or_create(profile_dir)
+        .map(|store| store.user_id)
+        .unwrap_or_else(|_| format!("clean-{}", &identity.fingerprint()[..16]))
 }
 
 #[derive(Clone)]
 struct RosterEntry {
     id: String,
     name: String,
+    game_id: Option<String>,
     is_host: bool,
     is_screen_sharing: bool,
 }
@@ -299,6 +306,7 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
                 .map(|player: PlayerInfo| RosterEntry {
                     id: capped(&player.peer_id, 512),
                     name: capped(&player.name, 64),
+                    game_id: player.game_id.as_deref().map(|game_id| capped(game_id, 64)),
                     is_host: player.is_host,
                     is_screen_sharing: player.is_screen_sharing,
                 })
@@ -454,6 +462,7 @@ impl CompatSession {
             "roster": state.roster.iter().map(|player| json!({
                 "id": player.id,
                 "name": player.name,
+                "game_id": player.game_id,
                 "is_host": player.is_host,
                 "is_screen_sharing": player.is_screen_sharing,
             })).collect::<Vec<_>>(),
@@ -539,7 +548,7 @@ impl CompatSession {
         let config = GuestConfig {
             invite: parsed,
             name,
-            game_id: game_id(&identity),
+            game_id: game_id(&self.profile_dir, &identity),
             identity,
             signaling_url: None,
             ice_servers: None,
@@ -816,7 +825,14 @@ mod tests {
         }
         let second = load_or_create_identity(profile.path()).unwrap();
         assert_eq!(first.fingerprint(), second.fingerprint());
-        assert_eq!(game_id(&first), game_id(&second));
+        assert_eq!(
+            game_id(profile.path(), &first),
+            game_id(profile.path(), &second)
+        );
+        assert!(lira_clean::lira_compat::friends::is_user_id(&game_id(
+            profile.path(),
+            &first
+        )));
 
         std::fs::write(&path, b"corrompido").unwrap();
         let recovered = load_or_create_identity(profile.path()).unwrap();
@@ -870,6 +886,7 @@ mod tests {
             .map(|index| PlayerInfo {
                 peer_id: format!("peer-{index}"),
                 name: format!("P{index}"),
+                game_id: None,
                 identity_key: None,
                 e2ee_version: 2,
                 is_host: index == 0,

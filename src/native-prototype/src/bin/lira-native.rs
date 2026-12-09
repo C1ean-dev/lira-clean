@@ -8,6 +8,8 @@ mod context;
 mod files;
 #[path = "native/lira_room.rs"]
 mod lira_room;
+#[path = "native/lira_social.rs"]
+mod lira_social;
 #[path = "native/media.rs"]
 mod media;
 #[path = "native/network.rs"]
@@ -70,6 +72,11 @@ struct Options {
     lira_turn_user: Option<String>,
     lira_turn_pass: Option<String>,
     lira_relay_only: bool,
+    /// Fixture local de salas/amigos/conta do Lira normal.
+    lira_hub: Option<String>,
+    lira_account: Option<String>,
+    lira_screen: Option<String>,
+    lira_seed: bool,
 }
 
 /// Pasta de dados padrão: `%APPDATA%\Lira Nativo` no Windows;
@@ -113,6 +120,10 @@ impl Options {
             lira_turn_user: None,
             lira_turn_pass: None,
             lira_relay_only: false,
+            lira_hub: None,
+            lira_account: None,
+            lira_screen: None,
+            lira_seed: false,
         };
         while let Some(arg) = args.next() {
             match arg.to_str() {
@@ -250,6 +261,33 @@ impl Options {
                     );
                 }
                 Some("--fixture-lira-relay-only") => result.lira_relay_only = true,
+                Some("--fixture-lira-hub") => {
+                    result.lira_hub = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe o Hub local do Lira."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-account") => {
+                    result.lira_account = Some(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("Informe a conta local do Lira."))?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-screen") => {
+                    result.lira_screen = Some(
+                        args.next()
+                            .ok_or_else(|| {
+                                io::Error::other("Informe a tela do Lira (salas, amigos ou conta).")
+                            })?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                Some("--fixture-lira-seed") => result.lira_seed = true,
                 _ => return Err(io::Error::other("Argumento do Lira Nativo inválido").into()),
             }
         }
@@ -276,7 +314,11 @@ impl Options {
             || result.lira_chat.is_some()
             || result.lira_signaling.is_some()
             || result.lira_turn.is_some()
-            || result.lira_relay_only)
+            || result.lira_relay_only
+            || result.lira_hub.is_some()
+            || result.lira_account.is_some()
+            || result.lira_screen.is_some()
+            || result.lira_seed)
             && !result.fixture
         {
             return Err(io::Error::other(
@@ -292,6 +334,31 @@ impl Options {
                 )
                 .into());
             }
+        }
+        if let Some(hub) = &result.lira_hub {
+            let url = url::Url::parse(hub)?;
+            if url.scheme() != "ws" || url.host_str() != Some("127.0.0.1") {
+                return Err(
+                    io::Error::other("O Hub de teste do Lira precisa ser ws://127.0.0.1.").into(),
+                );
+            }
+        }
+        if let Some(account) = &result.lira_account {
+            let url = url::Url::parse(account)?;
+            if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
+                return Err(io::Error::other(
+                    "A conta de teste do Lira precisa ser http://127.0.0.1.",
+                )
+                .into());
+            }
+        }
+        if let Some(screen) = &result.lira_screen
+            && !matches!(screen.as_str(), "salas" | "amigos" | "conta")
+        {
+            return Err(io::Error::other(
+                "A tela de teste do Lira precisa ser salas, amigos ou conta.",
+            )
+            .into());
         }
         if result.file_rate.is_some() && !result.fixture {
             return Err(
@@ -773,6 +840,31 @@ fn run() -> Result<(), ErrorBox> {
                 .lira_invite
                 .clone()
                 .map(|invite| (invite, options.lira_chat.clone()));
+            let social_lira = lira_social::Social::new(
+                options.profile_path(),
+                lira_social::Overrides {
+                    hub_url: options.lira_hub.clone(),
+                    signaling_url: options.lira_signaling.clone(),
+                    ice_servers: options.lira_turn.clone().map(|url| {
+                        vec![lira_clean::lira_compat::IceServer {
+                            urls: vec![url],
+                            username: options.lira_turn_user.clone(),
+                            credential: options.lira_turn_pass.clone(),
+                        }]
+                    }),
+                    ice_relay_only: options.lira_relay_only,
+                    account_url: options.lira_account.clone(),
+                    seed_fixture: options.lira_seed,
+                },
+                core.runtime.handle(),
+                &snapshot.local.name,
+            );
+            let lira_screen = match options.lira_screen.as_deref() {
+                Some("salas") => Some(lira_social::Screen::Rooms),
+                Some("amigos") => Some(lira_social::Screen::Friends),
+                _ => None,
+            };
+            let fixture_open_account = options.lira_screen.as_deref() == Some("conta");
             Ok(Box::new(app::App::new(
                 core,
                 media,
@@ -783,6 +875,9 @@ fn run() -> Result<(), ErrorBox> {
                 files,
                 compat,
                 fixture_invite,
+                social_lira,
+                lira_screen,
+                fixture_open_account,
             )))
         }),
     )

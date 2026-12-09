@@ -1,5 +1,6 @@
 //! Núcleo compartilhado entre as interfaces do Lira Clean.
 
+pub mod account;
 pub mod call;
 pub mod internet;
 pub mod lira_compat;

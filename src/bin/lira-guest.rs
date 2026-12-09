@@ -18,6 +18,7 @@ use std::io::{BufRead, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lira_clean::lira_compat::IceServer;
+use lira_clean::lira_compat::friends::FriendsStore;
 use lira_clean::lira_compat::transport::{GuestConfig, GuestEvent, MediaConfig, connect_guest};
 use lira_clean::lira_compat::{Identity, parse_invite};
 
@@ -128,7 +129,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parsed = parse_invite(&invite, now_ms())?;
     let identity = load_or_create_identity(identity_file.as_deref())?;
     println!("identidade: {}", identity.fingerprint());
-    let game_id = format!("clean-{}", &identity.fingerprint()[..16]);
+    // gameId = userId u-… persistido (migra do antigo clean-<fp16>
+    // sem tocar na identidade P-256). Sem --identity-file, gera um
+    // efêmero só para esta execução.
+    let game_id = match identity_file.as_deref() {
+        Some(path) => {
+            let profile = std::path::Path::new(path)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            FriendsStore::load_or_create(profile)
+                .map(|store| store.user_id)
+                .unwrap_or_else(|_| format!("clean-{}", &identity.fingerprint()[..16]))
+        }
+        None => lira_clean::lira_compat::friends::generate_user_id()
+            .unwrap_or_else(|_| format!("clean-{}", &identity.fingerprint()[..16])),
+    };
+    println!("userId: {game_id}");
     let mut client = connect_guest(GuestConfig {
         invite: parsed,
         name,
