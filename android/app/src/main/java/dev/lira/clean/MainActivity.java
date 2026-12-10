@@ -1032,11 +1032,26 @@ public final class MainActivity extends Activity {
     private void createGroup() {
         if (!profileChecked) return;
         LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(20), dp(8), dp(20), dp(8));
-        EditText name = input(form, "Nome do grupo", 64, false);
+        EditText name = input(form, "Nome do grupo", 34000, false);
+        text(form, "Para entrar numa sala do Lira ou grupo existente, use “Entrar com convite” e cole o link lá. Se colar um convite aqui, entramos nele.", 12);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Criar grupo").setView(form)
             .setPositiveButton("Criar", null).setNegativeButton("Cancelar", null).create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view ->
-            call(object("action", "create", "name", name.getText().toString()), data -> { dialog.dismiss(); selectGroup(data.optString("group")); })));
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String value = name.getText().toString().trim();
+            boolean invite = value.startsWith("LIRA-ALL:") || value.startsWith("LIRA-DIRECT:")
+                || value.startsWith("lira://join") || value.contains("/join#invite=")
+                || value.contains("/join/#invite=");
+            if (invite) {
+                call(object("action", "join", "invite", value), data -> {
+                    dialog.dismiss();
+                    if (data != null && data.optBoolean("compat")) { compatDraft = ""; showCompat(data); }
+                    else if (data != null && !data.optString("group").isEmpty()) selectGroup(data.optString("group"));
+                    else notice("Não foi possível entrar com este convite.");
+                });
+            } else {
+                call(object("action", "create", "name", value), data -> { dialog.dismiss(); selectGroup(data.optString("group")); });
+            }
+        }));
         dialog.show();
     }
     private void createChannel() {
@@ -1056,7 +1071,7 @@ public final class MainActivity extends Activity {
     private void joinGroup() {
         LinearLayout form = new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(20), dp(8), dp(20), dp(8));
         EditText invite = input(form, "Link de convite", 34000, true); invite.setMaxLines(5);
-        text(form, "Cole um convite de grupo do Lira Clean ou de sala do Lira.", 12);
+        text(form, "Cole o link/convite completo: sala do Lira normal (LIRA-ALL:, lira://join ou link /join) ou grupo do Lira Clean. Pode ser longo.", 12);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Entrar com convite").setView(form)
             .setPositiveButton("Entrar", null).setNegativeButton("Cancelar", null).create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view ->

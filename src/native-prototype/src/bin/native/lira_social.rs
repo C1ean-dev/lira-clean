@@ -238,6 +238,8 @@ pub struct Social {
     hub: Option<HubHandle>,
     hub_rx: Option<tokio_mpsc::Receiver<HubEvent>>,
     hub_status: RelayStatus,
+    emqx_status: RelayStatus,
+    hivemq_status: RelayStatus,
     hub_error: Option<String>,
     rooms: Vec<VerifiedRoomAnnouncement>,
     rooms_search: String,
@@ -288,6 +290,8 @@ impl Social {
             hub: None,
             hub_rx: None,
             hub_status: RelayStatus::Disconnected,
+            emqx_status: RelayStatus::Disconnected,
+            hivemq_status: RelayStatus::Disconnected,
             hub_error: None,
             rooms: Vec::new(),
             rooms_search: String::new(),
@@ -476,6 +480,16 @@ impl Social {
         let Some(rx) = &mut self.hub_rx else { return };
         while let Ok(event) = rx.try_recv() {
             match event {
+                HubEvent::RelayStatus(name, status) => {
+                    match name {
+                        "EMQX" => self.emqx_status = status,
+                        "HiveMQ" => self.hivemq_status = status,
+                        _ => {}
+                    }
+                    if status == RelayStatus::Connected {
+                        self.rooms_loaded = true;
+                    }
+                }
                 HubEvent::Status(status) => {
                     self.hub_status = status;
                     if status == RelayStatus::Connected {
@@ -1197,7 +1211,7 @@ impl Social {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            for badge in relay_badges(self.hub_status) {
+            for badge in relay_badges([self.emqx_status, self.hivemq_status, self.hub_status]) {
                 let color = match badge.status {
                     RelayStatus::Connected => style::ONLINE,
                     RelayStatus::Connecting => theme.accent,
@@ -1266,7 +1280,7 @@ impl Social {
                     } else {
                         (
                             "Nenhuma sala pública aberta no momento.",
-                            "Aperte Atualizar para verificar se novas salas foram abertas.",
+                            "Salas públicas aparecem aqui quando alguém abre uma no Lira. Salas privadas e casas entram por convite: use “Entrar com convite” e cole o link.",
                         )
                     };
                     ui.add_space(40.0);

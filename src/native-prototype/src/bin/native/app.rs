@@ -68,6 +68,7 @@ struct CompatTile {
     /// Só o próprio microfone é conhecido; `None` para os demais.
     mic_on: Option<bool>,
     is_self: bool,
+    place: Option<&'static str>,
 }
 
 /// Retângulo centrado em `area` com a proporção de `image` preservada
@@ -1456,6 +1457,7 @@ impl App {
                     .is_some_and(|(rms, at)| *rms > 0.02 && at.elapsed() < Duration::from_secs(2)),
                 mic_on: None,
                 is_self: false,
+                place: player.place,
             })
             .collect();
         tiles.sort_by_key(|tile| !tile.is_host);
@@ -1466,6 +1468,7 @@ impl App {
             speaking: false,
             mic_on: Some(self.compat_mic.is_some()),
             is_self: true,
+            place: None,
         });
         tiles
     }
@@ -1509,6 +1512,9 @@ impl App {
                             }
                             if tile.speaking {
                                 ui.small(RichText::new("Falando").color(style::ONLINE).strong());
+                            }
+                            if let Some(place) = tile.place {
+                                ui.small(RichText::new(place).color(theme.muted));
                             }
                             match tile.mic_on {
                                 Some(true) => {
@@ -3724,12 +3730,19 @@ impl App {
                     } => {
                         if !*joining {
                             field(ui, "Nome do grupo", name, false);
+                            if lira_room::is_lira_invite(name)
+                                || lira_clean::internet::Invite::parse(name).is_ok()
+                            {
+                                ui.label(RichText::new("Isso parece um convite. Ao confirmar, você entra na sala/grupo em vez de criar um novo.").weak());
+                            } else {
+                                ui.label(RichText::new("Para entrar numa sala do Lira normal ou grupo existente, use “Entrar com convite” e cole o link lá.").weak());
+                            }
                         }
                         if *joining {
-                            ui.label(RichText::new("Cole o convite do grupo — ou o convite de uma sala do Lira normal.").weak());
-                            field(ui, "Link de convite", code, false);
+                            ui.label(RichText::new("Cole o link/convite completo: sala do Lira normal (LIRA-ALL:, lira://join ou link /join) ou grupo do Lira Clean. Pode ser longo.").weak());
+                            field(ui, "Link de convite", code, true);
                         }
-                        save = ui.button("Confirmar grupo").clicked();
+                        save = ui.button(if *joining { "Entrar" } else { "Confirmar grupo" }).clicked();
                     }
                     Dialog::Channel(code) => {
                         field(ui, "Código do canal", code, false);
@@ -3890,6 +3903,18 @@ impl App {
     }
 
     fn save_dialog(&mut self, form: &Dialog) -> bool {
+        // Convite colado no campo de nome (Criar grupo) não é nome: roteia
+        // para entrar, em vez do erro seco de 48 caracteres do nome.
+        if let Dialog::Group {
+            name,
+            joining: false,
+            ..
+        } = form
+        {
+            if lira_room::is_lira_invite(name) {
+                return self.join_compat(name.trim());
+            }
+        }
         let result = match form {
             Dialog::Group {
                 name,
@@ -3901,6 +3926,9 @@ impl App {
                 }
                 let invite = if *joining {
                     lira_clean::internet::Invite::parse(code)
+                } else if lira_clean::internet::Invite::parse(name).is_ok() {
+                    // Convite do Clean colado no nome do grupo: entrar, não criar.
+                    lira_clean::internet::Invite::parse(name)
                 } else {
                     lira_clean::internet::Invite::create(name)
                 };
@@ -4660,6 +4688,7 @@ mod tests {
                 name: "Lira".into(),
                 is_host: true,
                 is_screen_sharing: true,
+                place: Some("em uma casa"),
             }];
             state.screen_peer = Some("host-1".into());
             state.screen_codec = Some("video/H264".into());

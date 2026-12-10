@@ -62,26 +62,34 @@ pub struct RelayBadge {
     pub status: RelayStatus,
 }
 
-/// Os três relays do Hub; só o JSON do code.run é implementado no Clean.
-pub fn relay_badges(json_status: RelayStatus) -> Vec<RelayBadge> {
+/// Os três relays do Hub (EMQX, HiveMQ e JSON do code.run), na ordem
+/// dos badges da UI.
+pub fn relay_badges(statuses: [RelayStatus; 3]) -> Vec<RelayBadge> {
     vec![
         RelayBadge {
             name: "EMQX",
             host: "broker.emqx.io",
-            status: RelayStatus::Disconnected,
+            status: statuses[0],
         },
         RelayBadge {
             name: "HiveMQ",
             host: "broker.hivemq.com",
-            status: RelayStatus::Disconnected,
+            status: statuses[1],
         },
         RelayBadge {
             name: "Lira",
             host: super::SIGNALING_HOST,
-            status: json_status,
+            status: statuses[2],
         },
     ]
 }
+
+/// Brokers MQTT públicos do Hub e tópico dos anúncios (mesmos do Lira).
+pub const MQTT_BROKERS: [(&str, &str); 2] = [
+    ("EMQX", "wss://broker.emqx.io:8084/mqtt"),
+    ("HiveMQ", "wss://broker.hivemq.com:8884/mqtt"),
+];
+pub const MQTT_TOPIC: &str = "lira_public_hub/events";
 
 struct SignerPin {
     fingerprint: String,
@@ -242,14 +250,17 @@ pub fn query_rooms_message(now_ms: i64) -> Value {
 
 #[cfg(feature = "lira-compat-transport")]
 mod client {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use futures::io::{AsyncRead, AsyncWrite};
     use tokio::sync::mpsc;
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
-    use super::{MAX_HUB_MESSAGE_BYTES, RelayStatus, RoomDirectory, query_rooms_message};
+    use super::{
+        MAX_HUB_MESSAGE_BYTES, MQTT_BROKERS, MQTT_TOPIC, RelayStatus, RoomDirectory,
+        query_rooms_message,
+    };
     use crate::lira_compat::{ROOMS_WSS, SIGNALING_HOST, VerifiedRoomAnnouncement};
 
     fn now_ms() -> i64 {
@@ -262,6 +273,8 @@ mod client {
     #[derive(Debug, Clone)]
     pub enum HubEvent {
         Status(RelayStatus),
+        /// Status de um relay MQTT pelo nome do badge (EMQX/HiveMQ).
+        RelayStatus(&'static str, RelayStatus),
         Rooms(Vec<VerifiedRoomAnnouncement>),
         /// Erro legível (pt-BR) da última tentativa; a reconexão segue.
         Error(String),
@@ -291,7 +304,7 @@ mod client {
 
     type WsSender = soketto::connection::Sender<Box<dyn WsStream>>;
 
-    async fn connect(url: &str) -> Result<(WsSender, mpsc::Receiver<String>), String> {
+    async fn connect(url: &str) -> Result<(WsSender, mpsc::Receiver<Vec<u8>>), String> {
         let parsed = url::Url::parse(url).map_err(|_| "endereço do Hub inválido".to_string())?;
         let secure = match parsed.scheme() {
             "wss" => true,
@@ -305,9 +318,11 @@ mod client {
         if parsed.username() != "" || parsed.password().is_some() {
             return Err("endereço do Hub inválido".to_string());
         }
-        // Fora de loopback, só o relay oficial por WSS.
+        // Fora de loopback, só os relays oficiais por WSS.
         let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
-        if !loopback && (!secure || host != SIGNALING_HOST) {
+        let official =
+            host == SIGNALING_HOST || host == "broker.emqx.io" || host == "broker.hivemq.com";
+        if !loopback && (!secure || !official) {
             return Err("relay do Hub não permitido".to_string());
         }
         let port = parsed.port_or_known_default().unwrap_or(443);
@@ -353,6 +368,9 @@ mod client {
             format!("{host}:{port}")
         };
         let mut client = soketto::handshake::Client::new(socket, &authority, &resource);
+        if resource == "/mqtt" {
+            client.add_protocol("mqtt");
+        }
         match tokio::time::timeout(Duration::from_secs(15), client.handshake()).await {
             Ok(Ok(soketto::handshake::ServerResponse::Accepted { .. })) => {}
             Ok(Ok(_)) => return Err("Hub de salas recusou o handshake WebSocket".to_string()),
@@ -362,7 +380,7 @@ mod client {
         let mut builder = client.into_builder();
         builder.set_max_message_size(MAX_HUB_MESSAGE_BYTES);
         let (sender, mut receiver) = builder.finish();
-        let (tx, rx) = mpsc::channel::<String>(256);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         tokio::spawn(async move {
             let mut buffer = Vec::new();
             loop {
@@ -372,9 +390,7 @@ mod client {
                         if buffer.len() > MAX_HUB_MESSAGE_BYTES {
                             return;
                         }
-                        if let Ok(text) = std::str::from_utf8(&buffer)
-                            && tx.send(text.to_string()).await.is_err()
-                        {
+                        if tx.send(buffer.clone()).await.is_err() {
                             return;
                         }
                     }
@@ -396,6 +412,192 @@ mod client {
             .map_err(|error| format!("envio ao Hub falhou: {error}"))
     }
 
+    // ---- MQTT 3.1.1 mínimo sobre WSS (só assinar e ler anúncios) ----
+
+    pub(crate) fn mqtt_packet(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut packet = vec![kind];
+        let mut remaining = body.len();
+        loop {
+            let mut byte = (remaining % 128) as u8;
+            remaining /= 128;
+            if remaining > 0 {
+                byte |= 0x80;
+            }
+            packet.push(byte);
+            if remaining == 0 {
+                break;
+            }
+        }
+        packet.extend_from_slice(body);
+        packet
+    }
+
+    pub(crate) fn mqtt_connect_packet(client_id: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0, 4]);
+        body.extend_from_slice(b"MQTT");
+        body.extend_from_slice(&[4, 0x02, 0, 60]); // v3.1.1, clean session, keepalive 60s
+        body.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
+        body.extend_from_slice(client_id.as_bytes());
+        mqtt_packet(0x10, &body)
+    }
+
+    pub(crate) fn mqtt_subscribe_packet(topic: &str) -> Vec<u8> {
+        let mut body = vec![0, 1]; // packet id
+        body.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        body.extend_from_slice(topic.as_bytes());
+        body.push(0); // QoS 0, como o Lira
+        mqtt_packet(0x82, &body)
+    }
+
+    /// Extrai pacotes MQTT completos do buffer; devolve (tipo, corpo).
+    pub(crate) fn mqtt_drain(buffer: &mut Vec<u8>) -> Vec<(u8, Vec<u8>)> {
+        let mut packets = Vec::new();
+        loop {
+            if buffer.len() < 2 {
+                break;
+            }
+            let mut remaining = 0usize;
+            let mut multiplier = 1usize;
+            let mut header = 1usize;
+            let mut complete = false;
+            while header < buffer.len() && header <= 5 {
+                let byte = buffer[header];
+                remaining += (byte & 0x7f) as usize * multiplier;
+                multiplier *= 128;
+                header += 1;
+                if byte & 0x80 == 0 {
+                    complete = true;
+                    break;
+                }
+            }
+            if !complete || remaining > MAX_HUB_MESSAGE_BYTES {
+                if remaining > MAX_HUB_MESSAGE_BYTES {
+                    buffer.clear();
+                }
+                break;
+            }
+            if buffer.len() < header + remaining {
+                break;
+            }
+            let kind = buffer[0] >> 4;
+            let body = buffer[header..header + remaining].to_vec();
+            buffer.drain(..header + remaining);
+            packets.push((kind, body));
+        }
+        packets
+    }
+
+    /// Payload JSON de um PUBLISH (QoS 0) no tópico esperado.
+    pub(crate) fn mqtt_publish_payload(body: &[u8]) -> Option<&[u8]> {
+        if body.len() < 2 {
+            return None;
+        }
+        let topic_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+        let start = 2 + topic_len;
+        if body.len() < start || &body[2..start] != MQTT_TOPIC.as_bytes() {
+            return None;
+        }
+        Some(&body[start..])
+    }
+
+    async fn mqtt_relay(
+        name: &'static str,
+        url: String,
+        directory: Arc<Mutex<RoomDirectory>>,
+        events: mpsc::Sender<HubEvent>,
+    ) {
+        let mut backoff = Duration::from_secs(2);
+        loop {
+            if events
+                .send(HubEvent::RelayStatus(name, RelayStatus::Connecting))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            match mqtt_session(&url, &directory, &events, name).await {
+                Ok(()) => return, // receptor de eventos caiu
+                Err(_) => {
+                    if events
+                        .send(HubEvent::RelayStatus(name, RelayStatus::Disconnected))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    }
+
+    async fn mqtt_session(
+        url: &str,
+        directory: &Arc<Mutex<RoomDirectory>>,
+        events: &mpsc::Sender<HubEvent>,
+        name: &'static str,
+    ) -> Result<(), String> {
+        let (mut sender, mut incoming) = connect(url).await?;
+        let client_id = format!("lira-clean-{}", now_ms());
+        sender
+            .send_binary(mqtt_connect_packet(&client_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        sender.flush().await.map_err(|e| e.to_string())?;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut subscribed = false;
+        let mut ping = tokio::time::interval(Duration::from_secs(30));
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                message = incoming.recv() => {
+                    let Some(bytes) = message else { return Err("relay MQTT fechou".into()) };
+                    buffer.extend_from_slice(&bytes);
+                    for (kind, body) in mqtt_drain(&mut buffer) {
+                        match kind {
+                            2 => { // CONNACK
+                                if body.get(1) != Some(&0) {
+                                    return Err("relay MQTT recusou a conexão".into());
+                                }
+                                sender.send_binary(mqtt_subscribe_packet(MQTT_TOPIC)).await.map_err(|e| e.to_string())?;
+                                sender.flush().await.map_err(|e| e.to_string())?;
+                            }
+                            9 => { // SUBACK
+                                subscribed = true;
+                                if events.send(HubEvent::RelayStatus(name, RelayStatus::Connected)).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            3 => { // PUBLISH
+                                if !subscribed { continue; }
+                                if let Some(payload) = mqtt_publish_payload(&body)
+                                    && let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload)
+                                {
+                                    let rooms = {
+                                        let mut directory = directory.lock().unwrap_or_else(|e| e.into_inner());
+                                        directory.apply(&value, now_ms()).then(|| directory.list(""))
+                                    };
+                                    if let Some(rooms) = rooms
+                                        && events.send(HubEvent::Rooms(rooms)).await.is_err()
+                                    {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ = ping.tick() => {
+                    sender.send_binary(mqtt_packet(0xc0, &[])).await.map_err(|e| e.to_string())?;
+                    sender.flush().await.map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
     /// Sobe o cliente do Hub numa task: conecta, espera `READY`
     /// protocolVersion 1, manda `QUERY_ROOMS`, repete a cada ~3 s
     /// (refresh com a tela aberta), aplica anúncios verificados na
@@ -403,9 +605,21 @@ mod client {
     /// [`HubHandle::stop`] ou quando o receptor de eventos cai.
     pub fn spawn_hub_client(url: Option<String>, events: mpsc::Sender<HubEvent>) -> HubHandle {
         let (commands, mut command_rx) = mpsc::channel::<HubCommand>(16);
+        let fixture = url.is_some();
         let url = url.unwrap_or_else(|| ROOMS_WSS.to_string());
+        let directory = Arc::new(Mutex::new(RoomDirectory::new()));
+        if !fixture {
+            for (name, broker) in MQTT_BROKERS {
+                tokio::spawn(mqtt_relay(
+                    name,
+                    broker.to_string(),
+                    directory.clone(),
+                    events.clone(),
+                ));
+            }
+        }
         tokio::spawn(async move {
-            let mut directory = RoomDirectory::new();
+            let directory = directory;
             let mut backoff = Duration::from_secs(2);
             'reconnect: loop {
                 if events
@@ -447,7 +661,8 @@ mod client {
                         break;
                     }
                     match tokio::time::timeout(remaining, incoming.recv()).await {
-                        Ok(Some(text)) => {
+                        Ok(Some(bytes)) => {
+                            let text = String::from_utf8_lossy(&bytes);
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
                                 && value.get("type").and_then(serde_json::Value::as_str)
                                     == Some("READY")
@@ -504,15 +719,21 @@ mod client {
                 loop {
                     tokio::select! {
                         message = incoming.recv() => {
-                            let Some(text) = message else { break };
+                            let Some(bytes) = message else { break };
+                            let text = String::from_utf8_lossy(&bytes);
                             if text.len() > MAX_HUB_MESSAGE_BYTES {
                                 continue;
                             }
-                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-                                && directory.apply(&value, now_ms())
-                                && events.send(HubEvent::Rooms(directory.list(""))).await.is_err()
-                            {
-                                return;
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                                let rooms = {
+                                    let mut directory = directory.lock().unwrap_or_else(|e| e.into_inner());
+                                    directory.apply(&value, now_ms()).then(|| directory.list(""))
+                                };
+                                if let Some(rooms) = rooms
+                                    && events.send(HubEvent::Rooms(rooms)).await.is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                         _ = refresh.tick() => {
@@ -521,8 +742,12 @@ mod client {
                             }
                         }
                         _ = prune.tick() => {
-                            if directory.prune(now_ms())
-                                && events.send(HubEvent::Rooms(directory.list(""))).await.is_err()
+                            let rooms = {
+                                let mut directory = directory.lock().unwrap_or_else(|e| e.into_inner());
+                                directory.prune(now_ms()).then(|| directory.list(""))
+                            };
+                            if let Some(rooms) = rooms
+                                && events.send(HubEvent::Rooms(rooms)).await.is_err()
                             {
                                 return;
                             }
@@ -560,6 +785,61 @@ mod client {
 
 #[cfg(feature = "lira-compat-transport")]
 pub use client::{HubCommand, HubEvent, HubHandle, spawn_hub_client};
+
+#[cfg(all(test, feature = "lira-compat-transport"))]
+mod mqtt_tests {
+    use super::MQTT_TOPIC;
+    use super::client::{
+        mqtt_connect_packet, mqtt_drain, mqtt_publish_payload, mqtt_subscribe_packet,
+    };
+
+    #[test]
+    fn mqtt_packets_round_trip() {
+        let connect = mqtt_connect_packet("lira-clean-teste");
+        assert_eq!(connect[0], 0x10);
+        let mut buffer = connect.clone();
+        let packets = mqtt_drain(&mut buffer);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, 1);
+        assert!(buffer.is_empty());
+
+        let subscribe = mqtt_subscribe_packet(MQTT_TOPIC);
+        assert_eq!(subscribe[0], 0x82);
+
+        // PUBLISH QoS 0 montado à mão, payload maior que 127 bytes
+        // (remaining length em dois bytes).
+        let payload = format!("{{\"type\":\"HEARTBEAT\",\"pad\":\"{}\"}}", "x".repeat(300));
+        let mut body = Vec::new();
+        body.extend_from_slice(&(MQTT_TOPIC.len() as u16).to_be_bytes());
+        body.extend_from_slice(MQTT_TOPIC.as_bytes());
+        body.extend_from_slice(payload.as_bytes());
+        let mut packet = vec![0x30u8];
+        let mut remaining = body.len();
+        loop {
+            let mut byte = (remaining % 128) as u8;
+            remaining /= 128;
+            if remaining > 0 {
+                byte |= 0x80;
+            }
+            packet.push(byte);
+            if remaining == 0 {
+                break;
+            }
+        }
+        packet.extend_from_slice(&body);
+        // Fragmentado em dois pedaços, como chega do WebSocket.
+        let mut buffer = packet[..10].to_vec();
+        assert!(mqtt_drain(&mut buffer).is_empty());
+        buffer.extend_from_slice(&packet[10..]);
+        let packets = mqtt_drain(&mut buffer);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, 3);
+        assert_eq!(
+            mqtt_publish_payload(&packets[0].1),
+            Some(payload.as_bytes())
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {
