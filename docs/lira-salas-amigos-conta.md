@@ -17,9 +17,15 @@ fica em Configurações → Conta. Sem conta, tudo funciona local.
   (`wss://broker.hivemq.com:8884/mqtt`) e o relay JSON do próprio
   signaling (`wss://p01--lira--tj9yvq5j5cgs.code.run/rooms`, tópico
   MQTT equivalente `lira_public_hub/events`).
-- O Clean implementa o **relay JSON**: espera `READY`
-  (`protocolVersion: 1`), envia `QUERY_ROOMS` e atualiza a cada ~3 s
-  com a tela aberta; reconecta com backoff 2→30 s.
+- O Clean implementa os **três relays**: o JSON (espera `READY`
+  protocolVersion 1, envia `QUERY_ROOMS`, refresh ~3 s) e os dois
+  MQTT públicos (cliente MQTT 3.1.1 mínimo sobre WSS, assina
+  `lira_public_hub/events` QoS 0, ping 30 s), todos alimentando o
+  mesmo diretório com verificação/pin/prune; badges mostram o
+  status real de cada relay; reconexão com backoff 2→30 s.
+  Sondagem ao vivo em 2026-12-09: 1 sala pública (“Vila friends”)
+  visível no JSON e no EMQX; HiveMQ deu timeout a partir da VM de
+  desenvolvimento.
 - Anúncios `ANNOUNCE_ROOM`/`HEARTBEAT`/`UNREGISTER_ROOM` são
   assinados com P-256 do host. A assinatura cobre
   `["lira:room-announcement:v1", type, timestamp, roomId|null,
@@ -191,3 +197,17 @@ fica em Configurações → Conta. Sem conta, tudo funciona local.
 - Assets ausentes preexistentes no snapshot (`ui/assets/*`,
   fontes, dicionário pt-BR, `desktop/lira.ico`) não fazem parte
   desta entrega; placeholders locais de teste foram removidos.
+
+## Casas e zonas (limite do convidado sem mapa)
+
+O roster publica `currentZoneId`/`currentHouseId` de cada
+participante; a UI mostra “em uma casa”/“numa zona” no tile. Entrar
+numa casa/zona com lock usa `ROOM_KNOCK_REQUEST/RESPONSE`
+(room-control assinado) e exige conhecer a zona (id, dono, lock) —
+essa lista vem no `MAP_SYNC`, que não cabe no canal JSON do
+convidado (teto ~16 KB, sem chunking). Sem o mapa, o Clean não tem
+como listar casas nem bater na porta com segurança; ele conversa
+com a sala inteira pelo chat cifrado, voz de proximidade junto ao
+host no corredor e tela compartilhada. Se o host estiver dentro de
+uma casa, peça para ele sair ao corredor ou mandar convite; a voz
+de proximidade só alcança quem está perto no mapa.

@@ -159,6 +159,11 @@ pub struct RosterEntry {
     pub game_id: Option<String>,
     pub is_host: bool,
     pub is_screen_sharing: bool,
+    /// Onde a pessoa está no mapa do Lira: "em uma casa", "numa zona"
+    /// ou `None` no corredor. O Clean não tem mapa nem entra em
+    /// casa/zona com lock (knock exige a lista de zonas do MAP_SYNC,
+    /// que não cabe no canal JSON do convidado).
+    pub place: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -302,6 +307,13 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                     game_id: player.game_id.as_deref().map(|game_id| capped(game_id, 64)),
                     is_host: player.is_host,
                     is_screen_sharing: player.is_screen_sharing,
+                    place: if player.position.house_id.is_some() {
+                        Some("em uma casa")
+                    } else if player.position.zone_id.is_some() {
+                        Some("numa zona")
+                    } else {
+                        None
+                    },
                 })
                 .collect();
         }
@@ -770,6 +782,20 @@ mod tests {
         assert!(!is_lira_invite("lira://join/v3/abc"));
         assert!(!is_lira_invite("sala-qualquer"));
         assert!(!is_lira_invite(""));
+    }
+
+    #[test]
+    fn long_invites_are_recognized_beyond_group_name_limit() {
+        // Regressão: convite longo colado no nome do grupo caía no limite
+        // de 48 caracteres; o roteamento depende de reconhecer o formato.
+        let payload = "A".repeat(400);
+        assert!(is_lira_invite(&format!("LIRA-ALL:{payload}")));
+        assert!(is_lira_invite(&format!(
+            "https://p01--lira--tj9yvq5j5cgs.code.run/join#invite=LIRA-ALL%3A{payload}"
+        )));
+        assert!(is_lira_invite(&format!(
+            "lira://join?invite=LIRA-ALL%3A{payload}"
+        )));
     }
 
     #[test]
