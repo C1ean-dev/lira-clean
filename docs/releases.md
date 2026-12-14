@@ -5,18 +5,27 @@ publicar uma versão estável pela máquina local.
 
 Ao integrar um PR à `main`, o workflow GitHub Actions `Release packages`
 compila o commit integrado e publica os dois pacotes e `SHA256SUMS.txt` em uma
-release `pr-<número>-<sha>`. Os pacotes incorporam a versão da release estável
-mais recente. O GitHub destaca a publicação mais recente como **Latest**. O
-atualizador do aplicativo usa as releases versionadas com tags `vX.Y.Z`.
-Para acompanhar a publicação, abra **Actions → Release packages** e, quando
-os dois builds concluírem, procure **Lira Clean - PR #<número>** em **Releases**.
+release `vX.Y.Z`. O workflow processa os merges em fila e incrementa a versão
+antes de compilar o EXE e o APK. Por exemplo, depois de `v0.1.7` vem `v0.1.8`,
+mesmo que o GitHub ainda destaque uma tag antiga `pr-…`. Essas tags antigas
+repetiam a versão anterior e não identificam uma atualização instalável.
+Uma nova execução ignora commits que já fazem parte de **Latest**.
+Para acompanhar a publicação, abra **Actions → Release packages** e procure
+**Lira Clean vX.Y.Z - PR #<número>** em **Releases**.
 
 Após a publicação de uma release estável, o mesmo workflow
 recompila o instalador Windows e o APK Android ARM64 do commit marcado e atualiza
 esses dois arquivos e `SHA256SUMS.txt` na release.
-O APK gerado pelo runner é uma prévia assinada por uma chave de depuração nova;
-instalações existentes só podem ser atualizadas por um APK com a mesma chave de
-assinatura que já usam.
+
+### Assinatura da prévia Android
+
+Para permitir a atualização sobre a versão instalada, configure o segredo de
+Actions `LIRA_ANDROID_DEBUG_KEYSTORE_BASE64` com o conteúdo em base64 de um
+`debug.keystore` persistente da prévia, compatível com a configuração padrão
+do Android. Use a mesma chave nas publicações locais e no GitHub. Nunca inclua
+o arquivo ou seu conteúdo no Git. Sem o segredo, o workflow avisa e gera uma
+prévia com a chave temporária do runner. O Android rejeita a instalação sobre
+um APK assinado com outra chave, inclusive prévias antigas de outros runners.
 
 ## O que o clique faz
 
@@ -108,11 +117,13 @@ configuração separada.
 
 ## Botão de atualização
 
-O Nativo e o aplicativo Android consultam as releases em segundo plano na abertura e a cada seis horas. Após falha de rede, tentam novamente em um minuto, inclusive quando o serviço de sinalização está iniciando. O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável, publicada e com versão maior que a instalada (ignorando `-preview` na versão local Android), contendo o pacote da plataforma com tamanho e SHA-256 válidos. Sem release nova, offline, em rascunhos ou prévias, o botão fica oculto.
+O Nativo e o Android consultam [a última release pública do Clean](https://api.github.com/repos/C1ean-dev/lira-clean/releases/latest) na abertura e a cada seis horas. Para consultar na hora, use **Editar perfil → Verificar atualizações** no Windows ou **Configurações → Verificar atualizações** no Android. Se a API falhar ou a release não tiver metadados válidos para a plataforma, o app consulta o serviço de sinalização. Se ambos falharem, tenta novamente em um minuto.
+
+O botão **Atualizar para X.Y.Z** aparece apenas para uma release estável publicada com versão maior que a instalada (ignorando `-preview` na versão local Android). O app exige a tag `vX.Y.Z`, o endereço oficial do pacote da plataforma, tamanho e SHA-256. Para o download direto, aceita o redirecionamento HTTPS do GitHub somente para os servidores de arquivos autorizados.
 
 Ao clicar, baixa o pacote, confere tamanho, cabeçalho e SHA-256 no núcleo Rust e libera **Instalar atualização** somente após a verificação. No Windows, o botão abre o instalador com `/WAITPID` e fecha a janela atual; no Android, solicita `REQUEST_INSTALL_PACKAGES` quando necessário e abre o instalador do sistema via `ApkProvider` (`content://`).
 
-Como o repositório é privado, os clientes não acessam sua API com um token. O serviço `lira-signaling` disponibiliza:
+O cliente consulta o GitHub sem token. Como alternativa, o serviço `lira-signaling` disponibiliza:
 
 - `GET /updates/lira-clean/latest`: versão e URLs públicas de download (`installer` para Windows e `android` quando o APK de prévia está presente com SHA-256), ou 204 quando não há release estável válida.
 - `GET /updates/lira-clean/assets/:assetId`: transmite apenas o instalador ou APK selecionado da release válida.

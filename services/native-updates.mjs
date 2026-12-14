@@ -6,7 +6,7 @@ const API = `https://api.github.com/repos/${REPO}`
 export const INSTALLER = 'Lira-Clean-Nativo-Windows-x64-Setup.exe'
 export const APK = 'Lira-Clean-Android-ARM64-preview.apk'
 const MAX_BYTES = 256 * 1024 * 1024
-const VERSION = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+const VERSION = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
 function validAsset(release, name, baseUrl) {
   const asset = release.assets?.find(item => item.name === name && item.state === 'uploaded')
@@ -54,9 +54,17 @@ export function createNativeUpdates({ env = process.env, fetch: fetcher = global
   async function latest() {
     if (now() < until) return cached
     if (!pending) pending = (async () => {
-      const releases = await json(await fetcher(`${API}/releases?per_page=100`, { headers: headers(), redirect: 'error', signal: AbortSignal.timeout(8000) }))
-      if (!Array.isArray(releases)) throw new Error('response')
-      cached = releases.map(release => releaseUpdate(release, baseUrl)).find(Boolean) || null
+      const options = { headers: headers(), redirect: 'error', signal: AbortSignal.timeout(8000) }
+      const latest = await fetcher(`${API}/releases/latest`, options)
+      let update = latest.status === 404 ? null : releaseUpdate(await json(latest), baseUrl)
+      // Older PR tags have no package version. Keep each page below the metadata limit.
+      for (let page = 1; !update && page <= 10; page++) {
+        const releases = await json(await fetcher(`${API}/releases?per_page=10&page=${page}`, options))
+        if (!Array.isArray(releases)) throw new Error('response')
+        update = releases.map(release => releaseUpdate(release, baseUrl)).find(Boolean) || null
+        if (releases.length < 10) break
+      }
+      cached = update
       until = now() + 60000
       return cached
     })().finally(() => { pending = null })

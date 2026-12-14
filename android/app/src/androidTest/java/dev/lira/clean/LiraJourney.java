@@ -385,7 +385,7 @@ public final class LiraJourney extends Instrumentation {
             waitText("Tentar baixar novamente");
             tap("Fechar atualização");
             waitGone("Atualizar o Lira");
-        } else if ("retry".equals(updateCase) || "new".equals(updateCase)) {
+        } else if ("retry".equals(updateCase) || "new".equals(updateCase) || "github".equals(updateCase)) {
             waitText("Atualizar para 999.0.0");
             tap("Atualizar para 999.0.0");
             waitText("Atualizar o Lira");

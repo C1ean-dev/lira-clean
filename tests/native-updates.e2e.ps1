@@ -18,7 +18,7 @@ try {
         Start-Sleep -Milliseconds 100
     }
     $endpoint = Get-Content -LiteralPath (Join-Path $data 'endpoint.txt') -Raw
-    foreach ($scenario in 'current', 'older', 'preview', 'offline', 'bad-hash', 'retry', 'new') {
+    foreach ($scenario in 'github', 'manual', 'current', 'older', 'preview', 'offline', 'bad-hash', 'retry', 'new') {
         $profile = Join-Path $data $scenario
         $app = Start-Process -FilePath $Executable -ArgumentList @('--nome', 'Atualizacao', '--mute-audio', '--fixture-audio', '--fixture-update-url', ($endpoint + '?case=' + $scenario), '--dados', ('"{0}"' -f $profile)) -PassThru -RedirectStandardError (Join-Path $root ('target\native-updates-app-' + $scenario + '.err.log'))
         $null = Wait-Control $title 'Ainda sem mensagens'
@@ -34,6 +34,14 @@ try {
                 Where-Object { $_.Current.Name.StartsWith('Atualizar para ') }
             if ($buttons) { throw "[--muted] O botão apareceu sem uma nova release válida: $scenario." }
         } else {
+            if ($scenario -eq 'manual') {
+                Click-Control $title 'Editar perfil'
+                $null = Wait-Control $title 'O Lira Clean está atualizado.'
+                Click-Control $title 'Verificar atualizações'
+                $null = Wait-Control $title 'Atualizar para 999.0.0'
+                Click-Control $title 'Salvar configurações'
+                Wait-Absent $title 'Salvar configurações'
+            }
             Click-Control $title 'Atualizar para 999.0.0'
             if ($scenario -eq 'bad-hash') {
                 $null = Wait-Control $title 'A verificação da atualização falhou. O instalador não será executado.'

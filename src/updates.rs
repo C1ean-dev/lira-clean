@@ -10,6 +10,10 @@ use std::{
 };
 
 pub const ENDPOINT: &str = "https://p01--lira--tj9yvq5j5cgs.code.run/updates/lira-clean/latest";
+const GITHUB_LATEST: &str = "https://api.github.com/repos/C1ean-dev/lira-clean/releases/latest";
+const RELEASES: &str = "https://github.com/C1ean-dev/lira-clean/releases";
+const INSTALLER: &str = "Lira-Clean-Nativo-Windows-x64-Setup.exe";
+const APK: &str = "Lira-Clean-Android-ARM64-preview.apk";
 pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 32 * 1024;
 pub const APK_MAGIC: &[u8] = b"PK\x03\x04";
@@ -43,6 +47,70 @@ pub struct Offer {
     pub version: String,
     pub release_url: String,
     pub artifact: Artifact,
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    state: String,
+    browser_download_url: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+fn github_offer(
+    release: GithubRelease,
+    platform: Platform,
+    fixture: Option<&url::Url>,
+) -> Option<Offer> {
+    let version = release.tag_name.strip_prefix('v')?;
+    parse_strict_version(version)?;
+    if release.draft
+        || release.prerelease
+        || release.html_url != format!("{RELEASES}/tag/v{version}")
+    {
+        return None;
+    }
+    let name = match platform {
+        Platform::Windows => INSTALLER,
+        Platform::Android => APK,
+    };
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|asset| asset.name == name)?;
+    let path = format!("/download/v{version}/{name}");
+    if asset.state != "uploaded" || asset.browser_download_url != format!("{RELEASES}{path}") {
+        return None;
+    }
+    let artifact = Artifact {
+        url: match fixture {
+            Some(origin) => origin.join(&path).ok()?.into(),
+            None => asset.browser_download_url,
+        },
+        size: asset.size,
+        sha256: asset.digest?.strip_prefix("sha256:")?.to_ascii_lowercase(),
+    };
+    valid_metadata(&artifact).then(|| Offer {
+        version: version.into(),
+        release_url: release.html_url,
+        artifact,
+    })
+}
+
+fn valid_metadata(artifact: &Artifact) -> bool {
+    (1..=MAX_ARTIFACT_BYTES).contains(&artifact.size)
+        && artifact.sha256.len() == 64
+        && artifact.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub fn parse_strict_version(value: &str) -> Option<(u64, u64, u64)> {
@@ -162,15 +230,7 @@ pub fn select_release(
         Platform::Windows => release.installer,
         Platform::Android => release.android?,
     };
-    if candidate.size == 0
-        || candidate.size > MAX_ARTIFACT_BYTES
-        || candidate.sha256.len() != 64
-        || !candidate
-            .sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-        || !valid_asset_url(&candidate.url, Some(&feed), test_mode)
-    {
+    if !valid_metadata(&candidate) || !valid_asset_url(&candidate.url, Some(&feed), test_mode) {
         return None;
     }
     Some(Offer {
@@ -199,16 +259,48 @@ pub fn check(
     platform: Platform,
     test_mode: bool,
 ) -> Result<Option<Offer>, String> {
-    if validate_endpoint(endpoint, test_mode).is_none() {
-        return Err("Endpoint de atualização inválido.".into());
+    let feed = validate_endpoint(endpoint, test_mode).ok_or("Endpoint de atualização inválido.")?;
+    let fixture = is_loopback_url(&feed).then_some(&feed);
+    let mut github = url::Url::parse(GITHUB_LATEST).map_err(|_| "URL inválida.")?;
+    if let Some(local) = fixture {
+        let path = github.path().to_owned();
+        github = local.clone();
+        github.set_path(&path);
     }
+    if let Ok(Some(bytes)) = metadata(github.as_str())
+        && let Ok(release) = serde_json::from_slice(&bytes)
+        && let Some(offer) = github_offer(release, platform, fixture)
+    {
+        return Ok(Some(offer).filter(|offer| {
+            parse_installed_version(installed_version)
+                .is_some_and(|current| parse_strict_version(&offer.version) > Some(current))
+        }));
+    }
+    // The proxy also covers legacy Latest tags (pr-...) without a package version.
+    let Some(bytes) = metadata(endpoint)? else {
+        return Ok(None);
+    };
+    let release: Release = serde_json::from_slice(&bytes)
+        .map_err(|_| "Resposta de atualização inválida.".to_owned())?;
+    Ok(select_release(
+        release,
+        endpoint,
+        installed_version,
+        platform,
+        test_mode,
+    ))
+}
+
+fn metadata(endpoint: &str) -> Result<Option<Vec<u8>>, String> {
     let mut response = agent(8)
         .get(endpoint)
         .header("User-Agent", "Lira-Clean-Native-Updater")
         .call()
         .map_err(|_| "Não foi possível consultar atualizações.".to_owned())?;
-    if response.status() == 204 {
-        return Ok(None);
+    match response.status().as_u16() {
+        200 => {}
+        204 => return Ok(None),
+        _ => return Err("Resposta de atualização inválida.".into()),
     }
     let mut bytes = Vec::new();
     response
@@ -220,15 +312,7 @@ pub fn check(
     if bytes.len() > MAX_METADATA_BYTES {
         return Err("Resposta de atualização inválida.".into());
     }
-    let release: Release = serde_json::from_slice(&bytes)
-        .map_err(|_| "Resposta de atualização inválida.".to_owned())?;
-    Ok(select_release(
-        release,
-        endpoint,
-        installed_version,
-        platform,
-        test_mode,
-    ))
+    Ok(Some(bytes))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -369,6 +453,70 @@ pub fn cleanup_obsolete_apks(directory: &Path, keep_name: Option<&str>) {
     }
 }
 
+fn trusted_redirect(location: &str) -> bool {
+    url::Url::parse(location).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && matches!(
+                url.host_str(),
+                Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+            )
+    })
+}
+
+fn download_response(
+    offer: &Offer,
+    magic: &[u8],
+    test_mode: bool,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let invalid = "Resposta de atualização inválida.";
+    let failed = "Falha ao baixar a atualização. Tente novamente.";
+    let name = match magic {
+        EXE_MAGIC => INSTALLER,
+        APK_MAGIC => APK,
+        _ => return Err(invalid.into()),
+    };
+    parse_strict_version(&offer.version).ok_or(invalid)?;
+    let path = format!("/download/v{}/{name}", offer.version);
+    let url = &offer.artifact.url;
+    let github = *url == format!("{RELEASES}{path}");
+    let fixture = test_mode
+        && url::Url::parse(url).is_ok_and(|u| {
+            is_loopback_url(&u)
+                && u.scheme() == "http"
+                && u.path() == path
+                && u.username().is_empty()
+                && u.password().is_none()
+        });
+    if !github && !fixture && !valid_asset_url(url, None, test_mode) {
+        return Err(invalid.into());
+    }
+    let client = agent(300);
+    let get = |url: &str| {
+        client
+            .get(url)
+            .header("User-Agent", "Lira-Clean-Native-Updater")
+            .call()
+            .map_err(|_| failed)
+    };
+    let mut response = get(url)?;
+    if github && response.status() == 302 {
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .filter(|location| trusted_redirect(location))
+            .ok_or(invalid)?;
+        response = get(location)?;
+    }
+    if response.status() != 200 {
+        return Err(failed.into());
+    }
+    Ok(response)
+}
+
 pub fn download_verified(
     offer: &Offer,
     directory: &Path,
@@ -377,17 +525,7 @@ pub fn download_verified(
     test_mode: bool,
     progress: &AtomicU64,
 ) -> Result<PathBuf, String> {
-    if !is_single_file_name(file_name)
-        || offer.artifact.size == 0
-        || offer.artifact.size > MAX_ARTIFACT_BYTES
-        || offer.artifact.sha256.len() != 64
-        || !offer
-            .artifact
-            .sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-        || !valid_asset_url(&offer.artifact.url, None, test_mode)
-    {
+    if !is_single_file_name(file_name) || !valid_metadata(&offer.artifact) {
         return Err("Resposta de atualização inválida.".into());
     }
     fs::create_dir_all(directory)
@@ -405,11 +543,7 @@ pub fn download_verified(
     }
 
     let mut temp = TempDownloadFile::create(directory)?;
-    let mut response = agent(300)
-        .get(&offer.artifact.url)
-        .header("User-Agent", "Lira-Clean-Native-Updater")
-        .call()
-        .map_err(|_| "Falha ao baixar a atualização. Tente novamente.".to_owned())?;
+    let mut response = download_response(offer, magic, test_mode)?;
     let mut reader = response
         .body_mut()
         .as_reader()
@@ -457,6 +591,61 @@ pub fn download_verified(
 mod tests {
     use super::*;
     use axum::{Router, body::Body, http::StatusCode, response::Response, routing::get};
+
+    #[test]
+    fn github_requires_the_official_release_and_exact_platform_asset() {
+        let asset = |name: &str| {
+            serde_json::json!({
+                "name": name, "state": "uploaded", "size": 123,
+                "digest": format!("sha256:{}", "b".repeat(64)),
+                "browser_download_url": format!("{RELEASES}/download/v0.1.8/{name}")
+            })
+        };
+        let release = serde_json::json!({
+            "tag_name": "v0.1.8", "html_url": format!("{RELEASES}/tag/v0.1.8"),
+            "draft": false, "prerelease": false, "assets": [asset(APK), asset(INSTALLER)]
+        });
+        let select =
+            |data, platform| github_offer(serde_json::from_value(data).unwrap(), platform, None);
+        for (platform, name) in [(Platform::Windows, INSTALLER), (Platform::Android, APK)] {
+            let offer = select(release.clone(), platform).unwrap();
+            assert_eq!(offer.version, "0.1.8");
+            assert_eq!(
+                offer.artifact.url,
+                format!("{RELEASES}/download/v0.1.8/{name}")
+            );
+        }
+        for (pointer, value) in [
+            ("/draft", true.into()),
+            ("/prerelease", true.into()),
+            ("/tag_name", "pr-15-3c37b17126c7".into()),
+            (
+                "/html_url",
+                "https://github.com/other/repo/releases/tag/v0.1.8".into(),
+            ),
+            (
+                "/assets/1/browser_download_url",
+                "https://github.com/other/repo/setup.exe".into(),
+            ),
+            ("/assets/1/digest", serde_json::Value::Null),
+            ("/assets/1/size", (MAX_ARTIFACT_BYTES + 1).into()),
+            ("/assets/1/state", "new".into()),
+        ] {
+            let mut changed = release.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(select(changed, Platform::Windows).is_none(), "{pointer}");
+        }
+        assert!(trusted_redirect(
+            "https://release-assets.githubusercontent.com/file?sig=abc"
+        ));
+        for url in [
+            "http://objects.githubusercontent.com/file",
+            "https://release-assets.githubusercontent.com.evil.test/file",
+            "https://evil@objects.githubusercontent.com/file",
+        ] {
+            assert!(!trusted_redirect(url));
+        }
+    }
 
     fn sample_release(version: &str, apk_url: &str, sha256: &str, size: u64) -> Release {
         Release {
@@ -527,6 +716,50 @@ mod tests {
         assert!(
             validate_endpoint("http://127.0.0.1:8080/updates/lira-clean/latest", false).is_none()
         );
+    }
+
+    #[test]
+    fn github_android_download_only_advances_the_installed_preview() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bytes = b"PK\x03\x04-android";
+        let digest = ring::digest::digest(&SHA256, bytes);
+        let release = serde_json::json!({
+            "tag_name": "v0.1.8", "html_url": format!("{RELEASES}/tag/v0.1.8"),
+            "draft": false, "prerelease": false,
+            "assets": [{
+                "name": APK, "state": "uploaded", "size": bytes.len(),
+                "digest": format!("sha256:{}", sha256_hex(digest.as_ref())),
+                "browser_download_url": format!("{RELEASES}/download/v0.1.8/{APK}"),
+            }]
+        });
+        let endpoint = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route(
+                    "/repos/C1ean-dev/lira-clean/releases/latest",
+                    get(move || async move { axum::Json(release) }),
+                )
+                .route(
+                    &format!("/download/v0.1.8/{APK}"),
+                    get(move || async move { &bytes[..] }),
+                );
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            format!("http://{address}/updates/lira-clean/latest")
+        });
+        for installed in ["0.1.8-preview", "0.1.9-preview"] {
+            assert_eq!(
+                check(&endpoint, installed, Platform::Android, true).unwrap(),
+                None
+            );
+        }
+        let offer = check(&endpoint, "0.1.7-preview", Platform::Android, true)
+            .unwrap()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = download_verified(&offer, dir.path(), APK, APK_MAGIC, true, &AtomicU64::new(0))
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

@@ -11,7 +11,7 @@ const bash = process.platform === 'win32'
   ? resolve(execFileSync('git', ['--exec-path'], {encoding: 'utf8'}).trim(), '..', '..', '..', 'bin', 'bash.exe')
   : 'bash'
 const mergeSha = 'a'.repeat(40)
-const tag = 'pr-42-aaaaaaaaaaaa'
+const tag = 'v0.1.8'
 const installer = 'Lira-Clean-Nativo-Windows-x64-Setup.exe'
 const apk = 'Lira-Clean-Android-ARM64-preview.apk'
 const apkFixture = Buffer.from('UEsDBBQAAAAAAHSfiF3uQOUFBwAAAAcAAAALAAAAY2xhc3Nlcy5kZXhmaXh0dXJlUEsBAhQAFAAAAAAAdJ+IXe5A5QUHAAAABwAAAAsAAAAAAAAAAAAAAIABAAAAAGNsYXNzZXMuZGV4UEsFBgAAAAABAAEAOQAAADAAAAAAAA==', 'base64')
@@ -26,8 +26,8 @@ gh() {
   printf 'gh %s\\n' "$*" >&2
   case "$*" in
     "api repos/$GH_REPO/commits/$GITHUB_SHA/pulls "*) [[ -z "$MOCK_PR" ]] || echo "$MOCK_PR" ;;
-    "api repos/$GH_REPO/compare/$SOURCE_SHA...$MOCK_CURRENT "*) echo 'ahead' ;;
-    "api --paginate repos/$GH_REPO/releases?per_page=100 "*) printf 'v0.1.7\\nv0.1.6\\n' ;;
+    "api repos/$GH_REPO/compare/$GITHUB_SHA...$MOCK_CURRENT "*) echo "$MOCK_RELATION" ;;
+    "api --paginate repos/$GH_REPO/releases?per_page=100 "*) printf '%s\\n' 'pr-15-3c37b17126c7' 'v0.1.6' 'v0.1.7' "$MOCK_VERSION" ;;
     'release list '*) [[ -z "$MOCK_CURRENT" ]] || echo "$MOCK_CURRENT" ;;
     'release view '*) [[ -n "$MOCK_RELEASE" ]] && printf '%s\\n' "$MOCK_RELEASE" ;;
     'release create '*|'release edit '*|'release upload '*) ;;
@@ -37,7 +37,7 @@ gh() {
 `
   const result = spawnSync(bash, ['-s'], {
     cwd,
-    env: {...process.env, GH_REPO: 'example/lira-clean', GITHUB_OUTPUT: 'output', SOURCE_SHA: '', MOCK_CURRENT: '', MOCK_PR: '', MOCK_RELEASE: '', ...env},
+    env: {...process.env, GH_REPO: 'example/lira-clean', GITHUB_OUTPUT: 'output', SOURCE_SHA: '', MOCK_CURRENT: '', MOCK_PR: '', MOCK_RELEASE: '', MOCK_RELATION: 'ahead', MOCK_VERSION: '', ...env},
     input: gh + script.replace(/^ {10}/gm, ''),
     encoding: 'utf8',
   })
@@ -63,6 +63,8 @@ test('only a push to main, a manual dispatch or a stable release starts package 
   assert.match(workflow, /attach:\n    if: needs\.prepare\.outputs\.tag != ''\n    needs: \[prepare, windows, android\]/)
   assert.match(workflow, /-PliraAbis=arm64-v8a assembleDebug/)
   assert.match(workflow, /cargo ndk --platform 26 -t arm64-v8a/)
+  assert.match(workflow, /concurrency:\n  group: .*'merged-pr'.*\n  queue: max/)
+  assert.match(workflow, /secrets\.LIRA_ANDROID_DEBUG_KEYSTORE_BASE64/)
 })
 
 test('a merged PR publishes both packages and their checksums for the integrated commit', t => {
@@ -72,7 +74,7 @@ test('a merged PR publishes both packages and their checksums for the integrated
   assert.equal(prepare.status, 0, prepare.stderr)
   assert.ok(prepare.stderr.includes(`select(.merged_at != null and .base.ref == "main" and .merge_commit_sha == "${mergeSha}")`))
   const metadata = Object.fromEntries(readFileSync(join(cwd, 'output'), 'utf8').trim().split('\n').map(line => line.split('=')))
-  assert.deepEqual(metadata, {version: '0.1.7', code: '1007', sha: mergeSha, tag, pr: '42'})
+  assert.deepEqual(metadata, {version: '0.1.8', code: '1008', sha: mergeSha, tag, pr: '42'})
 
   mkdirSync(join(cwd, 'dist'))
   const installerFixture = Buffer.from('MZ installer fixture')
@@ -108,6 +110,22 @@ test('a merged PR publishes both packages and their checksums for the integrated
   const missingApk = runStep('Verify packages and upload to release', cwd, publishEnv)
   assert.notEqual(missingApk.status, 0)
   assert.equal(missingApk.stderr, '')
+})
+
+test('each subsequent merge advances both versions and a rerun cannot republish older code', t => {
+  const env = {GITHUB_EVENT_NAME: 'push', GITHUB_SHA: mergeSha, MOCK_PR: '42', MOCK_CURRENT: tag}
+  for (const [previous, next, code] of [['v0.1.8','0.1.9',1009], ['android-v0.1.999','0.2.0',2000], ['v0.999.999','1.0.0',1000000]]) {
+    const cwd = workspace(t)
+    const result = runStep('Resolve package version and source', cwd, {...env, MOCK_VERSION: previous, MOCK_RELATION: 'behind'})
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(readFileSync(join(cwd,'output'),'utf8'), `version=${next}\ncode=${code}\nsha=${mergeSha}\ntag=v${next}\npr=42\n`)
+  }
+  for (const relation of ['ahead','identical']) {
+    const cwd = workspace(t)
+    const result = runStep('Resolve package version and source', cwd, {...env, MOCK_RELATION: relation})
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /already included/)
+  }
 })
 
 test('a direct push without a merged PR skips both package builds', t => {
