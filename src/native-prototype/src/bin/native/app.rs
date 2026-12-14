@@ -3941,7 +3941,7 @@ impl App {
         if ui.button("Rede P2P e catálogos").clicked() {
             self.network.open(&self.core);
         }
-        ui.small(format!("Versão {}", updates::VERSION));
+        self.updater.settings(ui);
         ui.button("Salvar configurações").clicked()
     }
 

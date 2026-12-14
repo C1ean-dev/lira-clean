@@ -32,7 +32,7 @@ test('only complete stable releases with the native Windows installer are offere
     size: apkBinary.length,
     sha256: createHash('sha256').update(apkBinary).digest('hex'),
   })
-  for (const change of [{ draft: true }, { prerelease: true }, { tag_name: 'v0.1.1-beta' }, { assets: [] }]) {
+  for (const change of [{ draft: true }, { prerelease: true }, { tag_name: 'v0.1.1-beta' }, { tag_name: '0.1.1' }, { assets: [] }]) {
     assert.equal(releaseUpdate({ ...release(), ...change }, 'https://updates.test'), null)
   }
   const malformed = release(); malformed.assets[0].digest = null
@@ -41,14 +41,18 @@ test('only complete stable releases with the native Windows installer are offere
   assert.equal(releaseUpdate(malformedApk, 'https://updates.test').android, undefined)
 })
 
-async function startUpdateProxy(t, getRelease, now = Date.now) {
+async function startUpdateProxy(t, getRelease, now = Date.now, featured = () => [getRelease()].flat()[0]) {
   let rawHeaders
   const service = createNativeUpdates({
     env: { GITHUB_RELEASES_TOKEN: 'private-token' },
     baseUrl: 'https://updates.test',
     now,
     fetch: async (url, options) => {
-      if (url.includes('/releases?')) return new Response(JSON.stringify([getRelease()].flat()))
+      if (url.endsWith('/releases/latest')) return Response.json(featured())
+      if (url.includes('/releases?')) {
+        const page = Number(new URL(url).searchParams.get('page'))
+        return Response.json([getRelease()].flat().slice((page - 1) * 10, page * 10))
+      }
       if (url.includes('/releases/assets/42')) return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/file.exe?signature=abc' } })
       if (url.includes('/releases/assets/43')) return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/file.apk?signature=abc' } })
       rawHeaders = options.headers
@@ -81,10 +85,16 @@ test('private release metadata and installer are proxied without disclosing the 
   assert.equal(withApk.lastRawHeaders(), undefined)
 })
 
+test('the proxy honors Latest even when an older build was published later', async t => {
+  const proxy = await startUpdateProxy(t, release, Date.now, () => ({ ...release(), tag_name: 'v0.1.2' }))
+  const update = await (await fetch(proxy.origin + '/latest')).json()
+  assert.equal(update.version, '0.1.2')
+})
+
 test('the updater offers the versioned release when a PR build is featured on GitHub', async t => {
   const versioned = releaseWithApk()
   const featured = { ...versioned, tag_name: 'pr-12-2a02fe186163' }
-  const proxy = await startUpdateProxy(t, () => [featured, versioned])
+  const proxy = await startUpdateProxy(t, () => [...Array(10).fill(featured), versioned])
   const response = await fetch(proxy.origin + '/latest')
   assert.equal(response.status, 200)
   const update = await response.json()

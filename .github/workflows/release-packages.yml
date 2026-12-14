@@ -17,6 +17,11 @@ on:
 permissions:
   contents: read
 
+# Allocate the next version only once the preceding merge has been published.
+concurrency:
+  group: release-packages-${{ github.event_name == 'push' && 'merged-pr' || github.run_id }}
+  queue: max
+
 jobs:
   pull-request-checks:
     if: github.event_name == 'pull_request'
@@ -78,12 +83,23 @@ jobs:
                 exit 0
               fi
               [[ "$pr" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid PR number.' >&2; exit 1; }
-              tag="pr-$pr-${sha:0:12}"
-              stable=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' \
-                | sed -n '1p')
-              version="${stable#v}"
-              version="${version:-0.1.0}"
+              current=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json isLatest,tagName \
+                --jq '[.[] | select(.isLatest) | .tagName] | first // empty')
+              if [[ -n "$current" ]]; then
+                relation=$(gh api "repos/$GH_REPO/compare/$sha...$current" --jq .status)
+                if [[ "$relation" == ahead || "$relation" == identical ]]; then
+                  echo 'This merge is already included in Latest.'
+                  exit 0
+                fi
+              fi
+              # Reserve draft and historical Android versions too.
+              highest=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name' \
+                | sed -nE 's/^(android-)?v([0-9]{1,4}\.[0-9]{1,3}\.[0-9]{1,3})$/\2/p' \
+                | sort -Vr | sed -n '1p')
+              IFS=. read -r major minor patch <<< "${highest:-0.1.0}"
+              next=$((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch + 1))
+              version="$((next / 1000000)).$((next / 1000 % 1000)).$((next % 1000))"
+              tag="v$version"
               ;;
             workflow_dispatch)
               version="$MANUAL_VERSION"
@@ -154,6 +170,18 @@ jobs:
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"'
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Restore Android preview signing key
+        shell: bash
+        env:
+          PREVIEW_KEY: ${{ secrets.LIRA_ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -z "$PREVIEW_KEY" ]]; then
+            echo "::warning::No persistent preview key. Android cannot upgrade an APK signed by another runner."
+            exit 0
+          fi
+          umask 077
+          mkdir -p "$HOME/.android"
+          printf '%s' "$PREVIEW_KEY" | base64 --decode > "$HOME/.android/debug.keystore"
       - name: Build Android ARM64 preview APK
         shell: bash
         env:
@@ -183,9 +211,6 @@ jobs:
     if: needs.prepare.outputs.tag != ''
     needs: [prepare, windows, android]
     runs-on: ubuntu-latest
-    concurrency:
-      group: release-packages-${{ github.event_name == 'push' && 'latest-build' || needs.prepare.outputs.tag }}
-      queue: max
     permissions:
       contents: write
     steps:
@@ -228,8 +253,8 @@ jobs:
             fi
           else
             gh release create "$RELEASE_TAG" --target "$SOURCE_SHA" --draft --latest=false \
-              --title "Lira Clean - PR #$PR_NUMBER" \
-              --notes "Pacotes do merge de #$PR_NUMBER ($SOURCE_SHA). O APK é assinado com a chave de depuração do runner."
+              --title "Lira Clean $RELEASE_TAG - PR #$PR_NUMBER" \
+              --notes "Pacotes do merge de #$PR_NUMBER ($SOURCE_SHA). O APK é uma prévia para Android ARM64."
           fi
           gh release upload "$RELEASE_TAG" "$installer" "$apk" SHA256SUMS.txt --clobber
 

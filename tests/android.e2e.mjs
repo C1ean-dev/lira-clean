@@ -83,14 +83,14 @@ try {
   }
   const expectedApk=readFileSync(join(updatesDir,'apk.bin'))
   const expectedSha=createHash('sha256').update(expectedApk).digest('hex')
-  for(const scenario of ['current','older','preview','offline','bad-hash','retry','new']){
+  for(const scenario of ['current','older','preview','offline','bad-hash','retry','new','github']){
     android('shell','am','force-stop','dev.lira.clean')
     android('shell','run-as','dev.lira.clean','rm','-rf','files/profile/updates','files/profile/update-installer-test.json')
     const result=android('shell','am','instrument','-w','-r','-e','peer_api',`http://127.0.0.1:${apiPort}/api`,'-e','catalog',catalog,'-e','updates',updatesEndpoint,'-e','update_case',scenario,'dev.lira.clean.test/dev.lira.clean.LiraJourney')
     writeFileSync(join(data,`updates-${scenario}.txt`),result)
     if(!result.includes('INSTRUMENTATION_CODE: -1') || result.includes('FAIL:'))throw new Error(result)
     if(!existsSync(join(updatesDir,`checked-${scenario}`)))throw new Error(`O aplicativo Android não consultou o cenário de atualização: ${scenario}`)
-    if(scenario==='retry' || scenario==='new'){
+    if(scenario==='retry' || scenario==='new' || scenario==='github'){
       const downloaded=spawnSync(adb,['-s',device,'exec-out','run-as','dev.lira.clean','cat','files/profile/updates/Lira-Clean-999.0.0.apk'],{windowsHide:true,timeout:10000,maxBuffer:4*1024*1024})
       if(downloaded.status!==0 || !downloaded.stdout.equals(expectedApk))throw new Error(`O APK baixado difere da release no cenário ${scenario}.`)
       const marker=JSON.parse(android('shell','run-as','dev.lira.clean','cat','files/profile/update-installer-test.json'))
