@@ -36,6 +36,20 @@ só em variáveis de ambiente do servidor, que devolve credenciais efêmeras.
   `PLAYER_JOIN`, roster/canais, heartbeat/ack, chat de grupo cifrado
   (handshake pairwise via relay do host com cada participante) e mídia
   mesh (abaixo).
+
+  A entrada tenta os mesmos tiers de sinalização do Lira
+  (`SIGNALING_TIERS = ['render', 'public']`): o host registra o peer id
+  num único servidor ao criar a sala e pode ter caído do `render`
+  (`p01--lira--…code.run`) para o `public` (`0.peerjs.com`) em
+  `tryNextTier` (`PeerManager.ts:1497-1532`). Se o host não está no
+  `render`, o OFFER fica numa fila de destino inexistente e o PeerServer
+  devolve `EXPIRE` em ~5 s — sem fallback a entrada morria com "host não
+  respondeu (EXPIRE do PeerServer)" mesmo com a sala viva no outro
+  servidor. Só erros de "host ausente neste servidor" (EXPIRE, LEAVE,
+  timeout de ANSWER) caem para o próximo tier; `ID-TAKEN`/TLS/SDP são
+  definitivos. O `Host` do handshake leva a porta, mas o nome do
+  certificado TLS vai sem ela: o SNI rejeita `host:porta` com "nome TLS
+  inválido" antes de qualquer OFFER.
 - `src/lira_compat/media.rs` — peças de mídia testáveis: SDP de voz
   Opus (FEC/DTX, porta do `opusVoiceSdp.ts`), preferência de vídeo
   H264 > VP9 > VP8, sinalização PeerJS `media` + embutida
@@ -86,15 +100,28 @@ elegíveis (mesma casa e zona ou corredor a ≤10 tiles), negociação
 OFFER/ANSWER/CANDIDATE embutida no data
 channel do host (`__liraSignal`, com hello de registro do link; o host
 encaminha entre convidados) e/ou pelo PeerServer, glare pela comparação
-de ids do Lira e chamada auxiliar `live-voice` aceita. Voz Opus 48 kHz
-FEC/DTX: envia tom sintético (`--voice-tone`) ou silêncio, recebe
+de ids do Lira e chamada auxiliar `live-voice` — aceita e também
+discada ao compartilhar tela, porque o Lira move o microfone para ela
+enquanto a tela viaja no `main` (`PeerManager.ts:3732-3750`). Voz Opus
+48 kHz FEC/DTX: envia tom sintético (`--voice-tone`) ou silêncio, recebe
 decodificando e medindo RMS/pico. Tela: recebe vídeo (pacotes/frames/
 keyframes, frames codificados H264 Annex-B/VP8 via
 `GuestEvent::MediaVideoFrame` com `emit_video_frames`) e envia tela
 sintética H264 (`--screen-test`, ffmpeg externo) ou frames codificados
 da API (`send_screen_frame`; captura/encode de produção no
 native-prototype), declarando `isScreenSharing` via `PLAYER_UPDATE`.
+O `fmtp` H.264 anunciado é High (`profile-level-id=64001f`), que é o
+perfil que o codificador do Clean realmente produz e o que o
+`getH264ProfileScore` do Lira prefere.
 Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
+
+Sem mapa 2D (`MAP_SYNC` não cabe no canal JSON), o convidado se posiciona
+sozinho na posição do host ao entrar na sala — corredor quando o host está
+no corredor, ou a mesma zona **e casa** quando o host está dentro de uma
+casa. Sem isso o convidado ficava sem zona, logo inelegível no
+`arePlayersCallEligible` do Lira, e o host com `enforceAuthorization`
+descartava a chamada: era a assimetria "o Lira escuta o Clean, o Clean não
+escuta o Lira".
 
 ## O que falta
 
@@ -104,9 +131,12 @@ Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
   com alerta; só DTLS-SRTP protege a mídia) e recusa chamada recebida
   com `e2eeMedia: true`, rediscando com `false`. Nunca anunciar `true`
   sem transformar os frames. Pendência de segurança explícita.
-- Áudio de tela separado + chamada `live-voice` de saída ao compartilhar
-  (hoje a voz vai na chamada principal junto do vídeo), VP9 só conta
-  frames (sem reconstruir bitstream), tela enviada só H264.
+- Áudio de tela separado (o áudio do sistema da tela ainda não é
+  capturado/enviado; só a voz), VP9 só conta frames (sem reconstruir
+  bitstream), tela enviada só H264.
+- Bitrate da tela é fixo (2,5 Mbps, `-b:v` em `avc.rs`); o REMB/TWCC do
+  Lira normal não realimenta o encoder — o `webrtc` 0.14 não expõe limite
+  de bitrate em runtime, então adaptar exige um interceptor próprio.
 - Zonas (`zone:<id>`) para chat; mídia já respeita zona/proximidade.
 - Amigos/DM, conta/sync (`/account`), histórico persistente da sala.
 - Convite LAN/IPv6 e rota direta por SDP embutido (o parser já valida o
@@ -162,6 +192,7 @@ Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
 cargo test --lib lira_compat
 cargo test --lib --features lira-compat-transport lira_compat
 cargo test --lib --features lira-compat-transport guest_joins_occupied_house -- --ignored
+cargo test --lib --features lira-compat-transport -- --include-ignored --test-threads=1
 ```
 
 Os testes do núcleo usam vetores cruzados gerados com Node WebCrypto
@@ -172,7 +203,18 @@ do tom Opus e depacketização H264/VP8/Annex-B. O transporte tem E2E em
 loopback (`--ignored`): PeerServer WS local + host fake webrtc-rs
 respondendo handshake/roster/canais, recebendo o chat cifrado e
 atendendo a chamada de mídia (tom + tela sintética nos dois sentidos,
-sinalização embutida). Sem UDP, roda relay-only contra TURN/TCP local:
+sinalização embutida). Três cenários de sala: corredor
+(`guest_talks_to_fake_lira_host_over_loopback`), host dentro de casa com
+a área escolhida na interface
+(`guest_joins_occupied_house_without_map_over_loopback`) e host dentro de
+casa **sem** escolher nada
+(`guest_positions_itself_in_host_house_over_loopback`), que é o caminho
+automático que o usuário realmente percorre — este último falha por
+timeout se o convidado não se posicionar na casa do host. Há também um
+teste de fallback de sinalização sem UDP
+(`guest_falls_back_to_next_signaling_tier_on_expire`): dois PeerServers
+locais, o primeiro devolve `EXPIRE` e o segundo tem de receber o mesmo
+OFFER. Sem UDP, roda relay-only contra TURN/TCP local:
 
 ```sh
 node ~/workspace/lira-local-e2e/turn/turn-server.mjs --port 3479 &

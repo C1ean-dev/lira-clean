@@ -755,7 +755,11 @@ impl Session {
                 codec: VideoCodec::H264,
                 data: frame.annex_b.to_vec(),
                 keyframe: frame.keyframe,
-                duration: Duration::from_millis(80),
+                // Mesmo ritmo da captura (`SHARE_FRAME_INTERVAL` em
+                // video.rs). O valor antigo, 80 ms, marcava o RTP como
+                // 12,5 fps e o Lira normal usava isso para dimensionar
+                // o buffer de jitter e o ritmo de exibição.
+                duration: Duration::from_millis(33),
             };
             let handle = handle.clone();
             runtime.spawn(async move {

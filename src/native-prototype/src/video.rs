@@ -46,6 +46,15 @@ pub const AVC_INTRA: u8 = 1;
 pub const AVC_INTERFRAME: u8 = 2;
 pub const VP9_SVC: u8 = 3;
 
+/// Ritmo da captura para tela em movimento. O Lira normal vai até
+/// `SCREEN_MAX_FRAMERATE = 60`; 12 fps era o motivo do compartilhamento
+/// parecer travado (a tela do outro lado pulava).
+const SHARE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Dimensão máxima da tela compartilhada (antes 640×480, que borrava
+/// texto de janelas grandes).
+const SHARE_MAX_WIDTH: usize = 1280;
+const SHARE_MAX_HEIGHT: usize = 720;
+
 pub struct VideoOptions {
     pub mode: Arc<AtomicU8>,
     pub keyframes: Option<Arc<AtomicU64>>,
@@ -287,7 +296,7 @@ impl GraphicsCaptureApiHandler for Capture {
             return Ok(());
         }
         let Some([mut width, mut height]) =
-            scaled_dimensions(source_width, source_height, 640, 480)
+            scaled_dimensions(source_width, source_height, SHARE_MAX_WIDTH, SHARE_MAX_HEIGHT)
         else {
             return Ok(());
         };
@@ -352,7 +361,7 @@ impl GraphicsCaptureApiHandler for Capture {
                 .as_ref()
                 .is_some_and(|encoder| encoder.submit(&self.rgb, now))
             {
-                self.next_frame = Some(now + Duration::from_millis(80));
+                self.next_frame = Some(now + SHARE_FRAME_INTERVAL);
                 return Ok(());
             }
             self.encoder = None;
@@ -370,8 +379,8 @@ impl GraphicsCaptureApiHandler for Capture {
         )?;
         // Keep headroom under the Internet video budget when a detailed image
         // requires a larger JPEG. The capture source can also update less often.
-        let interval =
-            Duration::from_secs_f64(jpeg.len() as f64 / 110_000.0).max(Duration::from_millis(80));
+        let interval = Duration::from_secs_f64(jpeg.len() as f64 / 110_000.0)
+            .max(SHARE_FRAME_INTERVAL);
         self.next_frame = Some(now + interval);
         self.output.media_at(Kind::Picture, jpeg, now);
         Ok(())

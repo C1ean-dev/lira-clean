@@ -901,6 +901,12 @@ impl App {
         {
             self.compat_playback = None;
             self.notice = format!("Falha na saída de áudio: {error}");
+            // Sem o job a mistura é descartada em silêncio e o convidado
+            // fica ouvindo nada. Reabre a saída enquanto estiver na sala;
+            // `start_compat_playback` respeita `--mute-audio` (`quiet`).
+            if self.compat.active() {
+                self.start_compat_playback();
+            }
         }
         while let Ok(result) = self.actions.try_recv() {
             self.report(result);

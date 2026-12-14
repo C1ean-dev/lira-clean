@@ -279,13 +279,26 @@ pub struct EncodedVideoFrame {
 /// OFFER de mídia no formato PeerJS (`payload.type == "media"`).
 /// Metadata honesta: sem SFrame, `e2eeMedia: false`.
 pub fn media_offer_signal(dst: &str, connection_id: &str, sdp: &str) -> Value {
+    media_offer_signal_with_kind(dst, connection_id, sdp, "main")
+}
+
+/// Como `media_offer_signal`, mas declara o `kind` da chamada. O Lira usa
+/// `"live-voice"` para a auxiliar que carrega o microfone durante o
+/// compartilhamento de tela (`PeerManager.ts:3732-3750`); sem o campo, o
+/// receptor trata como `main` e descarta a voz.
+pub fn media_offer_signal_with_kind(
+    dst: &str,
+    connection_id: &str,
+    sdp: &str,
+    kind: &str,
+) -> Value {
     serde_json::json!({
         "type": "OFFER",
         "dst": dst,
         "payload": {
             "type": "media",
             "connectionId": connection_id,
-            "metadata": { "e2eeMedia": false },
+            "metadata": { "e2eeMedia": false, "kind": kind },
             "sdp": { "type": "offer", "sdp": sdp },
         },
     })
@@ -403,6 +416,12 @@ impl Default for PlayerPosition {
 
 /// `arePlayersCallEligible` do Lira: mesma zona, ou ambos no corredor a
 /// ≤10 tiles (≤11 se já conectados, histerese).
+///
+/// A comparação inclui o `house_id` porque os ids de subzona do Lira são
+/// escopados por casa (`interior.zones.find(...)` em `resolveZoneDisplay`):
+/// duas casas têm ambas um `"studio"` e sem o `house_id` os moradores de
+/// casas diferentes se ouviriam. O convidado sem mapa entra na zona e na
+/// casa publicadas pelo host (`PLAYER_UPDATE`), então a igualdade vale.
 pub fn call_eligible(
     local: &PlayerPosition,
     remote: &PlayerPosition,
@@ -1026,6 +1045,37 @@ mod tests {
             ..Default::default()
         };
         assert!(call_eligible(&local_zoned, &zoned, false));
+    }
+
+    /// Cenário relatado: host dentro de uma casa. O convidado sem mapa se
+    /// posiciona na zona **e** na casa publicadas pelo host, então a
+    /// elegibilidade vale nos dois sentidos mesmo com `house_id` conferido.
+    #[test]
+    fn eligibility_zone_matches_when_guest_follows_host_house() {
+        let host = PlayerPosition {
+            x: 42.0,
+            y: 17.0,
+            zone_id: Some("house-zone-furn-a".to_string()),
+            house_id: Some("house-furn-a".to_string()),
+        };
+        let guest = host.clone(); // como `PLAYER_UPDATE` publica
+        assert!(call_eligible(&guest, &host, false));
+        assert!(call_eligible(&host, &guest, false));
+
+        // Mesma zona em casas diferentes não basta: os ids de subzona do
+        // Lira se repetem entre casas.
+        let other_house = PlayerPosition {
+            house_id: Some("house-furn-b".to_string()),
+            ..host.clone()
+        };
+        assert!(!call_eligible(&guest, &other_house, false));
+
+        // Zona diferente continua inelegível.
+        let other_zone = PlayerPosition {
+            zone_id: Some("house-zone-furn-b".to_string()),
+            ..host.clone()
+        };
+        assert!(!call_eligible(&guest, &other_zone, false));
     }
 
     #[test]

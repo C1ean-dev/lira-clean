@@ -20,6 +20,9 @@ use eframe::egui::ColorImage;
 use lira_clean::media::video::AvcPicture;
 
 const MAX_TAG: usize = 1024 * 1024;
+/// FPS do fluxo de tela. O Lira normal aceita até `SCREEN_MAX_FRAMERATE
+/// = 60`; 12 fps deixava a tela travada. 30 é o compromisso de CPU.
+const SHARE_FPS: u32 = 30;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ENCODERS: &[(&str, &[&str])] = &[
@@ -129,7 +132,7 @@ impl Encoder {
             "-video_size",
             &format!("{width}x{height}"),
             "-framerate",
-            "12",
+            &SHARE_FPS.to_string(),
             "-i",
             "pipe:0",
             "-an",
@@ -149,15 +152,18 @@ impl Encoder {
                 "-pix_fmt",
                 "nv12",
                 "-g",
-                if sequence.is_some() { "12" } else { "1" },
+                if sequence.is_some() { "60" } else { "1" },
                 "-bf",
                 "0",
+                // 2,5 Mbps é o piso que o Lira normal usa em tela
+                // (`SCREEN_DEFAULT_MIN_BITRATE`); 700 kbps em 1280×720
+                // deixava o texto ilegível.
                 "-b:v",
-                "700k",
+                "2500k",
                 "-maxrate",
-                "900k",
+                "3000k",
                 "-bufsize",
-                "450k",
+                "1500k",
             ])
             .args(*options)
             .args([

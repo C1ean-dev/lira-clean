@@ -47,7 +47,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use super::media::{
     AnnexBAccessUnits, VideoFrameAssembler, VoiceDecoder, VoiceEncoder, call_eligible,
     drop_incoming_for_glare, embedded_signal, lira_media_sdp, media_answer_signal,
-    media_candidate_signal, media_offer_signal, parse_embedded_signal, pcm_energy,
+    media_candidate_signal, media_offer_signal_with_kind, parse_embedded_signal, pcm_energy,
 };
 use super::{
     CompatError, GroupEnvelope, HandshakePayload, IceServer, Identity, PairwiseRatchets,
@@ -168,6 +168,7 @@ pub enum GuestEvent {
     Closed(String),
 }
 
+#[derive(Clone)]
 pub struct GuestConfig {
     pub invite: ParsedInvite,
     pub name: String,
@@ -384,12 +385,21 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> WsStream for T {}
 
 pub(crate) type WsSender = soketto::connection::Sender<Box<dyn WsStream>>;
 
-pub(crate) async fn connect_websocket(
-    signaling_url: Option<&str>,
-    peer_id: &str,
-) -> Result<(WsSender, mpsc::Receiver<String>)> {
-    let token = random_uuid_v4()?;
-    let (host, resource, secure, connect_host) = match signaling_url {
+/// Destino do handshake WebSocket com o PeerServer.
+struct SignalingTarget {
+    /// Cabeçalho `Host` do handshake, com a porta quando conhecida.
+    host: String,
+    /// Nome do certificado TLS, **sem** porta: o SNI rejeita
+    /// `host:porta` com "nome TLS inválido" e derrubava a entrada antes
+    /// do OFFER (inclusive no tier `public`, que é `0.peerjs.com`).
+    tls_host: String,
+    resource: String,
+    secure: bool,
+    connect_host: String,
+}
+
+fn signaling_target(signaling_url: Option<&str>) -> Result<SignalingTarget> {
+    match signaling_url {
         Some(url) => {
             let parsed = url::Url::parse(url)
                 .map_err(|_| TransportError("signaling_url inválida".to_string()))?;
@@ -402,20 +412,37 @@ pub(crate) async fn connect_websocket(
             if resource.is_empty() {
                 resource = "/peerjs".to_string();
             }
-            (
-                format!("{host}:{port}"),
+            let connect_host = format!("{host}:{port}");
+            Ok(SignalingTarget {
+                host: connect_host.clone(),
+                tls_host: host,
                 resource,
-                parsed.scheme() == "wss",
-                format!("{host}:{port}"),
-            )
+                secure: parsed.scheme() == "wss",
+                connect_host,
+            })
         }
-        None => (
-            SIGNALING_HOST.to_string(),
-            "/peerjs".to_string(),
-            true,
-            format!("{SIGNALING_HOST}:443"),
-        ),
-    };
+        None => Ok(SignalingTarget {
+            host: SIGNALING_HOST.to_string(),
+            tls_host: SIGNALING_HOST.to_string(),
+            resource: "/peerjs".to_string(),
+            secure: true,
+            connect_host: format!("{SIGNALING_HOST}:443"),
+        }),
+    }
+}
+
+pub(crate) async fn connect_websocket(
+    signaling_url: Option<&str>,
+    peer_id: &str,
+) -> Result<(WsSender, mpsc::Receiver<String>)> {
+    let token = random_uuid_v4()?;
+    let SignalingTarget {
+        host,
+        tls_host,
+        resource,
+        secure,
+        connect_host,
+    } = signaling_target(signaling_url)?;
     let resource = format!("{resource}?key=peerjs&id={peer_id}&token={token}");
     let tcp = tokio::time::timeout(
         Duration::from_secs(15),
@@ -435,7 +462,9 @@ pub(crate) async fn connect_websocket(
         .with_root_certificates(roots)
         .with_no_client_auth();
         let connector = futures_rustls::TlsConnector::from(Arc::new(config));
-        let server_name = rustls::pki_types::ServerName::try_from(SIGNALING_HOST)
+        // `tls_host` vem sem porta: o SNI só aceita o nome do host, e o
+        // `ServerName` já é `'static` por vir de um `String` próprio.
+        let server_name = rustls::pki_types::ServerName::try_from(tls_host)
             .map_err(|_| TransportError("nome TLS inválido".to_string()))?;
         let tls = tokio::time::timeout(
             Duration::from_secs(15),
@@ -537,7 +566,45 @@ pub(crate) fn rtc_configuration(ice_servers: &[IceServer], relay_only: bool) -> 
 
 /// Conecta como convidado e só retorna depois do handshake E2EE com o
 /// host verificado e do `PLAYER_JOIN` enviado.
+///
+/// Tiers de sinalização na ordem do Lira (`SIGNALING_TIERS` em
+/// `PeerManager.ts:138`). O host registra o id num só servidor em
+/// `createRoom`, começando em `render` e caindo para os seguintes se o
+/// registro falhar (`tryNextTier`, `:1497-1532`). Por isso um id válido
+/// pode não existir no `render`: sem tentar o `public`, o OFFER fica na
+/// fila de um destino inexistente e o PeerServer devolve EXPIRE.
+const SIGNALING_TIERS: &[&str] = &["render", "public"];
+
+/// URL do tier. `render` é o default de produção (`SIGNALING_HOST`);
+/// `public` é o PeerServer público do PeerJS (`PeerManager.ts:229-234`).
+fn signaling_url_for_tier(tier: &str) -> Option<&'static str> {
+    match tier {
+        "public" => Some("wss://0.peerjs.com/peerjs"),
+        _ => None,
+    }
+}
+
+/// O host não está neste servidor de sinalização. Vale tentar o próximo
+/// tier; qualquer outro erro (id em uso, TLS, SDP) é definitivo.
+fn host_missing_on_tier(error: &TransportError) -> bool {
+    const MARKERS: [&str; 3] = [
+        "EXPIRE do PeerServer",
+        "host saiu antes de responder",
+        "timeout aguardando ANSWER do host",
+    ];
+    MARKERS.iter().any(|marker| error.0.contains(marker))
+}
+
 pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
+    connect_guest_over_tiers(config, None).await
+}
+
+/// `tier_urls` existe para os testes exercitarem o fallback com
+/// PeerServers locais; produção passa `None` e usa os tiers do Lira.
+async fn connect_guest_over_tiers(
+    config: GuestConfig,
+    tier_urls: Option<Vec<String>>,
+) -> Result<GuestClient> {
     let invite = config.invite.clone();
     let peer_id = match &invite.direct {
         Some(direct) => direct.guest.clone(),
@@ -549,6 +616,48 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
             .await
             .unwrap_or_else(|_| default_stun_servers()),
     };
+    // Com `signaling_url` explícita (testes/loopback) só existe um tier.
+    let urls: Vec<Option<String>> = if let Some(urls) = tier_urls {
+        urls.into_iter().map(Some).collect()
+    } else if let Some(url) = config.signaling_url.clone() {
+        vec![Some(url)]
+    } else {
+        SIGNALING_TIERS
+            .iter()
+            .filter_map(|tier| signaling_url_for_tier(tier).map(str::to_string))
+            .map(Some)
+            .collect()
+    };
+    let mut last_error = None;
+    for url in urls {
+        match connect_guest_at_tier(&config, &peer_id, &ice_servers, url.as_deref()).await {
+            Ok(client) => return Ok(client),
+            Err(error) if host_missing_on_tier(&error) => last_error = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error
+        .map(|error| {
+            TransportError(format!(
+                "{error}: o anfitrião não está registrado em nenhum servidor de sinalização conhecido"
+            ))
+        })
+        .unwrap_or_else(|| TransportError("nenhum tier de sinalização disponível".to_string())))
+}
+
+async fn connect_guest_at_tier(
+    config: &GuestConfig,
+    peer_id: &str,
+    ice_servers: &[IceServer],
+    signaling_url: Option<&str>,
+) -> Result<GuestClient> {
+    let config = GuestConfig {
+        signaling_url: signaling_url.map(str::to_string),
+        ice_servers: Some(ice_servers.to_vec()),
+        ..config.clone()
+    };
+    let invite = config.invite.clone();
+    let ice_servers = ice_servers.to_vec();
     let (ws_sender, mut ws_incoming) =
         connect_websocket(config.signaling_url.as_deref(), &peer_id).await?;
     let ws_sender = Arc::new(Mutex::new(ws_sender));
@@ -829,7 +938,7 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
         positioned_near_host: false,
         pending_media_candidates: BTreeMap::new(),
         config,
-        peer_id: peer_id.clone(),
+        peer_id: peer_id.to_string(),
         connection_id,
         local_dtls,
         remote_dtls,
@@ -856,7 +965,7 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
     match tokio::time::timeout(Duration::from_secs(20), ready_rx).await {
         Ok(Ok(Ok(()))) => Ok(GuestClient {
             handle: GuestHandle {
-                peer_id,
+                peer_id: peer_id.to_string(),
                 host_peer_id: invite.host_peer_id.clone(),
                 room: invite.room.clone(),
                 commands: commands_tx,
@@ -907,6 +1016,11 @@ impl MediaCall {
     }
 }
 
+/// fmtp H.264 anunciado: High profile nível 3.1, que é o que o
+/// codificador do Clean produz (`-profile:v high`). O payload é lido
+/// também pelos testes, então fica num só lugar.
+const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f";
+
 /// API WebRTC de mídia: Opus + H264 > VP9 > VP8 (ordem de registro é a
 /// preferência no SDP), interceptores padrão (NACK/PLI/TWCC).
 fn media_api() -> Result<webrtc::api::API> {
@@ -950,9 +1064,12 @@ fn media_api() -> Result<webrtc::api::API> {
                     mime_type: "video/H264".to_string(),
                     clock_rate: 90000,
                     channels: 0,
-                    sdp_fmtp_line:
-                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
-                            .to_string(),
+                    // O ffmpeg codifica High (`-profile:v high`), então
+                    // anunciar Baseline era mentir no SDP: o Lira negocia
+                    // pelo que está escrito aqui e o decodificador pode
+                    // recusar o fluxo. High também é o que o
+                    // `getH264ProfileScore` do Lira prefere (6400 > 4200).
+                    sdp_fmtp_line: H264_FMTP.to_string(),
                     rtcp_feedback: video_feedback.clone(),
                 },
                 payload_type: 102,
@@ -1686,42 +1803,45 @@ impl GuestState {
                             let _ = self.start_handshake_with(&peer_id).await;
                         }
                         // Sem mapa (MAP_SYNC não cabe no canal JSON), o
-                        // convidado se posiciona junto ao host no corredor:
-                        // é onde um cliente novo apareceria (spawn) e o que
-                        // torna a chamada de proximidade elegível. Host em
-                        // zona/casa não é seguido (lock/knock são dele).
+                        // convidado se posiciona junto ao host: no corredor
+                        // quando ele está no corredor, ou na mesma zona/casa
+                        // quando ele está dentro de uma casa. É o que torna
+                        // a chamada elegível no `arePlayersCallEligible` do
+                        // Lira, que aceita mesma zona — sem isso o Clean
+                        // ficava fora do raio de voz de quem está na casa e
+                        // só ouvia (era ouvido) depois de uma chamada que o
+                        // host era obrigado a descartar.
                         if peer_id == self.host_peer_id()
                             && !self.positioned_near_host
                             && self.local_position.zone_id.is_none()
                         {
                             let host = self.roster[&peer_id].position.clone();
-                            if host.zone_id.is_none() && host.house_id.is_none() {
-                                self.positioned_near_host = true;
-                                self.local_position = host.clone();
-                                let _ = self
-                                    .send_dc(&network_message(
-                                        "PLAYER_UPDATE",
-                                        &self.peer_id.clone(),
-                                        serde_json::json!({ "player": {
-                                            "id": self.peer_id,
-                                            "x": host.x, "y": host.y,
-                                            "currentZoneId": null, "currentHouseId": null,
-                                        }}),
-                                        now_ms(),
-                                    ))
-                                    .await;
-                                let _ = self
-                                    .send_dc(&network_message(
-                                        "PLAYER_MOVE",
-                                        &self.peer_id.clone(),
-                                        serde_json::json!({
-                                            "x": host.x, "y": host.y,
-                                            "direction": "down", "isMoving": false,
-                                        }),
-                                        now_ms(),
-                                    ))
-                                    .await;
-                            }
+                            self.positioned_near_host = true;
+                            self.local_position = host.clone();
+                            let _ = self
+                                .send_dc(&network_message(
+                                    "PLAYER_UPDATE",
+                                    &self.peer_id.clone(),
+                                    serde_json::json!({ "player": {
+                                        "id": self.peer_id,
+                                        "x": host.x, "y": host.y,
+                                        "currentZoneId": host.zone_id,
+                                        "currentHouseId": host.house_id,
+                                    }}),
+                                    now_ms(),
+                                ))
+                                .await;
+                            let _ = self
+                                .send_dc(&network_message(
+                                    "PLAYER_MOVE",
+                                    &self.peer_id.clone(),
+                                    serde_json::json!({
+                                        "x": host.x, "y": host.y,
+                                        "direction": "down", "isMoving": false,
+                                    }),
+                                    now_ms(),
+                                ))
+                                .await;
                         }
                         self.reconcile_media().await;
                     }
@@ -2001,9 +2121,7 @@ impl GuestState {
                     mime_type: "video/H264".to_string(),
                     clock_rate: 90000,
                     channels: 0,
-                    sdp_fmtp_line:
-                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
-                            .to_string(),
+                    sdp_fmtp_line: H264_FMTP.to_string(),
                     rtcp_feedback: vec![],
                 },
                 format!("video-{connection_id}"),
@@ -2131,9 +2249,14 @@ impl GuestState {
         let mut tasks = Vec::new();
         // Voz: microfone real (PCM) ou tom sintético na chamada
         // principal; silêncio no resto (mutado como o Lira, mas com
-        // RTP fluindo para readiness). A auxiliar live-voice nunca
-        // carrega o microfone.
-        let (tone, voice_pcm) = if kind == "main" {
+        // RTP fluindo para readiness).
+        //
+        // A auxiliar `live-voice` é a exceção: o Lira move o microfone
+        // para ela ao compartilhar tela (`PeerManager.ts:3732-3750`) e
+        // deixa silêncio no `main` (`mediaCalls.ts:231-235`). Se o Clean
+        // não carregar o microfone aqui, quem está na live não ouve nada
+        // daqui durante o compartilhamento.
+        let (tone, voice_pcm) = if kind == "main" || kind == "live-voice" {
             (
                 self.config.media.voice_tone_hz,
                 self.config.media.voice_pcm.clone(),
@@ -2166,13 +2289,36 @@ impl GuestState {
     }
 
     async fn dial_media(&mut self, peer_id: &str) -> Result<()> {
+        self.dial_media_kind(peer_id, "main").await
+    }
+
+    /// Disca a chamada auxiliar `live-voice`, que carrega o microfone
+    /// enquanto a tela viaja no `main` (mesmo esquema do Lira).
+    async fn dial_live_voice(&mut self, peer_id: &str) {
+        if self
+            .media_calls
+            .contains_key(&(peer_id.to_string(), "live-voice".to_string()))
+        {
+            return;
+        }
+        if let Err(error) = self.dial_media_kind(peer_id, "live-voice").await {
+            let _ = self
+                .events
+                .send(GuestEvent::System(format!(
+                    "chamada de voz da live com {peer_id} falhou: {error}"
+                )))
+                .await;
+        }
+    }
+
+    async fn dial_media_kind(&mut self, peer_id: &str, kind: &str) -> Result<()> {
         let connection_id = format!("mc_{}", random_uuid_v4()?.replace('-', ""));
-        self.create_media_call(peer_id, "main", true, connection_id.clone())
+        self.create_media_call(peer_id, kind, true, connection_id.clone())
             .await?;
         let result = async {
             let pc = self
                 .media_calls
-                .get(&(peer_id.to_string(), "main".to_string()))
+                .get(&(peer_id.to_string(), kind.to_string()))
                 .map(|call| call.pc.clone())
                 .ok_or_else(|| TransportError("chamada de mídia sumiu".to_string()))?;
             let offer = pc
@@ -2186,17 +2332,22 @@ impl GuestState {
             pc.set_local_description(offer)
                 .await
                 .map_err(|error| TransportError(error.to_string()))?;
-            self.send_media_signal(&media_offer_signal(peer_id, &connection_id, &sdp))
-                .await
+            self.send_media_signal(&media_offer_signal_with_kind(
+                peer_id,
+                &connection_id,
+                &sdp,
+                kind,
+            ))
+            .await
         }
         .await;
         match result {
             Ok(()) => {
-                self.flush_media_candidates(peer_id, "main").await;
+                self.flush_media_candidates(peer_id, kind).await;
                 Ok(())
             }
             Err(error) => {
-                self.close_media_call(peer_id, "main", &format!("falha ao discar: {error}"))
+                self.close_media_call(peer_id, kind, &format!("falha ao discar: {error}"))
                     .await;
                 Err(error)
             }
@@ -2612,6 +2763,26 @@ impl GuestState {
                                 "PLAYER_UPDATE", &self.peer_id,
                                 serde_json::json!({ "player": player }), now_ms(),
                             )).await;
+                            // Como o Lira (`PeerManager.ts:3725-3750`), a voz
+                            // migra para a chamada auxiliar `live-voice`
+                            // enquanto a tela viaja no `main`. Sem discá-la,
+                            // o `main` carrega microfone (o Lira põe
+                            // silêncio lá) e quem só escuta a auxiliar fica
+                            // sem voz.
+                            let peers: Vec<String> = self
+                                .media_calls
+                                .keys()
+                                .filter(|(_, kind)| kind == "main")
+                                .map(|(peer, _)| peer.clone())
+                                .collect();
+                            for peer in peers {
+                                if sharing {
+                                    self.dial_live_voice(&peer).await;
+                                } else {
+                                    self.close_media_call(&peer, "live-voice", "tela encerrada")
+                                        .await;
+                                }
+                            }
                         }
                         Command::SetMicrophone(enabled) => {
                             if let Some(source) = &self.config.media.voice_pcm {
@@ -2696,13 +2867,7 @@ mod tests {
             );
             for (mime, clock, channels, fmtp, id) in [
                 ("audio/opus", 48000, 2, "minptime=10;useinbandfec=1", "a1"),
-                (
-                    "video/H264",
-                    90000,
-                    0,
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
-                    "v1",
-                ),
+                ("video/H264", 90000, 0, H264_FMTP, "v1"),
             ] {
                 let track = Arc::new(TrackLocalStaticSample::new(
                     RTCRtpCodecCapability {
@@ -2724,6 +2889,13 @@ mod tests {
         let offer_sdp = lira_media_sdp(&offer.sdp);
         assert!(offer_sdp.contains("usedtx=1"), "{offer_sdp}");
         assert!(offer_sdp.contains("maxaveragebitrate=48000"));
+        // O profile anunciado tem de casar com o que o ffmpeg codifica
+        // (`-profile:v high` em avc.rs); Baseline aqui já causou recusa.
+        assert!(
+            offer_sdp.contains("profile-level-id=64001f"),
+            "H264 High no fmtp: {offer_sdp}"
+        );
+        assert!(!offer_sdp.contains("profile-level-id=42001f"));
         let video_line = offer_sdp
             .lines()
             .find(|line| line.starts_with("m=video"))
@@ -2751,6 +2923,197 @@ mod tests {
         let _ = callee.close().await;
     }
 
+    /// O host registra o peer id num único servidor de sinalização. Se ele
+    /// não estiver no primeiro tier, o PeerServer devolve EXPIRE e a
+    /// entrada falhava com "host não respondeu" — mesmo com a sala viva no
+    /// tier seguinte. Aqui o convidado tem de cair para o segundo servidor.
+    #[test]
+    fn expire_on_first_tier_tries_the_next_one() {
+        assert!(host_missing_on_tier(&TransportError(
+            "host não respondeu (EXPIRE do PeerServer)".to_string()
+        )));
+        assert!(host_missing_on_tier(&TransportError(
+            "timeout aguardando ANSWER do host".to_string()
+        )));
+        // Erros definitivos não podem queimar tempo caindo de tier.
+        assert!(!host_missing_on_tier(&TransportError(
+            "peer id já está em uso no PeerServer (ID-TAKEN)".to_string()
+        )));
+        assert!(!host_missing_on_tier(&TransportError(
+            "SDP sem fingerprint DTLS; binding impossível".to_string()
+        )));
+    }
+
+    /// Os tiers reais de produção: o `render` é o default do Lira e o
+    /// `public` é o PeerServer público do PeerJS.
+    #[test]
+    fn signaling_tiers_match_lira_order() {
+        assert_eq!(SIGNALING_TIERS, ["render", "public"]);
+        assert_eq!(signaling_url_for_tier("render"), None);
+        assert_eq!(
+            signaling_url_for_tier("public"),
+            Some("wss://0.peerjs.com/peerjs")
+        );
+    }
+
+    /// O SNI TLS não aceita porta: `host:443` vira "nome TLS inválido" e
+    /// a entrada na sala morria antes de qualquer OFFER — inclusive no
+    /// tier `public`, que é `0.peerjs.com:443`. O cabeçalho `Host` do
+    /// WebSocket, porém, leva a porta.
+    #[test]
+    fn signaling_target_keeps_port_out_of_tls_name() {
+        let render = signaling_target(None).unwrap();
+        assert_eq!(render.host, SIGNALING_HOST);
+        assert_eq!(render.tls_host, SIGNALING_HOST);
+        assert_eq!(render.connect_host, format!("{SIGNALING_HOST}:443"));
+        assert!(render.secure);
+        assert_eq!(render.resource, "/peerjs");
+
+        let public = signaling_target(Some("wss://0.peerjs.com/peerjs")).unwrap();
+        assert_eq!(public.host, "0.peerjs.com:443");
+        assert_eq!(public.tls_host, "0.peerjs.com");
+        assert!(public.secure);
+        assert_eq!(public.resource, "/peerjs");
+        // O nome sem porta é aceito pelo rustls; com porta, não.
+        assert!(rustls::pki_types::ServerName::try_from(public.tls_host.clone()).is_ok());
+        assert!(rustls::pki_types::ServerName::try_from(public.host.clone()).is_err());
+
+        let local = signaling_target(Some("ws://127.0.0.1:9000/peerjs")).unwrap();
+        assert_eq!(local.tls_host, "127.0.0.1");
+        assert!(!local.secure);
+    }
+
+    /// Fallback real de sinalização: o primeiro PeerServer devolve EXPIRE
+    /// (host não registrado ali) e o convidado precisa reconectar no
+    /// segundo e mandar o OFFER para ele. Sem isso a entrada morria com
+    /// "host não respondeu (EXPIRE do PeerServer)" mesmo com a sala viva
+    /// no outro servidor.
+    #[tokio::test]
+    async fn guest_falls_back_to_next_signaling_tier_on_expire() {
+        use tokio::sync::oneshot;
+
+        /// Sobe um PeerServer mínimo que aceita um convidado, responde
+        /// OPEN, guarda o primeiro OFFER e então executa `after_offer`.
+        async fn fake_peer_server(
+            after_offer: impl FnOnce(&str) -> Value + Send + 'static,
+        ) -> (u16, oneshot::Receiver<Value>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (offer_tx, offer_rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut server = soketto::handshake::Server::new(tcp.compat());
+                let request = server.receive_request().await.unwrap();
+                let key = request.key();
+                server
+                    .send_response(&soketto::handshake::server::Response::Accept {
+                        key,
+                        protocol: None,
+                    })
+                    .await
+                    .unwrap();
+                let mut builder = server.into_builder();
+                builder.set_max_message_size(256 * 1024);
+                let (mut sender, mut receiver) = builder.finish();
+                sender
+                    .send_text(r#"{"type":"OPEN","payload":"guest"}"#)
+                    .await
+                    .unwrap();
+                sender.flush().await.unwrap();
+                let mut buffer = Vec::new();
+                loop {
+                    buffer.clear();
+                    match receiver.receive_data(&mut buffer).await {
+                        Ok(_) => {}
+                        Err(_) => return,
+                    }
+                    let Ok(value) = serde_json::from_slice::<Value>(&buffer) else {
+                        continue;
+                    };
+                    if value["type"] != "OFFER" {
+                        continue;
+                    }
+                    let host = value["dst"].as_str().unwrap_or_default().to_string();
+                    let reply = after_offer(&host);
+                    let _ = sender.send_text_owned(reply.to_string()).await;
+                    let _ = sender.flush().await;
+                    let _ = offer_tx.send(value);
+                    // Mantém o WS aberto: fechar logo após o EXPIRE/LEAVE
+                    // faria o cliente ver `None` (timeout) antes do texto.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    return;
+                }
+            });
+            (port, offer_rx)
+        }
+
+        // Tier 1: host não está aqui -> EXPIRE imediato.
+        let (first_port, first_offer) = fake_peer_server(|host| {
+            serde_json::json!({ "type": "EXPIRE", "src": host, "dst": "lira-ROOM-peer-test" })
+        })
+        .await;
+        // Tier 2: host existe; responde LEAVE para encerrar o teste sem
+        // precisar de um host WebRTC completo.
+        let (second_port, second_offer) =
+            fake_peer_server(|host| serde_json::json!({ "type": "LEAVE", "src": host })).await;
+
+        let host_identity = Identity::generate().unwrap();
+        let payload = serde_json::json!({
+            "version": 1, "room": "ROOM", "signaling": "public",
+            "hostPeerId": "lira-ROOM-s-0123456789abcdef0123456789abcdef-host",
+            "hostKeyFp": host_identity.fingerprint(),
+        });
+        let invite = parse_invite(
+            &format!(
+                "LIRA-ALL:{}",
+                crate::lira_compat::b64url_encode(payload.to_string().as_bytes())
+            ),
+            now_ms(),
+        )
+        .unwrap();
+
+        let result = connect_guest_over_tiers(
+            GuestConfig {
+                invite,
+                name: "Clean".to_string(),
+                game_id: "game-clean".to_string(),
+                identity: Identity::generate().unwrap(),
+                signaling_url: None,
+                ice_servers: Some(Vec::new()),
+                ice_relay_only: false,
+                media: MediaConfig::default(),
+            },
+            Some(vec![
+                format!("ws://127.0.0.1:{first_port}/peerjs"),
+                format!("ws://127.0.0.1:{second_port}/peerjs"),
+            ]),
+        )
+        .await;
+
+        // O primeiro servidor recebeu o OFFER e devolveu EXPIRE...
+        let first = tokio::time::timeout(Duration::from_secs(5), first_offer)
+            .await
+            .expect("tier 1 recebeu OFFER")
+            .unwrap();
+        assert_eq!(
+            first["dst"],
+            "lira-ROOM-s-0123456789abcdef0123456789abcdef-host"
+        );
+        // ...e o convidado reconectou e mandou o mesmo OFFER ao segundo.
+        let second = tokio::time::timeout(Duration::from_secs(10), second_offer)
+            .await
+            .expect("tier 2 recebeu OFFER após o EXPIRE")
+            .unwrap();
+        assert_eq!(second["dst"], first["dst"]);
+        // A falha final é do LEAVE do tier 2, não do EXPIRE do tier 1:
+        // prova que o fallback realmente aconteceu.
+        let error = match result {
+            Ok(_) => panic!("host não completa a conexão"),
+            Err(error) => error,
+        };
+        assert!(error.0.contains("host saiu antes de responder"), "{error}");
+    }
+
     #[tokio::test]
     #[ignore = "requer UDP loopback para ICE"]
     async fn guest_talks_to_fake_lira_host_over_loopback() {
@@ -2763,7 +3126,41 @@ mod tests {
         run_loopback(true).await;
     }
 
+    /// Sem escolher área de voz na interface: o convidado precisa se
+    /// posicionar sozinho na zona/casa do host ao receber o roster, senão
+    /// fica inelegível e o host (com `enforceAuthorization`) descarta a
+    /// chamada — é a assimetria relatada ("o Lira escuta, o Clean não").
+    #[tokio::test]
+    #[ignore = "requer UDP loopback para ICE"]
+    async fn guest_positions_itself_in_host_house_over_loopback() {
+        run_loopback_with(RunOptions {
+            in_house: true,
+            auto_voice_area: false,
+            expect_audio: true,
+        })
+        .await;
+    }
+
     async fn run_loopback(in_house: bool) {
+        run_loopback_with(RunOptions {
+            in_house,
+            auto_voice_area: in_house,
+            expect_audio: true,
+        })
+        .await;
+    }
+
+    struct RunOptions {
+        in_house: bool,
+        /// Seleciona a área de voz pela interface (como um usuário faria).
+        auto_voice_area: bool,
+        expect_audio: bool,
+    }
+
+    async fn run_loopback_with(options: RunOptions) {
+        let in_house = options.in_house;
+        let auto_voice_area = options.auto_voice_area;
+        let expect_audio = options.expect_audio;
         // --- PeerServer fake: roteia por dst entre convidado e host ---
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3036,9 +3433,9 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         // primeiro descobre o peer id do convidado pelo handshake dele
         while chat_received.is_none()
-            || guest_audio_rms <= 0.01
+            || (expect_audio && guest_audio_rms <= 0.01)
             || (!in_house && guest_video_frames == 0)
-            || host_audio_rms <= 0.01
+            || (expect_audio && host_audio_rms <= 0.01)
             || (!in_house && host_video_frames == 0)
         {
             assert!(
@@ -3294,8 +3691,9 @@ mod tests {
                                 GuestEvent::VoiceAreas(areas) if in_house => {
                                     if let Some(area) = areas.iter().find(|a| a.house_id.as_deref() == Some("furn-a") && !a.selected) {
                                         assert_eq!(area.occupants, ["Host"]);
-                                        assert!(!guest_media_connected);
-                                        client.handle().select_voice_area(area.zone_id.clone(), area.house_id.clone()).unwrap();
+                                        if auto_voice_area {
+                                            client.handle().select_voice_area(area.zone_id.clone(), area.house_id.clone()).unwrap();
+                                        }
                                     }
                                 }
                                 GuestEvent::MediaConnected { e2ee_media, .. } => {
