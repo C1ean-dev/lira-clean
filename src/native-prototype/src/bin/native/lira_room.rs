@@ -160,9 +160,7 @@ pub struct RosterEntry {
     pub is_host: bool,
     pub is_screen_sharing: bool,
     /// Onde a pessoa está no mapa do Lira: "em uma casa", "numa zona"
-    /// ou `None` no corredor. O Clean não tem mapa nem entra em
-    /// casa/zona com lock (knock exige a lista de zonas do MAP_SYNC,
-    /// que não cabe no canal JSON do convidado).
+    /// ou `None` no corredor. A seleção da chamada usa `State::voice_areas`.
     pub place: Option<&'static str>,
 }
 

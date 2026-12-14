@@ -198,16 +198,14 @@ fica em Configurações → Conta. Sem conta, tudo funciona local.
   fontes, dicionário pt-BR, `desktop/lira.ico`) não fazem parte
   desta entrega; placeholders locais de teste foram removidos.
 
-## Casas e zonas (limite do convidado sem mapa)
+## Casas e zonas
 
-O roster publica `currentZoneId`/`currentHouseId` de cada
-participante; a UI mostra “em uma casa”/“numa zona” no tile. Entrar
-numa casa/zona com lock usa `ROOM_KNOCK_REQUEST/RESPONSE`
-(room-control assinado) e exige conhecer a zona (id, dono, lock) —
-essa lista vem no `MAP_SYNC`, que não cabe no canal JSON do
-convidado (teto ~16 KB, sem chunking). Sem o mapa, o Clean não tem
-como listar casas nem bater na porta com segurança; ele conversa
-com a sala inteira pelo chat cifrado, voz de proximidade junto ao
-host no corredor e tela compartilhada. Se o host estiver dentro de
-uma casa, peça para ele sair ao corredor ou mandar convite; a voz
-de proximidade só alcança quem está perto no mapa.
+Para falar com alguém em uma casa, selecione o local da pessoa em
+**Canais de voz** no Windows ou em **Voz** no Android. Veja como
+[entrar numa chamada em uma casa](lira-compat.md#entrar-numa-chamada-em-uma-casa).
+
+O Clean lê os nomes das áreas no `MAP_SYNC`. Quando o mapa excede
+o limite de aproximadamente 16 KB do canal JSON, a lista ainda mostra
+casas ocupadas com base em `currentHouseId` e `currentZoneId` dos
+participantes. O Clean ainda não oferece a opção de bater na porta
+de uma zona trancada (`ROOM_KNOCK_REQUEST/RESPONSE`).
