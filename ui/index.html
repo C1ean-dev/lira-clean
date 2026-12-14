@@ -7,6 +7,7 @@
   <title>Lira Clean — Grupos</title>
   <link rel="icon" href="/assets/lira.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/room.css">
+  <script src="/assets/peerjs.min.js"></script>
   <script src="/room.js" type="module"></script>
 </head>
 <body>
@@ -160,9 +161,9 @@
           <input id="group-name" autocomplete="off" maxlength="48" placeholder="Ex. Mesa de jogos">
         </label>
         <label for="group-code">Código do grupo
-          <input id="group-code" autocomplete="off" autocapitalize="none" maxlength="32" pattern="[a-z0-9\-]{1,32}" required aria-describedby="group-code-hint">
+          <input id="group-code" autocomplete="off" autocapitalize="none" maxlength="50000" required aria-describedby="group-code-hint">
         </label>
-        <p id="group-code-hint">Use letras minúsculas, números e hífens.</p>
+        <p id="group-code-hint">Use letras minúsculas, números e hífens, ou cole um link/convite LIRA-ALL.</p>
         <p id="group-error" role="status"></p>
         <div class="dialog-actions">
           <button class="quiet-button" id="cancel-group" type="button">Cancelar</button>

@@ -165,6 +165,10 @@ enum Request {
         channel: Option<String>,
     },
     CompatSnapshot,
+    CompatVoiceArea {
+        zone_id: Option<String>,
+        house_id: Option<String>,
+    },
     CompatMicrophone {
         enabled: bool,
     },
@@ -180,6 +184,7 @@ impl Request {
             | Request::CompatLeave
             | Request::CompatSend { .. }
             | Request::CompatSnapshot
+            | Request::CompatVoiceArea { .. }
             | Request::CompatMicrophone { .. } => true,
             Request::Join { invite } => compat::is_lira_invite(invite),
             _ => false,
@@ -814,6 +819,9 @@ impl MobileCore {
                 self.compat.send(&self.runtime, &text, channel.as_deref())
             }
             Request::CompatSnapshot => Ok(self.compat.snapshot()),
+            Request::CompatVoiceArea { zone_id, house_id } => {
+                self.compat.select_voice_area(zone_id, house_id)
+            }
             Request::CompatMicrophone { enabled } => Ok(self.compat.set_microphone(enabled).await),
         }
     }

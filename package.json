@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node --check ui/room.js && node --check ui/call.js && node --check ui/rtc.js && node --check ui/settings.js && node --check ui/audio.js && node --check ui/assets/rnnoise-worklet.js && node --check desktop/main.cjs && node --check desktop/picker-preload.cjs && node --check desktop/picker.js && node --check scripts/windows-resources.cjs",
+    "check": "node --check ui/room.js && node --check ui/call.js && node --check ui/rtc.js && node --check ui/lira-bridge.js && node --check ui/settings.js && node --check ui/audio.js && node --check ui/assets/rnnoise-worklet.js && node --check desktop/main.cjs && node --check desktop/picker-preload.cjs && node --check desktop/picker.js && node --check scripts/windows-resources.cjs",
     "test": "playwright test",
     "desktop": "electron .",
     "test:desktop": "node --test tests/desktop.smoke.cjs",

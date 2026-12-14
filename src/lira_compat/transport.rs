@@ -13,7 +13,7 @@
 //!   não como texto — enviar `send_text` quebra o host;
 //! - mensagem JSON >= 16300 bytes é recusada pelo serializer (sem
 //!   chunking no modo json): mapa/assets grandes do host simplesmente
-//!   não chegam (e nós os ignoraríamos), e nosso envio respeita o teto.
+//!   não chegam. Nesse caso o roster identifica as casas ocupadas.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -110,6 +110,9 @@ pub struct PlayerInfo {
 
 pub use super::media::PlayerPosition;
 
+mod locations;
+pub use locations::VoiceArea;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChannelInfo {
     pub id: String,
@@ -124,6 +127,7 @@ pub enum GuestEvent {
         sas_code: String,
     },
     Roster(Vec<PlayerInfo>),
+    VoiceAreas(Vec<VoiceArea>),
     Channels(Vec<ChannelInfo>),
     Chat(Value),
     /// Chamada de mídia mesh conectada (DTLS-SRTP; `e2ee_media` é
@@ -182,6 +186,10 @@ pub struct GuestConfig {
 }
 
 enum Command {
+    SelectVoiceArea {
+        zone_id: Option<String>,
+        house_id: Option<String>,
+    },
     SendChat {
         channel_id: String,
         content: String,
@@ -207,6 +215,17 @@ pub struct GuestHandle {
 }
 
 impl GuestHandle {
+    /// Seleciona uma área anunciada na sessão, sem alterar o canal de texto.
+    pub fn select_voice_area(
+        &self,
+        zone_id: Option<String>,
+        house_id: Option<String>,
+    ) -> Result<()> {
+        self.commands
+            .try_send(Command::SelectVoiceArea { zone_id, house_id })
+            .map_err(|_| TransportError("não foi possível trocar a área de voz".into()))
+    }
+
     pub fn peer_id(&self) -> &str {
         &self.peer_id
     }
@@ -806,6 +825,7 @@ pub async fn connect_guest(config: GuestConfig) -> Result<GuestClient> {
         media_internal_tx,
         media_announced: false,
         local_position: PlayerPosition::default(),
+        map_areas: Vec::new(),
         positioned_near_host: false,
         pending_media_candidates: BTreeMap::new(),
         config,
@@ -1243,6 +1263,7 @@ struct GuestState {
     media_internal_tx: mpsc::Sender<MediaInternal>,
     media_announced: bool,
     local_position: PlayerPosition,
+    map_areas: Vec<VoiceArea>,
     positioned_near_host: bool,
     pending_media_candidates: BTreeMap<String, Vec<Value>>,
     peer_id: String,
@@ -1593,6 +1614,12 @@ impl GuestState {
                     }
                 }
             }
+            "MAP_SYNC" if sender_id == self.host_peer_id() => {
+                if let Some(map) = payload.get("mapData").filter(|map| map.is_object()) {
+                    self.map_areas = locations::from_map(map);
+                    self.publish_voice_areas().await;
+                }
+            }
             "PLAYER_JOIN" | "PLAYER_UPDATE" => {
                 if let Some(player) = payload.get("player") {
                     let peer_id = if sender_id.is_empty() {
@@ -1604,7 +1631,10 @@ impl GuestState {
                     } else {
                         sender_id.clone()
                     };
-                    if !peer_id.is_empty() && peer_id != self.peer_id && self.roster.len() < 512 {
+                    if !peer_id.is_empty()
+                        && peer_id != self.peer_id
+                        && (self.roster.len() < 512 || self.roster.contains_key(&peer_id))
+                    {
                         let existing = self.roster.get(&peer_id).cloned();
                         let text_field = |field: &str| {
                             player
@@ -1613,21 +1643,10 @@ impl GuestState {
                                 .filter(|value| !value.is_empty())
                                 .map(str::to_string)
                         };
-                        let position =
-                            PlayerPosition {
-                                x: player.get("x").and_then(Value::as_f64).unwrap_or_else(|| {
-                                    existing.as_ref().map_or(0.0, |p| p.position.x)
-                                }),
-                                y: player.get("y").and_then(Value::as_f64).unwrap_or_else(|| {
-                                    existing.as_ref().map_or(0.0, |p| p.position.y)
-                                }),
-                                zone_id: text_field("currentZoneId").or_else(|| {
-                                    existing.as_ref().and_then(|p| p.position.zone_id.clone())
-                                }),
-                                house_id: text_field("currentHouseId").or_else(|| {
-                                    existing.as_ref().and_then(|p| p.position.house_id.clone())
-                                }),
-                            };
+                        let position = locations::player_position(
+                            player,
+                            existing.as_ref().map(|p| &p.position),
+                        );
                         let info = PlayerInfo {
                             name: player
                                 .get("name")
@@ -1658,6 +1677,7 @@ impl GuestState {
                         self.roster.insert(peer_id.clone(), info);
                         let roster: Vec<PlayerInfo> = self.roster.values().cloned().collect();
                         let _ = self.events.send(GuestEvent::Roster(roster)).await;
+                        self.publish_voice_areas().await;
                         if is_new
                             && peer_id != self.host_peer_id()
                             && self.roster[&peer_id].e2ee_version >= 1
@@ -1670,7 +1690,10 @@ impl GuestState {
                         // é onde um cliente novo apareceria (spawn) e o que
                         // torna a chamada de proximidade elegível. Host em
                         // zona/casa não é seguido (lock/knock são dele).
-                        if peer_id == self.host_peer_id() && !self.positioned_near_host {
+                        if peer_id == self.host_peer_id()
+                            && !self.positioned_near_host
+                            && self.local_position.zone_id.is_none()
+                        {
                             let host = self.roster[&peer_id].position.clone();
                             if host.zone_id.is_none() && host.house_id.is_none() {
                                 self.positioned_near_host = true;
@@ -1734,6 +1757,7 @@ impl GuestState {
                     let _ = self.sender_keys.rotate_scope("room");
                     let roster: Vec<PlayerInfo> = self.roster.values().cloned().collect();
                     let _ = self.events.send(GuestEvent::Roster(roster)).await;
+                    self.publish_voice_areas().await;
                 }
             }
             "CHANNELS_SYNC" => {
@@ -1798,7 +1822,7 @@ impl GuestState {
                         .await;
                 }
             }
-            // MAP_SYNC, CUSTOM_ASSETS_*, INDIVIDUAL_LIBRARY, SPOTIFY_*,
+            // CUSTOM_ASSETS_*, INDIVIDUAL_LIBRARY, SPOTIFY_*,
             // LIVE_*, HOST_TRANSFER etc.: cliente leve não renderiza mapa
             // nem assets; ignorar é seguro porque nada é executado.
             _ => {}
@@ -2189,7 +2213,13 @@ impl GuestState {
         if !self.config.media.enabled || !self.joined {
             return;
         }
-        if src != self.host_peer_id() && !self.roster.contains_key(src) {
+        if !self.roster.get(src).is_some_and(|player| {
+            call_eligible(
+                &self.local_position,
+                &player.position,
+                self.media_calls.keys().any(|(id, _)| id == src),
+            )
+        }) {
             return;
         }
         let kind = metadata
@@ -2352,19 +2382,14 @@ impl GuestState {
         }
     }
 
-    /// Disca para pares elegíveis sem chamada principal, encerra as de
-    /// saída que ficaram inelegíveis/expiradas. Chamadas de entrada não
-    /// são encerradas por posição (quem discou julgou a elegibilidade).
+    /// A mudança de ambiente encerra mídia nos dois sentidos, inclusive live-voice.
     async fn reconcile_media(&mut self) {
         if !self.config.media.enabled || !self.joined {
             return;
         }
         let local = self.local_position.clone();
-        let mut to_close: Vec<(String, String)> = Vec::new();
+        let mut to_close = Vec::new();
         for ((peer_id, kind), call) in &self.media_calls {
-            if kind != "main" || !call.outgoing {
-                continue;
-            }
             let eligible = self
                 .roster
                 .get(peer_id)
@@ -2372,12 +2397,16 @@ impl GuestState {
             let negotiating_too_long =
                 !call.connected && call.created.elapsed() > Duration::from_secs(20);
             if !eligible || negotiating_too_long {
-                to_close.push((peer_id.clone(), kind.clone()));
+                to_close.push((peer_id.clone(), kind.clone(), eligible));
             }
         }
-        for (peer_id, kind) in to_close {
+        for (peer_id, kind, eligible) in to_close {
             self.close_media_call(&peer_id, &kind, "inelegível ou negociação expirada")
                 .await;
+            if !eligible {
+                self.media_attempts.remove(&peer_id);
+                continue;
+            }
             self.media_attempts.insert(
                 peer_id,
                 (1, tokio::time::Instant::now() + Duration::from_secs(5)),
@@ -2547,6 +2576,9 @@ impl GuestState {
                 }
                 Some(command) = commands.recv() => {
                     match command {
+                        Command::SelectVoiceArea { zone_id, house_id } => {
+                            self.select_voice_area(zone_id, house_id).await;
+                        }
                         Command::SendChat { channel_id, content, reply } => {
                             self.pending_chats.push(PendingChat {
                                 channel_id,
@@ -2722,6 +2754,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requer UDP loopback para ICE"]
     async fn guest_talks_to_fake_lira_host_over_loopback() {
+        run_loopback(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requer UDP loopback para ICE"]
+    async fn guest_joins_occupied_house_without_map_over_loopback() {
+        run_loopback(true).await;
+    }
+
+    async fn run_loopback(in_house: bool) {
         // --- PeerServer fake: roteia por dst entre convidado e host ---
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2832,7 +2874,7 @@ mod tests {
                 enabled: true,
                 voice_tone_hz: Some(440.0),
                 voice_pcm: None,
-                screen_test: true,
+                screen_test: !in_house,
                 emit_video_frames: true,
                 emit_voice_pcm: false,
             },
@@ -2984,6 +3026,7 @@ mod tests {
         let mut host_media_pc: Option<Arc<RTCPeerConnection>> = None;
         let mut host_media_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut screen_sharing_announced = false;
+        let mut house_announced = false;
         let mut guest_audio_rms = 0.0_f64;
         let mut guest_video_frames = 0_u64;
         let mut guest_video_keyframe = false;
@@ -2994,9 +3037,9 @@ mod tests {
         // primeiro descobre o peer id do convidado pelo handshake dele
         while chat_received.is_none()
             || guest_audio_rms <= 0.01
-            || guest_video_frames == 0
+            || (!in_house && guest_video_frames == 0)
             || host_audio_rms <= 0.01
-            || host_video_frames == 0
+            || (!in_house && host_video_frames == 0)
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -3137,10 +3180,12 @@ mod tests {
                                     media_pc.set_local_description(answer).await.unwrap();
                                     host_media_tasks
                                         .push(spawn_audio_sender(audio_track, Some(660.0), None));
-                                    host_media_tasks.push(spawn_screen_test_sender(
-                                        video_track,
-                                        host_media_events_tx.clone(),
-                                    ));
+                                    if !in_house {
+                                        host_media_tasks.push(spawn_screen_test_sender(
+                                            video_track,
+                                            host_media_events_tx.clone(),
+                                        ));
+                                    }
                                     host_media_pc = Some(media_pc);
                                     let signal = embedded_signal(
                                         &host_peer_id,
@@ -3166,6 +3211,11 @@ mod tests {
                     }
                     match kind.as_str() {
                         "PLAYER_UPDATE" => {
+                            let player = &message["payload"]["player"];
+                            if player["currentHouseId"] == "furn-a" {
+                                assert_eq!(player["currentZoneId"], "house-zone-furn-a");
+                                house_announced = true;
+                            }
                             if message["payload"]["player"]["isScreenSharing"] == true {
                                 screen_sharing_announced = true;
                             }
@@ -3195,6 +3245,8 @@ mod tests {
                                     network_message("PLAYER_JOIN", &host_peer_id, serde_json::json!({
                                         "player": { "id": host_peer_id, "name": "Host",
                                             "x": 0, "y": 0,
+                                            "currentHouseId": in_house.then_some("furn-a"),
+                                            "currentZoneId": in_house.then_some("house-zone-furn-a"),
                                             "identityKey": host_identity.public_key_b64(),
                                             "e2eeVersion": 2, "appVersion": "1.1.218" }
                                     }), now_ms()),
@@ -3239,6 +3291,13 @@ mod tests {
                     if let Some(client) = client.as_mut() {
                         while let Ok(event) = client.events().try_recv() {
                             match event {
+                                GuestEvent::VoiceAreas(areas) if in_house => {
+                                    if let Some(area) = areas.iter().find(|a| a.house_id.as_deref() == Some("furn-a") && !a.selected) {
+                                        assert_eq!(area.occupants, ["Host"]);
+                                        assert!(!guest_media_connected);
+                                        client.handle().select_voice_area(area.zone_id.clone(), area.house_id.clone()).unwrap();
+                                    }
+                                }
                                 GuestEvent::MediaConnected { e2ee_media, .. } => {
                                     assert!(!e2ee_media, "sem SFrame, e2eeMedia deve ser false");
                                     guest_media_connected = true;
@@ -3272,12 +3331,28 @@ mod tests {
             }
         }
         assert!(joined, "PLAYER_JOIN não chegou ao host");
-        assert!(
-            screen_sharing_announced,
-            "PLAYER_UPDATE isScreenSharing não chegou"
-        );
         assert!(guest_media_connected, "chamada de mídia não conectou");
-        assert!(guest_video_keyframe, "nenhum keyframe de vídeo recebido");
+        if in_house {
+            assert!(house_announced, "PLAYER_UPDATE da casa não chegou");
+            let client = client.as_mut().unwrap();
+            client.handle().select_voice_area(None, None).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = client.events().recv().await {
+                    if matches!(event, GuestEvent::MediaClosed { .. }) {
+                        return;
+                    }
+                }
+                panic!("sessão fechada antes de sair da casa");
+            })
+            .await
+            .unwrap();
+        } else {
+            assert!(
+                screen_sharing_announced,
+                "PLAYER_UPDATE isScreenSharing não chegou"
+            );
+            assert!(guest_video_keyframe, "nenhum keyframe de vídeo recebido");
+        }
         let chat = chat_received.unwrap();
         assert_eq!(chat["content"], "olá do clean");
         assert_eq!(chat["channelId"], "general");

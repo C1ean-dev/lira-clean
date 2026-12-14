@@ -63,7 +63,7 @@ public final class MainActivity extends Activity {
     private JSONObject compatSnapshot;
     private String renderedCompatMessages, compatDraft = "";
     private TextView compatRoster, compatMedia;
-    private Button compatMicButton;
+    private Button compatMicButton, compatVoiceArea;
     private boolean pendingCompatMic, leavingCompat;
     private LiveScreens liveScreens;
     private boolean loadingFrame;
@@ -772,6 +772,8 @@ public final class MainActivity extends Activity {
         compatRoster.setMaxLines(8);
         compatRoster.setEllipsize(TextUtils.TruncateAt.END);
         participants.addView(compatRoster);
+        compatVoiceArea = button(participants, "Canal de voz", this::chooseCompatVoiceArea);
+        compatVoiceArea.setVisibility(View.GONE);
         compatMedia = label("", 12, false, style.muted);
         compatMedia.setPadding(0, dp(6), 0, 0);
         participants.addView(compatMedia);
@@ -834,6 +836,15 @@ public final class MainActivity extends Activity {
         else if (activeRoom) { status.setText("Conectado à sala Lira"); status.setTextColor(LiraStyle.ONLINE); }
         else { status.setText("Desconectado da sala Lira"); status.setTextColor(style.muted); }
         compatRoster.setText(compatRosterLabel(data, roster, connecting));
+        JSONArray areas = data.optJSONArray("voice_areas");
+        compatVoiceArea.setVisibility(activeRoom && areas != null && areas.length() > 1 ? View.VISIBLE : View.GONE);
+        if (areas != null) for (int i = 0; i < areas.length(); i++) {
+            JSONObject area = areas.optJSONObject(i);
+            if (area != null && area.optBoolean("selected")) {
+                compatVoiceArea.setText("Voz · " + area.optString("name"));
+                compatVoiceArea.setContentDescription(compatVoiceArea.getText());
+            }
+        }
         compatMedia.setText(compatMediaLabel(data, activeRoom, connecting));
         boolean microphone = data.optBoolean("microphone");
         compatMicButton.setText(microphone ? "Silenciar microfone" : "Ativar microfone");
@@ -841,6 +852,26 @@ public final class MainActivity extends Activity {
         compatMicButton.setEnabled(activeRoom);
         if (sendButton != null) sendButton.setEnabled(activeRoom);
         renderCompatMessages(data, activeRoom, connecting);
+    }
+
+    private void chooseCompatVoiceArea() {
+        JSONArray areas = compatSnapshot.optJSONArray("voice_areas");
+        if (areas == null) return;
+        String[] labels = new String[areas.length()];
+        for (int i = 0; i < labels.length; i++) {
+            JSONObject area = areas.optJSONObject(i);
+            StringBuilder label = new StringBuilder(area.optString("name"));
+            JSONArray people = area.optJSONArray("occupants");
+            if (people != null) for (int j = 0; j < people.length(); j++) {
+                label.append(j == 0 ? " · " : ", ").append(people.optString(j));
+            }
+            labels[i] = label.toString();
+        }
+        new AlertDialog.Builder(this).setTitle("Canais de voz").setItems(labels, (dialog, index) -> {
+            JSONObject area = areas.optJSONObject(index);
+            call(object("action", "compat_voice_area", "zone_id", area.opt("zone_id"),
+                    "house_id", area.opt("house_id")), this::renderCompat);
+        }).show();
     }
 
     private String compatRoomLabel(JSONObject data) {

@@ -2,7 +2,7 @@
 //!
 //! Contrato JSON com a UI Java (ações `compat_*` em `MobileCore::request`):
 //! `compat_join`/`compat_leave`/`compat_send`/`compat_snapshot`/
-//! `compat_microphone` devolvem o snapshot descrito em
+//! `compat_voice_area`/`compat_microphone` devolvem o snapshot descrito em
 //! [`CompatSession::snapshot`]. A conexão roda numa task; `compat_join`
 //! retorna na hora com `connecting: true` e a UI acompanha pelo
 //! `compat_snapshot` (erro de conexão aparece em `error`).
@@ -19,7 +19,7 @@ use lira_clean::{
         friends::FriendsStore,
         parse_invite, random_uuid_v4,
         transport::{
-            ChannelInfo, GuestConfig, GuestEvent, GuestHandle, MediaConfig, PlayerInfo,
+            ChannelInfo, GuestConfig, GuestEvent, GuestHandle, MediaConfig, PlayerInfo, VoiceArea,
             VoicePcmSource, connect_guest,
         },
     },
@@ -205,6 +205,7 @@ struct CompatState {
     host_fingerprint: Option<String>,
     name: String,
     roster: Vec<RosterEntry>,
+    voice_areas: Vec<VoiceArea>,
     channels: Vec<ChannelEntry>,
     messages: Vec<MessageEntry>,
     media_peers: Vec<MediaPeerEntry>,
@@ -312,6 +313,7 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
                 })
                 .collect();
         }
+        GuestEvent::VoiceAreas(areas) => state.voice_areas = areas,
         GuestEvent::Channels(channels) => {
             state.channels = channels
                 .into_iter()
@@ -459,6 +461,7 @@ impl CompatSession {
             "host_peer_id": state.host_peer_id,
             "host_fingerprint": state.host_fingerprint,
             "microphone": self.voice.microphone(),
+            "voice_areas": state.voice_areas,
             "roster": state.roster.iter().map(|player| json!({
                 "id": player.id,
                 "name": player.name,
@@ -710,6 +713,20 @@ impl CompatSession {
         Ok(self.snapshot())
     }
 
+    pub fn select_voice_area(
+        &self,
+        zone_id: Option<String>,
+        house_id: Option<String>,
+    ) -> Result<Value> {
+        let handle = lock(&self.handle)
+            .clone()
+            .ok_or("Entre numa sala do Lira primeiro.")?;
+        handle
+            .select_voice_area(zone_id, house_id)
+            .map_err(|error| error.to_string())?;
+        Ok(self.snapshot())
+    }
+
     /// Liga/desliga o microfone real. Vale antes de entrar (o
     /// `PLAYER_JOIN` já declara o `isMuted` certo) e durante a sessão
     /// (republica via `PLAYER_UPDATE`).
@@ -804,11 +821,36 @@ mod tests {
         assert_eq!(snapshot["host_fingerprint"], Value::Null);
         assert_eq!(snapshot["microphone"], false);
         assert_eq!(snapshot["roster"], json!([]));
+        assert_eq!(snapshot["voice_areas"], json!([]));
         assert_eq!(snapshot["channels"], json!([]));
         assert_eq!(snapshot["messages"], json!([]));
         assert_eq!(snapshot["media_peers"], json!([]));
         assert_eq!(snapshot["media_stats"], json!([]));
         assert_eq!(snapshot["error"], Value::Null);
+    }
+
+    #[test]
+    fn voice_selector_exposes_house_and_room_separately_from_chat() {
+        let profile = tempfile::tempdir().unwrap();
+        let session = CompatSession::new(profile.path().to_path_buf());
+        let area = VoiceArea {
+            zone_id: Some("house-zone-furn-a".into()),
+            house_id: Some("furn-a".into()),
+            name: "Casa Azul".into(),
+            selected: true,
+            occupants: vec!["Nara".into()],
+        };
+        apply_event(
+            &mut lock(&session.state),
+            &mut lock(&session.playback),
+            GuestEvent::VoiceAreas(vec![area]),
+        );
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot["voice_areas"][0]["house_id"], "furn-a");
+        assert_eq!(snapshot["voice_areas"][0]["zone_id"], "house-zone-furn-a");
+        assert_eq!(snapshot["voice_areas"][0]["occupants"], json!(["Nara"]));
+        assert_eq!(snapshot["voice_areas"][0]["selected"], true);
+        assert_eq!(snapshot["channels"], json!([]));
     }
 
     #[test]

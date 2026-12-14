@@ -202,6 +202,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|player| player.name.clone()).collect();
                         println!("participantes: {}", names.join(", "));
                     }
+                    GuestEvent::VoiceAreas(areas) => {
+                        println!("VOICE_AREAS {}", serde_json::json!(areas));
+                    }
                     GuestEvent::Channels(channels) => {
                         let names: Vec<String> = channels.iter()
                             .map(|channel| format!("#{} ({})", channel.name, channel.id))

@@ -1337,11 +1337,44 @@ impl App {
         }
     }
 
+    fn compat_voice_selector<'a>(
+        ui: &mut egui::Ui,
+        areas: &'a [lira_clean::lira_compat::transport::VoiceArea],
+    ) -> Option<&'a lira_clean::lira_compat::transport::VoiceArea> {
+        let mut clicked = None;
+        egui::ScrollArea::vertical()
+            .id_salt("lira-voice")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for area in areas {
+                    let label = if area.occupants.is_empty() {
+                        area.name.clone()
+                    } else {
+                        format!("{} · {}", area.name, area.occupants.join(", "))
+                    };
+                    let response = ui.push_id((&area.house_id, &area.zone_id), |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::Button::new(label.clone())
+                                .selected(area.selected)
+                                .truncate(),
+                        )
+                        .on_hover_text(label)
+                    });
+                    if response.inner.clicked() && !area.selected {
+                        clicked = Some(area);
+                    }
+                }
+            });
+        clicked
+    }
+
     fn compat_sidebar(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        let (channels, roster, connecting, error, sas) = {
+        let (channels, areas, roster, connecting, error, sas) = {
             let state = self.compat.state();
             (
                 state.channels.clone(),
+                state.voice_areas.clone(),
                 state.roster.clone(),
                 state.connecting,
                 state.error.clone(),
@@ -1352,6 +1385,16 @@ impl App {
             && let Some(first) = channels.first()
         {
             self.compat_channel = first.id.clone();
+        }
+        if !areas.is_empty() {
+            ui.label(RichText::new("Canais de voz").color(theme.muted).size(11.0));
+            if let Some(area) = Self::compat_voice_selector(ui, &areas) {
+                if self.compat_sharing {
+                    self.stop_share();
+                }
+                self.compat.select_voice_area(area);
+            }
+            theme.rule(ui);
         }
         ui.label(
             RichText::new("Canais de texto")
@@ -4669,6 +4712,40 @@ mod tests {
             assert!(app.source_previews.is_empty());
         }
     }
+    #[test]
+    fn compat_voice_selects_the_house_of_the_displayed_participant() {
+        use lira_clean::lira_compat::transport::VoiceArea;
+        let ctx = egui::Context::default();
+        configure_ui(&ctx);
+        ctx.enable_accesskit();
+        let areas = ["Mika", "Nara"].map(|name| VoiceArea {
+            name: "Casa".into(),
+            zone_id: Some(format!("house-zone-{name}")),
+            house_id: Some(name.into()),
+            selected: false,
+            occupants: vec![name.into()],
+        });
+        let mut selected = None;
+        let mut render = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(area) = App::compat_voice_selector(ui, &areas) {
+                        selected = Some(area);
+                    }
+                },
+            )
+        };
+        let _ = render(vec![]);
+        let output = render(vec![]);
+        let button = accesskit_button(&output, "Casa · Nara").unwrap();
+        let _ = render(vec![accesskit_click(button)]);
+        assert_eq!(selected, Some(&areas[1]));
+    }
+
     #[test]
     fn compat_call_layout_chat_and_fullscreen_follow_user_controls() {
         let data = tempfile::tempdir().unwrap();

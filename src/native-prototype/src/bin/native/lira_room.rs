@@ -27,7 +27,7 @@ use lira_clean::{
         parse_invite, random_uuid_v4,
         transport::{
             ChannelInfo, EncodedVideoFrame, GuestConfig, GuestEvent, GuestHandle, MediaConfig,
-            PlayerInfo, VideoCodec, VoicePcmSource, connect_guest,
+            PlayerInfo, VideoCodec, VoiceArea, VoicePcmSource, connect_guest,
         },
     },
     wire,
@@ -199,6 +199,7 @@ pub struct State {
     pub sas_code: Option<String>,
     pub name: String,
     pub roster: Vec<RosterEntry>,
+    pub voice_areas: Vec<VoiceArea>,
     pub channels: Vec<ChannelEntry>,
     pub messages: Vec<MessageEntry>,
     /// Pares de mídia conectados (peer, tipo) e se a mídia é E2EE
@@ -317,6 +318,7 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                 })
                 .collect();
         }
+        GuestEvent::VoiceAreas(areas) => state.voice_areas = areas,
         GuestEvent::Channels(channels) => {
             state.channels = channels
                 .into_iter()
@@ -697,6 +699,15 @@ impl Session {
             }
         });
         Ok(())
+    }
+
+    pub fn select_voice_area(&self, area: &VoiceArea) {
+        if let Some(handle) = lock(&self.handle).clone()
+            && let Err(error) =
+                handle.select_voice_area(area.zone_id.clone(), area.house_id.clone())
+        {
+            lock(&self.state).error = Some(error.to_string());
+        }
     }
 
     /// Liga/desliga o microfone real (a captura é da UI; aqui só o

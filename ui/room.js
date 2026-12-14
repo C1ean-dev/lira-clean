@@ -1,5 +1,6 @@
 import { createCall } from "./call.js";
 import { createSettings } from "./settings.js";
+import { parseLiraInvite, LiraSpaceClient } from "./lira-bridge.js";
 
 const byId = (id) => document.getElementById(id);
 const call = createCall();
@@ -114,6 +115,159 @@ const home = byId("friends-home");
 const workspace = home.closest(".workspace");
 const friendsStatus = byId("friends-status");
 const personDialog = byId("person-dialog");
+const liraSpaces = new Map();
+let localGroupsCache = [];
+const SAVED_LIRA_SPACES_KEY = "lira-saved-spaces";
+
+function getCombinedGroups(localGroups = []) {
+  const combined = [...localGroups];
+  for (const [code, client] of liraSpaces.entries()) {
+    if (!combined.some((g) => g.code === code)) {
+      combined.push({
+        code,
+        name: client.spaceName || `Espaço ${client.roomCode.slice(0, 8)}`,
+      });
+    }
+  }
+  return combined;
+}
+
+function saveLiraSpaces() {
+  try {
+    const list = [];
+    for (const [code, client] of liraSpaces.entries()) {
+      list.push({ code, invite: client.invite });
+    }
+    localStorage.setItem(SAVED_LIRA_SPACES_KEY, JSON.stringify(list));
+  } catch {}
+}
+
+function joinLiraSpace(invite, spaceGroupCode) {
+  if (liraSpaces.has(spaceGroupCode)) {
+    return liraSpaces.get(spaceGroupCode);
+  }
+  const client = new LiraSpaceClient({
+    invite,
+    nickname: byId("local-name").textContent || "Lira Clean",
+    onSnapshot: () => {
+      if (selectedGroup === spaceGroupCode) {
+        renderLiraSpaceSnapshot(client);
+      }
+    },
+    onChatMessage: (chat) => {
+      if (selectedGroup === spaceGroupCode && client.selectedChannelCode === (chat.channelId || "corredor")) {
+        renderLiraMessages(client);
+      }
+    },
+    onStatus: (statusText) => {
+      if (selectedGroup === spaceGroupCode) {
+        byId("group-status").textContent = statusText;
+      }
+    },
+  });
+
+  liraSpaces.set(spaceGroupCode, client);
+  client.connect();
+  saveLiraSpaces();
+  return client;
+}
+
+function restoreLiraSpaces() {
+  try {
+    const raw = localStorage.getItem(SAVED_LIRA_SPACES_KEY);
+    if (!raw) return;
+    const list = JSON.parse(raw);
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (item?.invite?.room) {
+          const spaceGroupCode = item.code || ("lira:" + item.invite.room.toLowerCase());
+          joinLiraSpace(item.invite, spaceGroupCode);
+        }
+      }
+    }
+  } catch {}
+}
+
+function renderLiraMessages(client) {
+  const channelCode = client.selectedChannelCode;
+  const channelMessages = client.messages.get(channelCode) || [];
+  const mapped = channelMessages.map((msg, index) => ({
+    sequence: index + 1,
+    author: {
+      id: msg.senderId,
+      name: msg.senderName || "Participante",
+    },
+    text: msg.text,
+    mine: msg.senderId === client.peerId,
+  }));
+  renderMessages(mapped);
+}
+
+function renderLiraSpaceSnapshot(client) {
+  if (friendsOpen) return;
+  if (selectedChannel !== client.selectedChannelCode) {
+    showConversation(client.spaceGroupCode, client.selectedChannelCode);
+  }
+  setChannelLabels(client.selectedChannelCode);
+  online = true;
+  setNodeState("online", client.connected ? "Conectado ao espaço Lira" : (client.statusText || "Conectando ao espaço Lira…"));
+  renderedGroup = client.spaceGroupCode;
+  renderedChannel = client.selectedChannelCode;
+  call.setGroup(client.spaceGroupCode, client.peerId || localId, true, client.selectedChannelCode);
+
+  renderGroups(getCombinedGroups(localGroupsCache));
+  renderChannels(client.channels);
+
+  const callMembers = [];
+  if (client.isCallActive) {
+    callMembers.push({
+      id: client.peerId,
+      name: client.nickname,
+      channel: client.selectedChannelCode,
+    });
+    for (const [peerId] of client.mediaCalls) {
+      const p = client.remotePlayers.get(peerId);
+      callMembers.push({
+        id: peerId,
+        name: p?.name || peerId,
+        channel: client.selectedChannelCode,
+      });
+    }
+  }
+  renderCallRoster(callMembers);
+
+  byId("active-group-name").textContent = client.spaceName;
+  byId("room-code").textContent = client.roomCode;
+  byId("group-status").textContent = client.statusText;
+  setGroupControls();
+  createChannel.disabled = true;
+
+  const localMember = {
+    id: client.peerId || "local",
+    name: client.nickname,
+  };
+  const peerMembers = [];
+  for (const [id, player] of client.remotePlayers) {
+    const ch = client.channelFor(player);
+    const zoneName = ch ? ch.name : "Sala privada";
+    peerMembers.push({
+      id,
+      name: `${player.name || "Participante"} [${zoneName}]`,
+    });
+  }
+  renderMembers(localMember, peerMembers);
+
+  renderAddresses([
+    `Espaço: ${client.roomCode}`,
+    `Sinalização: ${client.signalingHost}`,
+    `Canal ativo: #${client.selectedChannelCode}`,
+  ], false);
+
+  byId("empty-title").textContent = "Ainda sem mensagens";
+  byId("empty-copy").textContent = "Envie uma mensagem para as pessoas nesta sala do espaço.";
+  renderLiraMessages(client);
+  syncComposer();
+}
 const settings = createSettings(
   (profile) => post("/api/profile", profile, "Não foi possível salvar o perfil."),
   applyProfile,
@@ -197,6 +351,7 @@ function resetChat(key) {
 }
 
 function showFriends(peer) {
+  call.setLiraClient(null);
   saveDraft();
   currentRefresh = undefined;
   friendsOpen = true;
@@ -475,7 +630,8 @@ function showConversation(group, channel) {
   byId("empty-title").textContent = "Carregando conversa";
   byId("empty-copy").textContent = "";
   setChannelLabels(channel);
-  call.setGroup(group, groupChanged ? undefined : localId, false, channel);
+  const currentPeerId = liraSpaces.get(group)?.peerId || localId;
+  call.setGroup(group, groupChanged ? undefined : currentPeerId, false, channel);
   if (groupChanged) {
     byId("active-group-name").textContent = "Abrindo grupo…";
     byId("room-code").textContent = "—";
@@ -496,10 +652,16 @@ function showConversation(group, channel) {
 }
 
 function setChannelLabels(channel) {
-  byId("active-channel-name").textContent = channel;
-  byId("draft-label").textContent = "Mensagem para " + channel;
-  draft.placeholder = "Mensagem em #" + channel;
-  byId("chat-log").setAttribute("aria-label", "Mensagens em " + channel);
+  let displayName = channel;
+  const client = liraSpaces.get(selectedGroup);
+  if (client) {
+    const ch = client.channels.find((c) => c.code === channel);
+    if (ch?.name) displayName = ch.name;
+  }
+  byId("active-channel-name").textContent = displayName;
+  byId("draft-label").textContent = "Mensagem para " + displayName;
+  draft.placeholder = "Mensagem em #" + displayName;
+  byId("chat-log").setAttribute("aria-label", "Mensagens em " + displayName);
 }
 
 function renderChannels(channels) {
@@ -509,19 +671,28 @@ function renderChannels(channels) {
     previousChannels = key;
     previousCallRoster = undefined;
     const focused = document.activeElement?.dataset.channel;
-    const ordered = ["geral", ...channels.filter((code) => code !== "geral")];
-    list.replaceChildren(...ordered.map((code) => {
+    const normalized = channels.map((c) => (typeof c === "string" ? { code: c, name: c } : c));
+    const ordered = [
+      ...normalized.filter((c) => c.code === "geral" || c.code === "corredor"),
+      ...normalized.filter((c) => c.code !== "geral" && c.code !== "corredor"),
+    ];
+    list.replaceChildren(...ordered.map(({ code, name }) => {
       const item = element("li");
       const link = element("a", "channel");
       link.href = "#chat";
       link.dataset.channel = code;
       const marker = element("span", "", "#");
       marker.setAttribute("aria-hidden", "true");
-      link.append(marker, document.createTextNode(code));
+      link.append(marker, document.createTextNode(name || code));
       link.addEventListener("click", (event) => {
         event.preventDefault();
         if (selectedChannel !== code) {
-          showConversation(selectedGroup, code);
+          const client = liraSpaces.get(selectedGroup);
+          if (client) {
+            client.setChannel(code);
+          } else {
+            showConversation(selectedGroup, code);
+          }
           void refresh();
         }
         if (panelToggle.offsetWidth) {
@@ -604,6 +775,10 @@ channelForm.addEventListener("submit", async (event) => {
 
 async function selectGroup(code) {
   if (!friendsOpen && code === selectedGroup) return;
+  const isLira = liraSpaces.has(code);
+  const client = isLira ? liraSpaces.get(code) : null;
+  call.setLiraClient(client);
+
   const returning = friendsOpen;
   const previousGroup = selectedGroup;
   const previousChannel = selectedChannel;
@@ -623,7 +798,8 @@ async function selectGroup(code) {
     byId("conversation-marker").textContent = "#";
     byId("friend-bio").hidden = true;
   }
-  showConversation(code, returning && previousGroup === code ? previousChannel : "geral");
+  const defaultChannel = isLira ? (client.selectedChannelCode || "corredor") : "geral";
+  showConversation(code, returning && previousGroup === code ? previousChannel : defaultChannel);
   await refresh();
 }
 
@@ -677,7 +853,31 @@ async function post(url, body, fallback) {
 byId("group-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (savingGroup) return;
-  const code = groupCode.value;
+  const rawInput = groupCode.value.trim();
+  const invite = parseLiraInvite(rawInput);
+  if (invite) {
+    groupError.textContent = "";
+    savingGroup = true;
+    saveGroup.disabled = true;
+    byId("cancel-group").disabled = true;
+    try {
+      const spaceGroupCode = "lira:" + invite.room.toLowerCase();
+      joinLiraSpace(invite, spaceGroupCode);
+      groupDialog.close();
+      await selectGroup(spaceGroupCode);
+      byId("groups").querySelector(`[data-group="${spaceGroupCode}"]`)?.focus();
+      return;
+    } catch (error) {
+      groupError.textContent = error.message || "Não foi possível entrar no espaço Lira.";
+      return;
+    } finally {
+      savingGroup = false;
+      saveGroup.disabled = false;
+      byId("cancel-group").disabled = false;
+    }
+  }
+
+  const code = rawInput;
   const body = { code, name: creatingGroup ? groupName.value : null };
   groupError.textContent = "";
   savingGroup = true;
@@ -702,16 +902,19 @@ byId("group-form").addEventListener("submit", async (event) => {
 byId("copy-group").addEventListener("click", async () => {
   const code = renderedGroup;
   if (!code) return;
+  const isLira = liraSpaces.has(code);
+  const client = isLira ? liraSpaces.get(code) : null;
+  const copyText = client?.invite?.rawInvite || code;
   let status;
   try {
-    await navigator.clipboard.writeText(code);
-    status = "Código copiado.";
+    await navigator.clipboard.writeText(copyText);
+    status = isLira ? "Link copiado." : "Código copiado.";
   } catch {
-    status = "Selecione e copie o código em Código público.";
+    status = isLira ? "Selecione e copie o link acima." : "Selecione e copie o código em Código público.";
   }
   if (renderedGroup !== code) return;
   byId("group-status").textContent = status;
-  if (status === "Código copiado.") byId("copy-group").textContent = "Código copiado";
+  if (status.includes("copiado")) byId("copy-group").textContent = "Copiado";
 });
 
 function renderSnapshot(snapshot) {
@@ -723,7 +926,8 @@ function renderSnapshot(snapshot) {
   renderedGroup = snapshot.room;
   renderedChannel = snapshot.channel;
   call.setGroup(snapshot.room, snapshot.local.id, true, snapshot.channel);
-  renderGroups(snapshot.groups);
+  localGroupsCache = snapshot.groups;
+  renderGroups(getCombinedGroups(snapshot.groups));
   renderChannels(snapshot.channels);
   renderCallRoster(snapshot.call_members);
   byId("active-group-name").textContent = snapshot.groups.find(({ code }) => code === snapshot.room).name;
@@ -780,11 +984,27 @@ function refresh() {
       if (inFriends) {
         const view = await get(socialUrl);
         if (currentRefresh === request) renderSocial(view, true);
+      } else if (liraSpaces.has(code)) {
+        const client = liraSpaces.get(code);
+        const [localSnapshot, view] = await Promise.all([
+          get("/api/room").catch(() => null),
+          get(socialUrl).catch(() => undefined),
+        ]);
+        if (currentRefresh === request) {
+          if (localSnapshot) {
+            localGroupsCache = localSnapshot.groups;
+            localId = localSnapshot.local.id;
+            setProfileName(localSnapshot.local.name);
+          }
+          renderLiraSpaceSnapshot(client);
+          if (view) renderSocial(view, false);
+        }
       } else {
         const query = new URLSearchParams({ channel });
         if (code) query.set("group", code);
         const [snapshot, view] = await Promise.all([get("/api/room?" + query), get(socialUrl).catch(() => undefined)]);
         if (currentRefresh === request) {
+          localGroupsCache = snapshot.groups;
           renderSnapshot(snapshot);
           if (view) renderSocial(view, false);
         }
@@ -846,6 +1066,9 @@ byId("composer").addEventListener("submit", async (event) => {
       }
       await post("/api/social", { action: "message", peer, text, id: entry.id }, "A mensagem não foi enviada.");
       privateMessageIds.delete(peer);
+    } else if (liraSpaces.has(group)) {
+      const client = liraSpaces.get(group);
+      client.sendMessage(text);
     } else await post("/api/messages", { group, channel, text }, "A mensagem não foi enviada.");
     drafts.delete(key);
     if (conversationKey() === key) {
@@ -868,4 +1091,5 @@ byId("composer").addEventListener("submit", async (event) => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void refresh();
 });
+restoreLiraSpaces();
 void poll();

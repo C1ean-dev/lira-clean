@@ -410,6 +410,7 @@ pub fn call_eligible(
 ) -> bool {
     if let (Some(local_zone), Some(remote_zone)) = (&local.zone_id, &remote.zone_id)
         && local_zone == remote_zone
+        && local.house_id == remote.house_id
     {
         return true;
     }

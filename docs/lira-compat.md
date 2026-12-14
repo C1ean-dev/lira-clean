@@ -64,12 +64,26 @@ só em variáveis de ambiente do servidor, que devolve credenciais efêmeras.
 Entrar numa sala do Lira normal por convite, provar/conferir identidade
 (hostKeyFp + SAS), aparecer no roster, listar canais, receber e enviar
 chat de grupo cifrado de ponta a ponta (Sender Keys), heartbeat e saída
-limpa. Mensagens de mapa/assets são ignoradas com segurança (nada é
-executado/renderizado), o que mantém memória e CPU baixos.
+limpa. Do mapa sincronizado pelo host, o cliente nativo guarda apenas
+os identificadores e nomes das áreas de voz. Não renderiza mapa nem assets.
+
+### Entrar numa chamada em uma casa
+
+No Windows, selecione a casa em **Canais de voz**. No Android, toque em
+**Voz** e escolha a casa. Os nomes dos ocupantes aparecem junto ao local.
+Se a pessoa estiver num cômodo, escolha **Casa · Cômodo**. Para voltar,
+selecione **Corredor Geral**. A escolha da voz é independente do chat.
+Na interface web, escolha a casa na lista de canais e use **Entrar na chamada**.
+
+O Lira identifica a casa por `currentHouseId` e sua área principal por
+`currentZoneId = house-zone-<id>`. Um cômodo usa o próprio ID de zona.
+Se o mapa ultrapassar o limite do canal JSON, o cliente nativo usa a
+presença para mostrar as casas ocupadas pelo ID, junto aos nomes das
+pessoas. Nesse caso, uma casa vazia pode não aparecer até alguém entrar.
 
 Voz/tela mesh: aceita e inicia chamadas PeerJS `media` com participantes
-elegíveis (mesma zona ou corredor a ≤10 tiles; o convidado sem mapa fica
-no spawn/corredor), negociação OFFER/ANSWER/CANDIDATE embutida no data
+elegíveis (mesma casa e zona ou corredor a ≤10 tiles), negociação
+OFFER/ANSWER/CANDIDATE embutida no data
 channel do host (`__liraSignal`, com hello de registro do link; o host
 encaminha entre convidados) e/ou pelo PeerServer, glare pela comparação
 de ids do Lira e chamada auxiliar `live-voice` aceita. Voz Opus 48 kHz
@@ -147,6 +161,7 @@ Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
 ```sh
 cargo test --lib lira_compat
 cargo test --lib --features lira-compat-transport lira_compat
+cargo test --lib --features lira-compat-transport guest_joins_occupied_house -- --ignored
 ```
 
 Os testes do núcleo usam vetores cruzados gerados com Node WebCrypto

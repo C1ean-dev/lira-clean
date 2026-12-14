@@ -36,6 +36,7 @@ export function createCall() {
   let notice = "";
   let audioSettings = audioDefaults;
   let friendCalling = false;
+  let liraClient;
 
   function render() {
     enter.hidden = Boolean(active);
@@ -85,7 +86,14 @@ export function createCall() {
         setTimeout(() => call.audio.close(), 230);
       } else call.audio.close();
       call.preview?.remove();
-      void request(call, "leave", {}, true).catch(() => {});
+      if (liraClient) {
+        try {
+          liraClient.setScreenStream(null);
+          liraClient.endCall();
+        } catch {}
+      } else {
+        void request(call, "leave", {}, true).catch(() => {});
+      }
     }
     render();
   }
@@ -150,12 +158,81 @@ export function createCall() {
   async function join() {
     if (enter.disabled || active) return;
     const call = {
-      group: currentGroup, id: localId, session: crypto.randomUUID().replaceAll("-", ""),
+      group: currentGroup, id: liraClient?.peerId || localId, session: crypto.randomUUID().replaceAll("-", ""),
       audio: new CallAudio(audioSettings), peers: new Map(), after: 0, errors: 0, abort: new AbortController(),
     };
     active = call;
     notice = "";
     void openMic(call);
+    if (liraClient) {
+      call.joined = true;
+      call.audio.tone(true);
+      render();
+      const sendTrack = () => (call.voice ? new MediaStream([call.voice]) : call.raw);
+      liraClient.startCall(
+        sendTrack(),
+        (peerId, remoteStream, track) => {
+          if (active !== call) return;
+          let peer = call.peers.get(peerId);
+          if (!peer) {
+            peer = { id: peerId, name: liraClient.remotePlayers.get(peerId)?.name || peerId, state: "connected", pending: [] };
+            call.peers.set(peerId, peer);
+          }
+          peer.state = "connected";
+          if (!peer.audio) {
+            peer.audio = document.createElement("audio");
+            peer.audio.autoplay = true;
+            peer.audio.srcObject = new MediaStream([call.audio.attach(peer.audio, track)]);
+            byId("call-media").append(peer.audio);
+            tryAudio(call, peer);
+          }
+          render();
+        },
+        (peerId) => {
+          if (active !== call) return;
+          const peer = call.peers.get(peerId);
+          if (peer) {
+            call.audio.detach(peer.audio);
+            peer.audio?.remove();
+            peer.tile?.remove();
+            call.peers.delete(peerId);
+            render();
+          }
+        },
+        (peerId, remoteStream, videoTrack) => {
+          if (active !== call) return;
+          let peer = call.peers.get(peerId);
+          if (!peer) {
+            peer = { id: peerId, name: liraClient.remotePlayers.get(peerId)?.name || peerId, state: "connected", pending: [] };
+            call.peers.set(peerId, peer);
+          }
+          peer.videoTrack = videoTrack;
+          peer.sharing = true;
+          if (!peer.tile) {
+            peer.tile = showVideo("Tela de " + peer.name, remoteStream || new MediaStream([videoTrack]));
+          } else {
+            const vid = peer.tile.querySelector("video");
+            if (vid) vid.srcObject = remoteStream || new MediaStream([videoTrack]);
+          }
+          render();
+        },
+        (peerId) => {
+          if (active !== call) return;
+          const peer = call.peers.get(peerId);
+          if (peer) {
+            peer.sharing = false;
+            peer.videoTrack = undefined;
+            peer.tile?.remove();
+            peer.tile = undefined;
+            render();
+          }
+        }
+      );
+      if (call.display) {
+        liraClient.setScreenStream(call.display);
+      }
+      return;
+    }
     try {
       const view = await request(call, "join", { channel: currentChannel });
       if (active !== call) {
@@ -172,8 +249,22 @@ export function createCall() {
   }
 
   function updateTracks(call) {
+    if (liraClient && active === call) {
+      const stream = call.voice ? new MediaStream([call.voice]) : call.raw;
+      if (stream) {
+        liraClient.localStream = stream;
+        liraClient.checkZoneCalls();
+      }
+      if (call.display) {
+        liraClient.setScreenStream(call.display);
+      } else {
+        liraClient.setScreenStream(null);
+      }
+      render();
+      return;
+    }
     for (const peer of call.peers.values()) {
-      void peer.rtc.updateTracks().catch(() => {
+      void peer.rtc?.updateTracks().catch(() => {
         if (active !== call) return;
         notice = "Não foi possível atualizar a mídia de um participante.";
         render();
@@ -208,6 +299,9 @@ export function createCall() {
     call.display = undefined;
     call.preview?.remove();
     call.preview = undefined;
+    if (liraClient && active === call) {
+      liraClient.setScreenStream(null);
+    }
     updateTracks(call);
   }
 
@@ -312,7 +406,7 @@ export function createCall() {
   function removePeer(call, peer) {
     call.audio.detach(peer.audio);
     call.audio.detach(peer.tile?.querySelector("video"));
-    peer.rtc.close();
+    peer.rtc?.close?.();
     peer.audio?.remove();
     peer.tile?.remove();
   }
@@ -433,6 +527,7 @@ export function createCall() {
     call.muted = !call.muted;
     for (const track of call.raw.getAudioTracks()) track.enabled = !call.muted;
     if (call.voice) call.voice.enabled = !call.muted;
+    if (liraClient) liraClient.updateMicrophone(!call.muted);
     render();
   });
   window.addEventListener("pagehide", () => stopCall());
@@ -442,13 +537,18 @@ export function createCall() {
       audioSettings = { ...audioDefaults, ...settings };
       active?.audio.setSettings(audioSettings);
     },
+    setLiraClient(client) {
+      if (liraClient !== client && active) stopCall();
+      liraClient = client;
+    },
     setGroup(group, id, connected, channel, incoming = false) {
-      if (active && (active.group !== group || (id && active.id !== id))) stopCall();
+      const targetId = liraClient?.peerId || id;
+      if (active && (active.group !== group || (targetId && active.id !== targetId))) stopCall();
       if (currentGroup !== group) notice = "";
       currentGroup = group;
       friendCalling = incoming;
       currentChannel = channel;
-      localId = id;
+      localId = targetId;
       online = connected;
       render();
     },

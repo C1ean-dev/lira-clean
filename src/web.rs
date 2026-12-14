@@ -15,7 +15,7 @@ use crate::{
     social, wire,
 };
 
-const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const CSP: &str = "default-src 'self'; connect-src 'self' https://lira-signaling.onrender.com wss://lira-signaling.onrender.com https://*.peerjs.com wss://*.peerjs.com ws: wss:; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 #[derive(Clone)]
 struct LocalOrigin {
@@ -86,6 +86,15 @@ pub fn router(handle: Handle, host: String, desktop_token: Option<String>) -> Ro
                 asset(
                     "text/javascript; charset=utf-8",
                     include_bytes!("../ui/audio.js"),
+                )
+            }),
+        )
+        .route(
+            "/lira-bridge.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../ui/lira-bridge.js"),
                 )
             }),
         )
@@ -166,6 +175,14 @@ async fn artwork(axum::extract::Path(file): axum::extract::Path<String>) -> Resp
         "lira.svg" => asset("image/svg+xml", include_bytes!("../ui/assets/lira.svg")),
         "pixelify.ttf" => asset("font/ttf", include_bytes!("../ui/assets/pixelify.ttf")),
         "martian.ttf" => asset("font/ttf", include_bytes!("../ui/assets/martian.ttf")),
+        "peerjs.min.js" => asset(
+            "text/javascript; charset=utf-8",
+            include_bytes!("../ui/assets/peerjs.min.js"),
+        ),
+        "peerjs-LICENSE.txt" => asset(
+            "text/plain; charset=utf-8",
+            include_bytes!("../ui/assets/peerjs-LICENSE.txt"),
+        ),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
