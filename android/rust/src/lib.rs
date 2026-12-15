@@ -21,6 +21,7 @@ use tokio::{runtime::Runtime, sync::oneshot};
 mod compat;
 #[cfg(target_os = "android")]
 mod jni_bridge;
+mod social;
 mod updates;
 
 type Result<T> = std::result::Result<T, String>;
@@ -57,6 +58,8 @@ pub struct MobileCore {
     /// Sessão convidada do Lira normal (compat); antes do runtime
     /// para o `Drop` fechar o cliente antes de o runtime cair.
     compat: compat::CompatSession,
+    /// Salas do Hub, amigos e conta do Lira normal.
+    social: social::SocialSession,
     /// Nome do perfil em cache (nome padrão do compat).
     profile_name: Arc<Mutex<Option<String>>>,
     runtime: Runtime,
@@ -70,6 +73,7 @@ impl Drop for MobileCore {
     fn drop(&mut self) {
         // Stop do JNI = drop do core: fecha a sessão compat limpo.
         self.compat.shutdown();
+        self.social.shutdown();
     }
 }
 
@@ -81,6 +85,7 @@ struct ActiveCall {
 }
 
 #[derive(Deserialize)]
+#[allow(clippy::enum_variant_names)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Snapshot {
@@ -172,6 +177,69 @@ enum Request {
     CompatMicrophone {
         enabled: bool,
     },
+    CompatVolume {
+        peer_id: String,
+        percent: u16,
+    },
+    CompatLiveVolume {
+        percent: u16,
+    },
+    CompatTeleport {
+        peer_id: String,
+    },
+    CallVolume {
+        peer: String,
+        percent: u16,
+    },
+    CallLiveVolume {
+        peer: String,
+        percent: u16,
+    },
+    SaveBio {
+        bio: String,
+    },
+    SocialSnapshot {
+        #[serde(default)]
+        hub: bool,
+        #[serde(default)]
+        thread: Option<String>,
+    },
+    SocialJoinRoom {
+        code: String,
+    },
+    SocialAddFriend {
+        user_id: String,
+        #[serde(default)]
+        name: String,
+    },
+    SocialRespondRequest {
+        request_id: String,
+        accept: bool,
+    },
+    SocialRemoveFriend {
+        user_id: String,
+    },
+    SocialSendDm {
+        user_id: String,
+        text: String,
+    },
+    SocialMarkRead {
+        user_id: String,
+    },
+    SocialJoinFriend {
+        user_id: String,
+    },
+    AccountSubmit {
+        mode: String,
+        #[serde(default)]
+        email: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        token: String,
+    },
+    AccountLogout,
+    AccountSync,
 }
 
 impl Request {
@@ -185,7 +253,21 @@ impl Request {
             | Request::CompatSend { .. }
             | Request::CompatSnapshot
             | Request::CompatVoiceArea { .. }
-            | Request::CompatMicrophone { .. } => true,
+            | Request::CompatMicrophone { .. }
+            | Request::CompatVolume { .. }
+            | Request::CompatLiveVolume { .. }
+            | Request::CompatTeleport { .. }
+            | Request::SocialSnapshot { .. }
+            | Request::SocialJoinRoom { .. }
+            | Request::SocialAddFriend { .. }
+            | Request::SocialRespondRequest { .. }
+            | Request::SocialRemoveFriend { .. }
+            | Request::SocialSendDm { .. }
+            | Request::SocialMarkRead { .. }
+            | Request::SocialJoinFriend { .. }
+            | Request::AccountSubmit { .. }
+            | Request::AccountLogout
+            | Request::AccountSync => true,
             Request::Join { invite } => compat::is_lira_invite(invite),
             _ => false,
         }
@@ -356,6 +438,7 @@ impl MobileCore {
             output_muted,
             mixer,
             compat: compat::CompatSession::new(path.to_path_buf()),
+            social: social::SocialSession::new(path.to_path_buf()),
             profile_name: Arc::new(Mutex::new(None)),
             runtime,
             handle,
@@ -427,6 +510,8 @@ impl MobileCore {
                     "waiting_keyframe": incoming.waiting_for_keyframe(),
                     "fps": fps,
                     "kbps": bytes * 8 / 1000,
+                    "volume": (incoming.voice_gain() * 100.0).round() as u16,
+                    "live_volume": (incoming.live_gain() * 100.0).round() as u16,
                 }))
             })
             .collect();
@@ -552,6 +637,56 @@ impl MobileCore {
         }
     }
 
+    /// Poll do social com o contexto atual: nome do perfil, sala
+    /// compat (presença/room-entry), DMs diretas da sala e nome
+    /// restaurado da conta aplicado ao perfil.
+    async fn social_poll(&self, start_link: bool) -> String {
+        let name = self
+            .compat_name(None)
+            .await
+            .unwrap_or_else(|_| "Visitante".to_string());
+        let (direct, receipts) = self.compat.take_direct();
+        self.social.poll(
+            self.runtime.handle(),
+            &name,
+            self.compat.room_context(),
+            self.compat.room_user_ids(),
+            direct,
+            receipts,
+            start_link,
+        );
+        let (dms, receipts) = self.social.take_room_outbound();
+        for (peer_id, message) in dms {
+            self.compat
+                .send_direct(self.runtime.handle(), &peer_id, message, false);
+        }
+        for (peer_id, receipt) in receipts {
+            self.compat
+                .send_direct(self.runtime.handle(), &peer_id, receipt, true);
+        }
+        if let Some(restored) = self.social.take_profile_name()
+            && let Ok(name) = wire::nickname(&restored)
+        {
+            if let Ok(mut profile) = self
+                .ask(|reply| Command::SocialView(None, reply))
+                .await
+                .map(|view| view.profile)
+            {
+                profile.card.name = name.clone();
+                if self
+                    .ask(|reply| Command::SaveProfile(profile, reply))
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                    && let Ok(mut cached) = self.profile_name.lock()
+                {
+                    *cached = Some(name.clone());
+                }
+            }
+            return name;
+        }
+        name
+    }
+
     async fn execute(&self, request: Request) -> Result<Value> {
         match request {
             Request::Snapshot { group, channel } => serde_json::to_value(
@@ -572,7 +707,12 @@ impl MobileCore {
                 // Clean v1/v2/v3 e código puro seguem o fluxo antigo.
                 if compat::is_lira_invite(&invite) {
                     let name = self.compat_name(None).await?;
-                    let mut snapshot = self.compat.join(&self.runtime, &invite, &name)?;
+                    let mut snapshot = self.compat.join(
+                        &self.runtime,
+                        &invite,
+                        &name,
+                        Some(self.social.user_id()),
+                    )?;
                     if let Some(object) = snapshot.as_object_mut() {
                         object.insert("compat".to_string(), json!(true));
                     }
@@ -812,17 +952,141 @@ impl MobileCore {
             Request::MarkUpdateInstalled { uri } => self.updater.mark_test_installed(uri),
             Request::CompatJoin { invite, name } => {
                 let name = self.compat_name(name).await?;
-                self.compat.join(&self.runtime, &invite, &name)
+                self.compat
+                    .join(&self.runtime, &invite, &name, Some(self.social.user_id()))
             }
             Request::CompatLeave => Ok(self.compat.leave().await),
             Request::CompatSend { text, channel } => {
                 self.compat.send(&self.runtime, &text, channel.as_deref())
             }
-            Request::CompatSnapshot => Ok(self.compat.snapshot()),
+            Request::CompatSnapshot => {
+                let in_room = self.compat.room_context().is_some();
+                self.social_poll(in_room).await;
+                Ok(self.compat.snapshot())
+            }
             Request::CompatVoiceArea { zone_id, house_id } => {
                 self.compat.select_voice_area(zone_id, house_id)
             }
             Request::CompatMicrophone { enabled } => Ok(self.compat.set_microphone(enabled).await),
+            Request::CompatVolume { peer_id, percent } => {
+                Ok(self.compat.set_peer_volume(&peer_id, percent))
+            }
+            Request::CompatLiveVolume { percent } => Ok(self.compat.set_live_volume(percent)),
+            Request::CompatTeleport { peer_id } => self.compat.teleport(&peer_id),
+            Request::CallVolume { peer, percent } => {
+                self.media.set_peer_volume(&peer, percent);
+                Ok(self.call_state())
+            }
+            Request::CallLiveVolume { peer, percent } => {
+                self.media.set_live_volume(&peer, percent);
+                Ok(self.call_state())
+            }
+            Request::SaveBio { bio } => {
+                let mut profile = self
+                    .ask(|reply| Command::SocialView(None, reply))
+                    .await?
+                    .profile;
+                profile.card.bio = bio;
+                self.ask(|reply| Command::SaveProfile(profile, reply))
+                    .await?
+                    .map_err(room_error)?;
+                Ok(Value::Null)
+            }
+            Request::SocialSnapshot { hub, thread } => {
+                self.social_poll(true).await;
+                self.social.set_hub_open(hub);
+                Ok(self.social.snapshot(thread.as_deref()))
+            }
+            Request::SocialJoinRoom { code } => {
+                let name = self.social_poll(true).await;
+                let invite = self.social.room_invite(&code)?;
+                let mut snapshot = self.compat.join_parsed(
+                    &self.runtime,
+                    invite,
+                    &name,
+                    Some(self.social.user_id()),
+                )?;
+                if let Some(object) = snapshot.as_object_mut() {
+                    object.insert("compat".to_string(), json!(true));
+                }
+                Ok(snapshot)
+            }
+            Request::SocialAddFriend { user_id, name } => {
+                let my_name = self.social_poll(true).await;
+                self.social
+                    .add_friend(self.runtime.handle(), &user_id, &name, &my_name)?;
+                Ok(self.social.snapshot(None))
+            }
+            Request::SocialRespondRequest { request_id, accept } => {
+                let my_name = self.social_poll(true).await;
+                self.social.respond_request(
+                    self.runtime.handle(),
+                    &request_id,
+                    accept,
+                    &my_name,
+                )?;
+                Ok(self.social.snapshot(None))
+            }
+            Request::SocialRemoveFriend { user_id } => {
+                self.social_poll(true).await;
+                self.social.remove_friend(&user_id);
+                Ok(self.social.snapshot(None))
+            }
+            Request::SocialSendDm { user_id, text } => {
+                let my_name = self.social_poll(true).await;
+                self.social
+                    .send_dm(self.runtime.handle(), &user_id, &text, &my_name)?;
+                Ok(self.social.snapshot(Some(&user_id)))
+            }
+            Request::SocialMarkRead { user_id } => {
+                self.social_poll(true).await;
+                self.social.mark_read(self.runtime.handle(), &user_id);
+                Ok(self.social.snapshot(Some(&user_id)))
+            }
+            Request::SocialJoinFriend { user_id } => {
+                let name = self.social_poll(true).await;
+                match self
+                    .social
+                    .join_friend_room(self.runtime.handle(), &user_id)?
+                {
+                    Some(invite) => {
+                        let mut snapshot = self.compat.join_parsed(
+                            &self.runtime,
+                            invite,
+                            &name,
+                            Some(self.social.user_id()),
+                        )?;
+                        if let Some(object) = snapshot.as_object_mut() {
+                            object.insert("compat".to_string(), json!(true));
+                        }
+                        Ok(snapshot)
+                    }
+                    None => Ok(self.social.snapshot(None)),
+                }
+            }
+            Request::AccountSubmit {
+                mode,
+                email,
+                password,
+                token,
+            } => {
+                self.social_poll(true).await;
+                let mode = social::AccountMode::parse(&mode).ok_or("Modo de conta inválido.")?;
+                self.social
+                    .account_submit(mode, &email, &password, &token)?;
+                Ok(self.social.snapshot(None))
+            }
+            Request::AccountLogout => {
+                self.social_poll(true).await;
+                self.social.account_logout();
+                Ok(self.social.snapshot(None))
+            }
+            Request::AccountSync => {
+                self.social_poll(true).await;
+                self.social.account_sync_now();
+                self.social_poll(true).await;
+                Ok(self.social.snapshot(None))
+            }
         }
     }
 }
@@ -1181,5 +1445,89 @@ mod tests {
         assert_eq!(preserved["data"]["ready_path"], ready_path);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn social_actions_snapshot_friends_account_and_volume() {
+        let profile = tempfile::tempdir().unwrap();
+        let core = MobileCore::start(
+            profile.path(),
+            TestNetwork {
+                loopback: true,
+                catalog: Some("http://127.0.0.1:1/catalog".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            core.request(r#"{"action":"save_name","name":"Mika Android"}"#)["ok"],
+            true
+        );
+        let snapshot = core.request(r#"{"action":"social_snapshot","hub":false}"#);
+        assert_eq!(snapshot["ok"], true, "{snapshot}");
+        assert!(
+            snapshot["data"]["user_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("u-"))
+        );
+        assert_eq!(
+            snapshot["data"]["hub"]["badges"].as_array().unwrap().len(),
+            3
+        );
+        assert_eq!(snapshot["data"]["account"]["signed_in"], false);
+
+        // Pedido de amizade por código + DM ficam no snapshot/thread.
+        let added = core.request(
+            r#"{"action":"social_add_friend","user_id":"u-abcdefghijklmnopqrst","name":"Nara"}"#,
+        );
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["data"]["requests_out"].as_array().unwrap().len(), 1);
+        let sent = core.request(
+            r#"{"action":"social_send_dm","user_id":"u-abcdefghijklmnopqrst","text":"oi Nara"}"#,
+        );
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sent["data"]["thread"]["messages"][0]["content"], "oi Nara");
+        assert_eq!(
+            core.request(r#"{"action":"social_add_friend","user_id":"invalido"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"social_join_room","code":"NAOEXISTE"}"#)["ok"],
+            false
+        );
+
+        // Conta: modo inválido e e-mail inválido não sobem rede.
+        assert_eq!(
+            core.request(r#"{"action":"account_submit","mode":"outro"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(
+                r#"{"action":"account_submit","mode":"sign_in","email":"sem-arroba","password":"x"}"#
+            )["ok"],
+            false
+        );
+
+        // Volume por usuário/live aparece no snapshot compat.
+        let volume = core.request(r#"{"action":"compat_volume","peer_id":"peer-a","percent":150}"#);
+        assert_eq!(volume["ok"], true, "{volume}");
+        let live = core.request(r#"{"action":"compat_live_volume","percent":40}"#);
+        assert_eq!(live["data"]["live_volume"], 40);
+        assert_eq!(live["data"]["sas_code"], Value::Null);
+        assert_eq!(
+            core.request(r#"{"action":"compat_teleport","peer_id":"peer-a"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"call_volume","peer":"peer-a","percent":50}"#)["ok"],
+            true
+        );
+        assert_eq!(
+            core.request(r#"{"action":"save_bio","bio":"Olá do Android"}"#)["ok"],
+            true
+        );
+        assert_eq!(
+            core.request(r#"{"action":"profile"}"#)["data"]["bio"],
+            "Olá do Android"
+        );
     }
 }

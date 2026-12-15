@@ -15,7 +15,7 @@
 
 use lira_clean::{
     lira_compat::{
-        CompatError, Identity, MAX_INVITE_LEN,
+        CompatError, Identity, MAX_INVITE_LEN, ParsedInvite,
         friends::FriendsStore,
         parse_invite, random_uuid_v4,
         transport::{
@@ -203,6 +203,7 @@ struct CompatState {
     peer_id: Option<String>,
     host_peer_id: Option<String>,
     host_fingerprint: Option<String>,
+    sas_code: Option<String>,
     name: String,
     roster: Vec<RosterEntry>,
     voice_areas: Vec<VoiceArea>,
@@ -210,6 +211,9 @@ struct CompatState {
     messages: Vec<MessageEntry>,
     media_peers: Vec<MediaPeerEntry>,
     media_stats: Vec<MediaStatEntry>,
+    screen_peer: Option<String>,
+    pending_dms: VecDeque<crate::social::IncomingDirect>,
+    pending_receipts: VecDeque<crate::social::IncomingReceipt>,
     error: Option<String>,
 }
 
@@ -240,9 +244,24 @@ impl CompatState {
 /// Buffer de reprodução do compat: um fila por par para a mixagem no
 /// `playback()` somar quem fala ao mesmo tempo em vez de enfileirar
 /// um atrás do outro.
-#[derive(Default)]
 struct CompatPlayback {
     peers: BTreeMap<String, VecDeque<i16>>,
+    /// Volume individual por usuário (0.0–2.0), como no desktop.
+    peer_volumes: BTreeMap<String, f32>,
+    /// Volume do áudio da live/tela compartilhada (0.0–2.0).
+    live_volume: f32,
+    screen_peer: Option<String>,
+}
+
+impl Default for CompatPlayback {
+    fn default() -> Self {
+        Self {
+            peers: BTreeMap::new(),
+            peer_volumes: BTreeMap::new(),
+            live_volume: 1.0,
+            screen_peer: None,
+        }
+    }
 }
 
 impl CompatPlayback {
@@ -268,17 +287,55 @@ impl CompatPlayback {
     /// (f32 normalizado; quem chama faz o clamp final). Com
     /// `muted`, drena e descarta para não acumular atraso.
     fn mix_into(&mut self, output: &mut [f32], muted: bool) {
-        for queue in self.peers.values_mut() {
+        // Mesmo roteamento de ganho do desktop: `peer::live-voice` é o
+        // microfone de quem compartilha (volume do usuário); a trilha
+        // principal de quem compartilha é o áudio da tela (volume da
+        // live); o resto é voz (volume do usuário).
+        let live_voice_bases: Vec<String> = self
+            .peers
+            .keys()
+            .filter_map(|key| key.strip_suffix("::live-voice").map(str::to_string))
+            .collect();
+        let peer_volumes = self.peer_volumes.clone();
+        let live_volume = self.live_volume;
+        let screen_peer = self.screen_peer.clone();
+        for (stream_key, queue) in &mut self.peers {
+            let gain = if let Some(base) = stream_key.strip_suffix("::live-voice") {
+                peer_volumes.get(base).copied().unwrap_or(1.0)
+            } else if screen_peer.as_deref() == Some(stream_key.as_str())
+                || live_voice_bases.contains(stream_key)
+            {
+                live_volume
+            } else {
+                peer_volumes.get(stream_key).copied().unwrap_or(1.0)
+            }
+            .clamp(0.0, 2.0);
             let count = queue.len().min(output.len());
             for slot in &mut output[..count] {
                 if let Some(sample) = queue.pop_front()
                     && !muted
                 {
-                    *slot += f32::from(sample) / 32_768.0;
+                    *slot += f32::from(sample) / 32_768.0 * gain;
                 }
             }
         }
         self.peers.retain(|_, queue| !queue.is_empty());
+    }
+
+    fn peer_volume_percent(&self, peer_id: &str) -> u16 {
+        (self.peer_volumes.get(peer_id).copied().unwrap_or(1.0) * 100.0).round() as u16
+    }
+
+    fn set_peer_volume(&mut self, peer_id: &str, percent: u16) {
+        if peer_id.is_empty() || peer_id.len() > 512 {
+            return;
+        }
+        let gain = f32::from(percent.min(200)) / 100.0;
+        if (gain - 1.0).abs() < 0.005 {
+            self.peer_volumes.remove(peer_id);
+        } else {
+            self.peer_volumes.insert(peer_id.to_string(), gain);
+        }
     }
 
     fn remove_peer(&mut self, peer_id: &str) {
@@ -287,6 +344,7 @@ impl CompatPlayback {
 
     fn clear(&mut self) {
         self.peers.clear();
+        self.screen_peer = None;
     }
 }
 
@@ -296,11 +354,20 @@ fn capped(value: &str, max_chars: usize) -> String {
 
 fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: GuestEvent) {
     match event {
-        GuestEvent::HostVerified { fingerprint, .. } => {
+        GuestEvent::HostVerified {
+            fingerprint,
+            sas_code,
+        } => {
             state.host_fingerprint = Some(fingerprint);
+            state.sas_code = Some(capped(&sas_code, 64));
             state.error = None;
         }
         GuestEvent::Roster(players) => {
+            state.screen_peer = players
+                .iter()
+                .find(|player| player.is_screen_sharing)
+                .map(|player| capped(&player.peer_id, 512));
+            playback.screen_peer = state.screen_peer.clone();
             state.roster = players
                 .into_iter()
                 .take(MAX_ROSTER)
@@ -402,7 +469,33 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
                 .retain(|peer| !(peer.peer_id == peer_id && peer.kind == kind));
             playback.remove_peer(&peer_id);
         }
-        GuestEvent::DirectMessage { .. } | GuestEvent::DirectReceipt { .. } => {}
+        GuestEvent::DirectMessage {
+            peer_id,
+            game_id,
+            message,
+        } => {
+            if state.pending_dms.len() >= 256 {
+                state.pending_dms.pop_front();
+            }
+            state.pending_dms.push_back(crate::social::IncomingDirect {
+                peer_id: capped(&peer_id, 512),
+                game_id: game_id.as_deref().map(|id| capped(id, 64)),
+                message,
+            });
+        }
+        GuestEvent::DirectReceipt {
+            game_id, receipt, ..
+        } => {
+            if state.pending_receipts.len() >= 256 {
+                state.pending_receipts.pop_front();
+            }
+            state
+                .pending_receipts
+                .push_back(crate::social::IncomingReceipt {
+                    game_id: game_id.as_deref().map(|id| capped(id, 64)),
+                    receipt,
+                });
+        }
         GuestEvent::System(text) => {
             let content = capped(text.trim(), 512);
             if content.is_empty() {
@@ -454,6 +547,7 @@ impl CompatSession {
     /// Snapshot do contrato com a UI Java.
     pub fn snapshot(&self) -> Value {
         let state = lock(&self.state);
+        let playback = lock(&self.playback);
         json!({
             "active": state.active,
             "connecting": state.connecting,
@@ -461,6 +555,7 @@ impl CompatSession {
             "peer_id": state.peer_id,
             "host_peer_id": state.host_peer_id,
             "host_fingerprint": state.host_fingerprint,
+            "sas_code": state.sas_code,
             "microphone": self.voice.microphone(),
             "voice_areas": state.voice_areas,
             "roster": state.roster.iter().map(|player| json!({
@@ -498,8 +593,97 @@ impl CompatSession {
                 "keyframes": stats.keyframes,
                 "frames": stats.frames,
             })).collect::<Vec<_>>(),
+            "peer_volumes": state.roster.iter().map(|player| json!({
+                "peer_id": player.id,
+                "percent": playback.peer_volume_percent(&player.id),
+            })).collect::<Vec<_>>(),
+            "live_volume": (playback.live_volume * 100.0).round() as u16,
             "error": state.error,
         })
+    }
+
+    /// Contexto da sala para presença/room-entry dos amigos.
+    pub fn room_context(&self) -> Option<crate::social::RoomContext> {
+        let state = lock(&self.state);
+        if !state.active || state.connecting {
+            return None;
+        }
+        Some(crate::social::RoomContext {
+            code: state.room.clone()?,
+            host_peer_id: state.host_peer_id.clone()?,
+            host_fingerprint: state.host_fingerprint.clone(),
+        })
+    }
+
+    /// Participantes com `userId` conhecido (`user_id -> peer_id`).
+    pub fn room_user_ids(&self) -> BTreeMap<String, String> {
+        let state = lock(&self.state);
+        state
+            .roster
+            .iter()
+            .filter_map(|player| {
+                player
+                    .game_id
+                    .clone()
+                    .filter(|game_id| lira_clean::lira_compat::friends::is_user_id(game_id))
+                    .map(|game_id| (game_id, player.id.clone()))
+            })
+            .collect()
+    }
+
+    /// Drena DMs/recibos diretos recebidos pela sala.
+    pub fn take_direct(
+        &self,
+    ) -> (
+        Vec<crate::social::IncomingDirect>,
+        Vec<crate::social::IncomingReceipt>,
+    ) {
+        let mut state = lock(&self.state);
+        (
+            state.pending_dms.drain(..).collect(),
+            state.pending_receipts.drain(..).collect(),
+        )
+    }
+
+    /// Envia DM/recibo direto cifrado para um participante da sala.
+    pub fn send_direct(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        peer_id: &str,
+        message: Value,
+        receipt: bool,
+    ) {
+        let Some(handle) = lock(&self.handle).clone() else {
+            return;
+        };
+        let peer_id = peer_id.to_string();
+        runtime.spawn(async move {
+            if receipt {
+                let _ = handle.send_direct_receipt(&peer_id, message).await;
+            } else {
+                let _ = handle.send_direct_message(&peer_id, message).await;
+            }
+        });
+    }
+
+    pub fn set_peer_volume(&self, peer_id: &str, percent: u16) -> Value {
+        lock(&self.playback).set_peer_volume(peer_id, percent);
+        self.snapshot()
+    }
+
+    pub fn teleport(&self, peer_id: &str) -> Result<Value> {
+        let handle = lock(&self.handle)
+            .clone()
+            .ok_or("Entre numa sala do Lira primeiro.")?;
+        handle
+            .teleport_to_peer(peer_id.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(self.snapshot())
+    }
+
+    pub fn set_live_volume(&self, percent: u16) -> Value {
+        lock(&self.playback).live_volume = f32::from(percent.min(200)) / 100.0;
+        self.snapshot()
     }
 
     /// Prepara o estado `connecting` e devolve a geração da sessão.
@@ -531,11 +715,28 @@ impl CompatSession {
 
     /// Valida o convite e inicia a conexão em task. Convite inválido
     /// é erro (pt-BR) e não derruba uma sessão já ativa.
-    pub fn join(&self, runtime: &Runtime, invite: &str, name: &str) -> Result<Value> {
+    pub fn join(
+        &self,
+        runtime: &Runtime,
+        invite: &str,
+        name: &str,
+        provided_game_id: Option<String>,
+    ) -> Result<Value> {
         if invite.trim().len() > MAX_INVITE_LEN {
             return Err("Convite do Lira grande demais.".into());
         }
         let parsed = parse_invite(invite, now_ms()).map_err(compat_error_pt)?;
+        self.join_parsed(runtime, parsed, name, provided_game_id)
+    }
+
+    /// Entra com convite já parseado (sala do Hub ou do amigo).
+    pub fn join_parsed(
+        &self,
+        runtime: &Runtime,
+        parsed: ParsedInvite,
+        name: &str,
+        provided_game_id: Option<String>,
+    ) -> Result<Value> {
         let identity = load_or_create_identity(&self.profile_dir)?;
         let name = capped(name.trim(), 64);
         let name = if name.is_empty() {
@@ -552,7 +753,9 @@ impl CompatSession {
         let config = GuestConfig {
             invite: parsed,
             name,
-            game_id: game_id(&self.profile_dir, &identity),
+            game_id: provided_game_id
+                .filter(|id| lira_clean::lira_compat::friends::is_user_id(id))
+                .unwrap_or_else(|| game_id(&self.profile_dir, &identity)),
             identity,
             signaling_url: None,
             ice_servers: None,
@@ -909,6 +1112,25 @@ mod tests {
             MAX_PLAYBACK_SAMPLES_PER_PEER - 480
         );
 
+        // Volume por usuário e da live (mesmo roteamento do desktop).
+        let mut playback = CompatPlayback::default();
+        playback.set_peer_volume("peer-a", 50);
+        playback.push("peer-a", &[16_384; 480]);
+        let mut output = [0.0_f32; 480];
+        playback.mix_into(&mut output, false);
+        assert!(output.iter().all(|sample| (*sample - 0.25).abs() < 0.001));
+        assert_eq!(playback.peer_volume_percent("peer-a"), 50);
+        playback.set_peer_volume("peer-a", 100);
+        assert_eq!(playback.peer_volume_percent("peer-a"), 100);
+        // Quem compartilha: main = áudio da tela (live), live-voice = mic (usuário).
+        playback.screen_peer = Some("sharer".to_string());
+        playback.live_volume = 0.0;
+        playback.push("sharer", &[16_384; 480]);
+        playback.push("sharer::live-voice", &[16_384; 480]);
+        let mut output = [0.0_f32; 480];
+        playback.mix_into(&mut output, false);
+        assert!(output.iter().all(|sample| (*sample - 0.5).abs() < 0.001));
+
         // Teto de pares.
         let mut playback = CompatPlayback::default();
         for index in 0..MAX_PLAYBACK_PEERS + 5 {
@@ -1045,10 +1267,12 @@ mod tests {
         let runtime = Runtime::new().unwrap();
 
         // Convite inválido / grande demais: erro pt-BR, segue inativo.
-        let error = session.join(&runtime, "LIRA-ALL:!!!", "Mika").unwrap_err();
+        let error = session
+            .join(&runtime, "LIRA-ALL:!!!", "Mika", None)
+            .unwrap_err();
         assert!(error.contains("Convite do Lira"), "{error}");
         let error = session
-            .join(&runtime, &"LIRA-ALL:".repeat(20_000), "Mika")
+            .join(&runtime, &"LIRA-ALL:".repeat(20_000), "Mika", None)
             .unwrap_err();
         assert!(error.contains("grande demais"), "{error}");
         assert_eq!(session.snapshot()["active"], false);

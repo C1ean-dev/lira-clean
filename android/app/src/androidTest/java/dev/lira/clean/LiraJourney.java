@@ -75,6 +75,24 @@ public final class LiraJourney extends Instrumentation {
             waitText("Como você quer ser chamado?");
             set("Seu nome", "Mika Android"); tap("Continuar");
             waitText("Abrir sala geral");
+            // Paridade com o desktop: salas do Hub, amigos e conta.
+            tap("Salas disponíveis");
+            waitText("Salas públicas do Lira normal. Salas privadas e casas entram por convite.");
+            waitText("Buscar salas");
+            tap("Voltar aos grupos"); waitText("Abrir sala geral");
+            tap("Amigos do Lira");
+            waitText("Seu código de amigo");
+            set("Código u-… do amigo", "u-abcdefghijklmnopqrst");
+            set("Nome do amigo (opcional)", "Nara E2E");
+            tap("Enviar pedido");
+            waitText("Pedidos enviados");
+            waitText("Aguardando Nara E2E aceitar.");
+            tap("Voltar aos grupos"); waitText("Abrir sala geral");
+            tap("Conta");
+            waitText("Conta e sincronização");
+            tap("Criar conta"); waitText("Já tenho conta");
+            tap("Já tenho conta"); waitText("Esqueci a senha");
+            tap("Voltar aos grupos"); waitText("Abrir sala geral");
             tap("Configurações"); waitText("Mika Android");
             tap("Natureza"); waitText("Aparência");
             if(getTargetContext().getSharedPreferences("appearance",0).getInt("theme",0)!=2)throw new AssertionError("O tema Natureza não persistiu.");
