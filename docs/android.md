@@ -31,9 +31,13 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
   persistida no perfil. A mídia usa SFrame E2EE quando a sala negocia
   (`e2ee_media` por par; a tela mostra “Mídia cifrada de ponta a ponta
   (SFrame)” ou avisa quando algum par está sem). Na sala dá para escolher
-  o canal de voz (zonas/casas anunciadas), ajustar o **volume por usuário**
-  e o **volume da live** (botão Volumes, 0–200%, mesmo roteamento de ganho
-  do desktop) e **adicionar amigo** a partir do roster. Compartilhar a tela
+  o canal de voz (zonas/casas anunciadas) e o **canal de texto** (filtro e
+  envio no canal escolhido), ajustar o **volume por usuário** e o **volume
+  da live** (botão Volumes, 0–200%, mesmo roteamento de ganho do desktop),
+  **adicionar amigo** a partir do roster, **ir até um participante**
+  (teleporte) e conferir o **host verificado · SAS**. Na chamada do grupo
+  Clean também há volume por usuário e da live por participante, e a
+  descrição do perfil (bio) é editável em Configurações. Compartilhar a tela
   do Android e hospedar sala ficam fora (ver lacunas abaixo).
 - **Salas disponíveis** (botão na tela inicial): mesma lista do desktop,
   das mesmas três fontes — relay JSON `/rooms` do code.run, MQTT EMQX e
@@ -91,6 +95,10 @@ estatísticas; quadros de uma decodificação anterior são descartados.
 A distribuição da live pela árvore P2P permanece ativa automaticamente fora de
 redes móveis (Wi-Fi/Ethernet) e é desativada automaticamente em dados móveis.
 Lacunas restantes em relação ao desktop (documentadas, não fingidas):
+amigos/DM/chamada privada do grupo Clean (libp2p; núcleo pronto, falta
+ponte + telas), assistir à tela compartilhada na sala compat (só indicador
+textual; falta expor os frames ao decodificador), avatar do perfil (só
+iniciais; falta picker/redimensionamento) e dispositivos/ganhos de áudio,
 arquivos (a transferência é módulo só do desktop,
 `src/native-prototype/src/bin/native/files.rs`, fora do núcleo
 compartilhado; portar exige SAF + o protocolo de transferência no núcleo),

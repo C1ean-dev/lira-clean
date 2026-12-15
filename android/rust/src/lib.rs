@@ -184,6 +184,20 @@ enum Request {
     CompatLiveVolume {
         percent: u16,
     },
+    CompatTeleport {
+        peer_id: String,
+    },
+    CallVolume {
+        peer: String,
+        percent: u16,
+    },
+    CallLiveVolume {
+        peer: String,
+        percent: u16,
+    },
+    SaveBio {
+        bio: String,
+    },
     SocialSnapshot {
         #[serde(default)]
         hub: bool,
@@ -242,6 +256,7 @@ impl Request {
             | Request::CompatMicrophone { .. }
             | Request::CompatVolume { .. }
             | Request::CompatLiveVolume { .. }
+            | Request::CompatTeleport { .. }
             | Request::SocialSnapshot { .. }
             | Request::SocialJoinRoom { .. }
             | Request::SocialAddFriend { .. }
@@ -495,6 +510,8 @@ impl MobileCore {
                     "waiting_keyframe": incoming.waiting_for_keyframe(),
                     "fps": fps,
                     "kbps": bytes * 8 / 1000,
+                    "volume": (incoming.voice_gain() * 100.0).round() as u16,
+                    "live_volume": (incoming.live_gain() * 100.0).round() as u16,
                 }))
             })
             .collect();
@@ -955,6 +972,26 @@ impl MobileCore {
                 Ok(self.compat.set_peer_volume(&peer_id, percent))
             }
             Request::CompatLiveVolume { percent } => Ok(self.compat.set_live_volume(percent)),
+            Request::CompatTeleport { peer_id } => self.compat.teleport(&peer_id),
+            Request::CallVolume { peer, percent } => {
+                self.media.set_peer_volume(&peer, percent);
+                Ok(self.call_state())
+            }
+            Request::CallLiveVolume { peer, percent } => {
+                self.media.set_live_volume(&peer, percent);
+                Ok(self.call_state())
+            }
+            Request::SaveBio { bio } => {
+                let mut profile = self
+                    .ask(|reply| Command::SocialView(None, reply))
+                    .await?
+                    .profile;
+                profile.card.bio = bio;
+                self.ask(|reply| Command::SaveProfile(profile, reply))
+                    .await?
+                    .map_err(room_error)?;
+                Ok(Value::Null)
+            }
             Request::SocialSnapshot { hub, thread } => {
                 self.social_poll(true).await;
                 self.social.set_hub_open(hub);
@@ -1475,5 +1512,22 @@ mod tests {
         assert_eq!(volume["ok"], true, "{volume}");
         let live = core.request(r#"{"action":"compat_live_volume","percent":40}"#);
         assert_eq!(live["data"]["live_volume"], 40);
+        assert_eq!(live["data"]["sas_code"], Value::Null);
+        assert_eq!(
+            core.request(r#"{"action":"compat_teleport","peer_id":"peer-a"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"call_volume","peer":"peer-a","percent":50}"#)["ok"],
+            true
+        );
+        assert_eq!(
+            core.request(r#"{"action":"save_bio","bio":"Olá do Android"}"#)["ok"],
+            true
+        );
+        assert_eq!(
+            core.request(r#"{"action":"profile"}"#)["data"]["bio"],
+            "Olá do Android"
+        );
     }
 }

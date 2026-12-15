@@ -58,12 +58,13 @@ public final class MainActivity extends Activity {
     private LiraStyle style;
     private TextView callStatus;
     private ImageButton joinCall;
-    private Button micButton, muteButton, leaveCall;
+    private Button micButton, muteButton, leaveCall, callVolumesButton;
     private JSONObject callState;
     private JSONObject compatSnapshot;
     private String renderedCompatMessages, compatDraft = "";
     private TextView compatRoster, compatMedia;
-    private Button compatMicButton, compatVoiceArea;
+    private Button compatMicButton, compatVoiceArea, compatChannelButton;
+    private String compatChannel;
     private boolean pendingCompatMic, leavingCompat;
     private JSONObject socialSnapshot;
     private LinearLayout socialList;
@@ -567,6 +568,9 @@ public final class MainActivity extends Activity {
             if (callState != null) call(object("action", "output_muted", "muted", !callState.optBoolean("output_muted")), this::renderCall);
         });
         muteButton.setVisibility(View.GONE);
+        Button callVolumes = button(callActions, "Volumes", this::showCallVolumes);
+        callVolumes.setVisibility(View.GONE);
+        callVolumesButton = callVolumes;
 
         LinearLayout composer = row(); composer.setPadding(dp(4), 0, dp(1), 0);
         composer.setBackground(style.fill(this, LiraStyle.SURFACE, 18));
@@ -792,6 +796,8 @@ public final class MainActivity extends Activity {
         participants.addView(compatRoster);
         compatVoiceArea = button(participants, "Canal de voz", this::chooseCompatVoiceArea);
         compatVoiceArea.setVisibility(View.GONE);
+        compatChannelButton = button(participants, "Canal de texto", this::chooseCompatChannel);
+        compatChannelButton.setVisibility(View.GONE);
         compatMedia = label("", 12, false, style.muted);
         compatMedia.setPadding(0, dp(6), 0, 0);
         participants.addView(compatMedia);
@@ -812,6 +818,7 @@ public final class MainActivity extends Activity {
         LinearLayout compatMore = row(); page.addView(compatMore);
         button(compatMore, "Volumes", this::showCompatVolumes);
         button(compatMore, "Adicionar amigo", this::showCompatAddFriend);
+        button(compatMore, "Ir até participante", this::showCompatTeleport);
 
         LinearLayout composer = row(); composer.setPadding(dp(4), 0, dp(1), 0);
         composer.setBackground(style.fill(this, LiraStyle.SURFACE, 18));
@@ -865,6 +872,18 @@ public final class MainActivity extends Activity {
                 compatVoiceArea.setText("Voz · " + area.optString("name"));
                 compatVoiceArea.setContentDescription(compatVoiceArea.getText());
             }
+        }
+        JSONArray channels = data.optJSONArray("channels");
+        compatChannelButton.setVisibility(activeRoom && channels != null && channels.length() > 1 ? View.VISIBLE : View.GONE);
+        if (channels != null && channels.length() > 0) {
+            boolean known = false;
+            for (int i = 0; i < channels.length(); i++) {
+                JSONObject entryChannel = channels.optJSONObject(i);
+                if (entryChannel != null && entryChannel.optString("id").equals(compatChannel)) known = true;
+            }
+            if (!known) compatChannel = channels.optJSONObject(0).optString("id");
+            compatChannelButton.setText("Texto · # " + compatChannelName(channels, compatChannel));
+            compatChannelButton.setContentDescription(compatChannelButton.getText());
         }
         compatMedia.setText(compatMediaLabel(data, activeRoom, connecting));
         boolean microphone = data.optBoolean("microphone");
@@ -952,10 +971,14 @@ public final class MainActivity extends Activity {
         }
         boolean e2eeMedia = peers != null && peers.length() > 0 && !plainMedia;
         StringBuilder label = new StringBuilder();
-        if (voice && screenShared) label.append("Voz recebida • Tela recebida");
-        else if (voice) label.append("Voz recebida");
-        else if (screenShared) label.append("Tela recebida");
-        else if (activeRoom && !connecting) label.append("Sem voz ou tela recebida no momento");
+        if (!optText(data, "sas_code").isEmpty()) {
+            label.append("Host verificado · SAS ").append(data.optString("sas_code"));
+        }
+        String media = voice && screenShared ? "Voz recebida • Tela recebida"
+                : voice ? "Voz recebida"
+                : screenShared ? "Tela recebida"
+                : activeRoom && !connecting ? "Sem voz ou tela recebida no momento" : "";
+        if (!media.isEmpty()) { if (label.length() > 0) label.append('\n'); label.append(media); }
         if (plainMedia && (voice || screenShared)) {
             if (label.length() > 0) label.append('\n');
             label.append("Mídia sem criptografia de ponta a ponta nesta sala.");
@@ -977,7 +1000,7 @@ public final class MainActivity extends Activity {
         JSONArray messages = data.optJSONArray("messages");
         JSONArray channels = data.optJSONArray("channels");
         String key = (messages == null ? "" : messages.toString()) + "\n" + activeRoom + "\n" + connecting
-                + "\n" + (channels == null ? "" : channels.toString());
+                + "\n" + (channels == null ? "" : channels.toString()) + "\n" + compatChannel;
         if (key.equals(renderedCompatMessages)) return;
         boolean atBottom = renderedCompatMessages == null || !messageScroll.canScrollVertically(1);
         int offset = messageScroll.getScrollY();
@@ -994,6 +1017,9 @@ public final class MainActivity extends Activity {
         for (int index = 0; index < messages.length(); index++) {
             JSONObject message = messages.optJSONObject(index);
             if (message == null) continue;
+            if (compatChannel != null && channels != null && channels.length() > 1
+                    && !compatChannel.equals(optText(message, "channel_id"))
+                    && !"sistema".equals(optText(message, "sender_id"))) continue;
             String author = optText(message, "sender_name");
             if (author.isEmpty()) author = "Participante";
             LinearLayout entry = row(); entry.setGravity(Gravity.TOP);
@@ -1038,8 +1064,8 @@ public final class MainActivity extends Activity {
         final String message = editor.getText().toString();
         if (message.trim().isEmpty()) return;
         button.setEnabled(false);
-        // JSONObject.NULL: object() omite valores null, mas o contrato pede "channel":null.
-        call(object("action", "compat_send", "text", message, "channel", JSONObject.NULL), data -> {
+        call(object("action", "compat_send", "text", message,
+                "channel", compatChannel == null ? JSONObject.NULL : compatChannel), data -> {
             button.setEnabled(true);
             if (screen == COMPAT && editor == draft && editor.getText().toString().equals(message)) {
                 editor.setText("");
@@ -1151,6 +1177,9 @@ public final class MainActivity extends Activity {
         EditText name = input(page, "Seu nome", 24, false);
         call(object("action", "profile"), data -> { if (screen == SETTINGS) name.setText(data.optString("name")); });
         button(page, "Salvar nome", () -> call(object("action", "save_name", "name", name.getText().toString()), ignored -> notice("Nome salvo.")));
+        EditText bio = input(page, "Descrição (até 160 caracteres)", 160, true);
+        call(object("action", "profile"), data -> { if (screen == SETTINGS) bio.setText(data.optString("bio")); });
+        button(page, "Salvar descrição", () -> call(object("action", "save_bio", "bio", bio.getText().toString()), ignored -> notice("Descrição salva.")));
         CheckBox background = new CheckBox(this); background.setText("Receber chamadas com o app fechado"); background.setTextColor(Color.WHITE);
         background.setTypeface(style.body); background.setTextColor(style.ink); background.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
         background.setChecked(BackgroundCallsService.enabled(this)); page.addView(background);
@@ -1274,6 +1303,7 @@ public final class MainActivity extends Activity {
         callStatus.setVisibility(joined ? View.VISIBLE : View.GONE);
         leaveCall.setVisibility(joined ? View.VISIBLE : View.GONE);
         micButton.setVisibility(joined ? View.VISIBLE : View.GONE);muteButton.setVisibility(joined ? View.VISIBLE : View.GONE);
+        if (callVolumesButton != null) callVolumesButton.setVisibility(joined ? View.VISIBLE : View.GONE);
         micButton.setText(data.optBoolean("microphone") ? "Silenciar microfone" : "Ativar microfone");micButton.setContentDescription(micButton.getText());
         muteButton.setText(data.optBoolean("output_muted") ? "Ativar saída" : "Silenciar saída");muteButton.setContentDescription(muteButton.getText());
         StringBuilder description=new StringBuilder(joined ? "Chamada conectada · "+data.optInt("connected")+" pares" : "Chamada de voz · microfone desligado ao entrar");
@@ -1905,6 +1935,77 @@ public final class MainActivity extends Activity {
         socialList.removeAllViews();
         if (account.optBoolean("busy")) text(socialList, "Aguarde…", 13);
         text(socialList, "Sincroniza só seu perfil e suas amizades do Lira (profile e friend:*). Outros dados da conta não são tocados.", 12);
+    }
+
+    private void chooseCompatChannel() {
+        JSONArray channels = compatSnapshot == null ? null : compatSnapshot.optJSONArray("channels");
+        if (channels == null) return;
+        String[] labels = new String[channels.length()];
+        for (int i = 0; i < labels.length; i++) labels[i] = "# " + channels.optJSONObject(i).optString("name");
+        new AlertDialog.Builder(this).setTitle("Canais de texto").setItems(labels, (dialog, index) -> {
+            compatChannel = channels.optJSONObject(index).optString("id");
+            renderedCompatMessages = null;
+            renderCompat(compatSnapshot);
+        }).show();
+    }
+
+    private void showCompatTeleport() {
+        JSONArray roster = compatSnapshot == null ? null : compatSnapshot.optJSONArray("roster");
+        String self = compatSnapshot == null ? "" : optText(compatSnapshot, "peer_id");
+        java.util.List<JSONObject> candidates = new java.util.ArrayList<>();
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        for (int i = 0; roster != null && i < roster.length(); i++) {
+            JSONObject member = roster.optJSONObject(i);
+            if (member.optString("id").equals(self)) continue;
+            candidates.add(member);
+            labels.add(member.optString("name"));
+        }
+        if (candidates.isEmpty()) { notice("Nenhum outro participante na sala ainda."); return; }
+        new AlertDialog.Builder(this).setTitle("Ir até participante")
+                .setItems(labels.toArray(new String[0]), (dialog, index) ->
+                        call(object("action", "compat_teleport", "peer_id", candidates.get(index).optString("id")),
+                                this::renderCompat))
+                .show();
+    }
+
+    private void showCallVolumes() {
+        JSONArray peers = callState == null ? null : callState.optJSONArray("peers");
+        LinearLayout form = column(); form.setPadding(dp(20), dp(8), dp(20), dp(8));
+        boolean any = false;
+        for (int i = 0; peers != null && i < peers.length(); i++) {
+            JSONObject peer = peers.optJSONObject(i);
+            final String peerId = peer.optString("id");
+            if (peerId.isEmpty()) continue;
+            any = true;
+            text(form, "Volume de " + peer.optString("name"), 14);
+            SeekBar voice = new SeekBar(this);
+            voice.setMax(200); voice.setProgress(peer.optInt("volume", 100));
+            voice.setContentDescription("Volume de " + peer.optString("name"));
+            form.addView(voice, new LinearLayout.LayoutParams(-1, -2));
+            voice.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {}
+                @Override public void onStartTrackingTouch(SeekBar bar) {}
+                @Override public void onStopTrackingTouch(SeekBar bar) {
+                    call(object("action", "call_volume", "peer", peerId, "percent", bar.getProgress()), MainActivity.this::renderCall);
+                }
+            });
+            text(form, "Volume da live de " + peer.optString("name"), 14);
+            SeekBar live = new SeekBar(this);
+            live.setMax(200); live.setProgress(peer.optInt("live_volume", 100));
+            live.setContentDescription("Volume da live de " + peer.optString("name"));
+            form.addView(live, new LinearLayout.LayoutParams(-1, -2));
+            live.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {}
+                @Override public void onStartTrackingTouch(SeekBar bar) {}
+                @Override public void onStopTrackingTouch(SeekBar bar) {
+                    call(object("action", "call_live_volume", "peer", peerId, "percent", bar.getProgress()), MainActivity.this::renderCall);
+                }
+            });
+        }
+        if (!any) text(form, "Nenhum outro participante na chamada ainda.", 13);
+        ScrollView scroll = new ScrollView(this); scroll.addView(form);
+        new AlertDialog.Builder(this).setTitle("Volumes").setView(scroll)
+                .setPositiveButton("Fechar", null).show();
     }
 
     private void showCompatVolumes() {

@@ -203,6 +203,7 @@ struct CompatState {
     peer_id: Option<String>,
     host_peer_id: Option<String>,
     host_fingerprint: Option<String>,
+    sas_code: Option<String>,
     name: String,
     roster: Vec<RosterEntry>,
     voice_areas: Vec<VoiceArea>,
@@ -353,8 +354,12 @@ fn capped(value: &str, max_chars: usize) -> String {
 
 fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: GuestEvent) {
     match event {
-        GuestEvent::HostVerified { fingerprint, .. } => {
+        GuestEvent::HostVerified {
+            fingerprint,
+            sas_code,
+        } => {
             state.host_fingerprint = Some(fingerprint);
+            state.sas_code = Some(capped(&sas_code, 64));
             state.error = None;
         }
         GuestEvent::Roster(players) => {
@@ -550,6 +555,7 @@ impl CompatSession {
             "peer_id": state.peer_id,
             "host_peer_id": state.host_peer_id,
             "host_fingerprint": state.host_fingerprint,
+            "sas_code": state.sas_code,
             "microphone": self.voice.microphone(),
             "voice_areas": state.voice_areas,
             "roster": state.roster.iter().map(|player| json!({
@@ -663,6 +669,16 @@ impl CompatSession {
     pub fn set_peer_volume(&self, peer_id: &str, percent: u16) -> Value {
         lock(&self.playback).set_peer_volume(peer_id, percent);
         self.snapshot()
+    }
+
+    pub fn teleport(&self, peer_id: &str) -> Result<Value> {
+        let handle = lock(&self.handle)
+            .clone()
+            .ok_or("Entre numa sala do Lira primeiro.")?;
+        handle
+            .teleport_to_peer(peer_id.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(self.snapshot())
     }
 
     pub fn set_live_volume(&self, percent: u16) -> Value {
