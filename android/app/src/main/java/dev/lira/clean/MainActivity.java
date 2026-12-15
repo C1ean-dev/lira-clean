@@ -33,7 +33,7 @@ import java.util.function.Consumer;
 
 /** Platform UI only: validation, crypto, persistence and P2P are implemented in Rust. */
 public final class MainActivity extends Activity {
-    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3, COMPAT = 4, REQUEST_UNKNOWN_SOURCES = 401;
+    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3, COMPAT = 4, SOCIAL_ROOMS = 5, FRIENDS = 6, ACCOUNT = 7, DM = 8, REQUEST_UNKNOWN_SOURCES = 401;
     static volatile boolean visible;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
@@ -65,6 +65,13 @@ public final class MainActivity extends Activity {
     private TextView compatRoster, compatMedia;
     private Button compatMicButton, compatVoiceArea;
     private boolean pendingCompatMic, leavingCompat;
+    private JSONObject socialSnapshot;
+    private LinearLayout socialList;
+    private TextView socialStatus;
+    private String renderedSocial, selectedFriend, selectedFriendName = "", accountMode = "sign_in";
+    private EditText roomsSearch, accountEmail, accountPassword, accountToken;
+    private Button accountSubmit;
+    private boolean accountBuiltSignedIn;
     private LiveScreens liveScreens;
     private boolean loadingFrame;
     private final Runnable pollFrame = this::refreshFrame;
@@ -92,9 +99,12 @@ public final class MainActivity extends Activity {
             polling = true;
             final int targetScreen = screen;
             final long requestedNavigation = navigation;
-            JSONObject request = targetScreen == COMPAT
-                    ? object("action", "compat_snapshot")
-                    : object("action", targetScreen == SETTINGS ? "catalogs" : "snapshot", "group", group, "channel", channel);
+            JSONObject request;
+            if (targetScreen == COMPAT) request = object("action", "compat_snapshot");
+            else if (isSocialScreen(targetScreen)) request = object("action", "social_snapshot",
+                    "hub", targetScreen == SOCIAL_ROOMS,
+                    "thread", targetScreen == DM ? selectedFriend : JSONObject.NULL);
+            else request = object("action", targetScreen == SETTINGS ? "catalogs" : "snapshot", "group", group, "channel", channel);
             Consumer<JSONObject> success = data -> {
                 polling = false;
                 if (requestedNavigation != navigation) {
@@ -103,6 +113,7 @@ public final class MainActivity extends Activity {
                 }
                 if (targetScreen == SETTINGS) updateCatalogSummary(data);
                 else if (targetScreen == COMPAT) renderCompat(data);
+                else if (isSocialScreen(targetScreen)) renderSocial(data);
                 else { renderSnapshot(data); refreshCall(); }
                 if ((targetScreen != CHAT && targetScreen != COMPAT) || (updateDialog != null && updateDialog.isShowing())) refreshUpdateStatus();
                 if (active && requestedNavigation == navigation) main.postDelayed(this, 900);
@@ -237,7 +248,7 @@ public final class MainActivity extends Activity {
                 getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback)backCallback);
                 backCallback = null;
             }
-            if (next == CHAT || next == SETTINGS || next == COMPAT) {
+            if (next == CHAT || next == SETTINGS || next == COMPAT || isSocialScreen(next)) {
                 android.window.OnBackInvokedCallback callback = this::handleBack;
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
                 backCallback = callback;
@@ -251,13 +262,15 @@ public final class MainActivity extends Activity {
             return;
         }
         if (screen == COMPAT) leaveCompat();
-        else if (screen == CHAT || screen == SETTINGS) showBrowser();
+        else if (screen == DM) showFriends();
+        else if (screen == CHAT || screen == SETTINGS || isSocialScreen(screen)) showBrowser();
     }
     @Override public void onBackPressed() {
         if (screen == CHAT && liveScreens != null && liveScreens.isFullscreen()) {
             liveScreens.exitFullscreen();
         } else if (screen == COMPAT) leaveCompat();
-        else if (screen == CHAT || screen == SETTINGS) showBrowser();
+        else if (screen == DM) showFriends();
+        else if (screen == CHAT || screen == SETTINGS || isSocialScreen(screen)) showBrowser();
         else super.onBackPressed();
     }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -422,6 +435,11 @@ public final class MainActivity extends Activity {
         button(actions, "Entrar com convite", this::joinGroup);
         iconButton(actions, LiraStyle.Icon.PEOPLE, "Participantes", this::showParticipants);
         iconButton(actions, LiraStyle.Icon.SHARE, "Compartilhar convite", this::shareInvite);
+        LinearLayout liraActions = row();
+        button(liraActions, "Salas disponíveis", this::showSocialRooms);
+        button(liraActions, "Amigos do Lira", this::showFriends);
+        button(liraActions, "Conta", this::showAccount);
+        page.addView(liraActions, new LinearLayout.LayoutParams(-1, -2));
         divider(page);
 
         LinearLayout title = row(); page.addView(title, new LinearLayout.LayoutParams(-1, -2));
@@ -791,6 +809,9 @@ public final class MainActivity extends Activity {
         Button leave = button(compatActions, "Sair da sala", this::leaveCompat);
         leave.setTextColor(LiraStyle.ERROR);
         compatMicButton = button(compatActions, "Ativar microfone", this::toggleCompatMicrophone);
+        LinearLayout compatMore = row(); page.addView(compatMore);
+        button(compatMore, "Volumes", this::showCompatVolumes);
+        button(compatMore, "Adicionar amigo", this::showCompatAddFriend);
 
         LinearLayout composer = row(); composer.setPadding(dp(4), 0, dp(1), 0);
         composer.setBackground(style.fill(this, LiraStyle.SURFACE, 18));
@@ -929,6 +950,7 @@ public final class MainActivity extends Activity {
             if (isCompatVoiceKind(kind)) voice = true;
             if (isCompatScreenKind(kind)) screenShared = true;
         }
+        boolean e2eeMedia = peers != null && peers.length() > 0 && !plainMedia;
         StringBuilder label = new StringBuilder();
         if (voice && screenShared) label.append("Voz recebida • Tela recebida");
         else if (voice) label.append("Voz recebida");
@@ -937,6 +959,9 @@ public final class MainActivity extends Activity {
         if (plainMedia && (voice || screenShared)) {
             if (label.length() > 0) label.append('\n');
             label.append("Mídia sem criptografia de ponta a ponta nesta sala.");
+        } else if (e2eeMedia && (voice || screenShared)) {
+            if (label.length() > 0) label.append('\n');
+            label.append("Mídia cifrada de ponta a ponta (SFrame).");
         }
         return label.toString();
     }
@@ -1518,6 +1543,443 @@ public final class MainActivity extends Activity {
             localInstallError = "Permita instalar aplicativos desta fonte para concluir a atualização.";
             renderUpdateDialog();
         }
+    }
+
+
+    // Salas disponíveis, amigos e conta do Lira normal: mesmas fontes do
+    // desktop (Hub /rooms + MQTT + /published-rooms, link de amigos,
+    // conta via proxy /account), via ações social_*/account_* do núcleo.
+    private boolean isSocialScreen(int value) {
+        return value == SOCIAL_ROOMS || value == FRIENDS || value == ACCOUNT || value == DM;
+    }
+
+    private void socialCall(JSONObject request) {
+        call(request, this::renderSocial);
+    }
+
+    private void showSocialRooms() {
+        if (needsName) { showFirstName(); return; }
+        setScreen(SOCIAL_ROOMS); renderedSocial = null;
+        layout("Salas disponíveis", true);
+        button(page, "Voltar aos grupos", this::showBrowser);
+        text(page, "Salas públicas do Lira normal. Salas privadas e casas entram por convite.", 13);
+        roomsSearch = input(page, "Buscar salas", 100, false);
+        LinearLayout searchActions = row(); page.addView(searchActions);
+        button(searchActions, "Buscar", () -> { renderedSocial = null; renderSocial(socialSnapshot); });
+        button(searchActions, "Limpar busca", () -> { roomsSearch.setText(""); renderedSocial = null; renderSocial(socialSnapshot); });
+        button(searchActions, "Atualizar salas", () -> socialCall(object("action", "social_snapshot", "hub", true)));
+        socialStatus = text(page, "Conectando aos servidores de salas…", 12);
+        socialList = column(); page.addView(socialList);
+        refresh();
+    }
+
+    private void showFriends() {
+        if (needsName) { showFirstName(); return; }
+        setScreen(FRIENDS); renderedSocial = null;
+        layout("Amigos do Lira", true);
+        button(page, "Voltar aos grupos", this::showBrowser);
+        socialStatus = text(page, "Carregando amigos…", 12);
+        text(page, "Adicionar amigo", 18);
+        EditText friendCode = input(page, "Código u-… do amigo", 64, false);
+        EditText friendName = input(page, "Nome do amigo (opcional)", 64, false);
+        button(page, "Enviar pedido", () -> socialCall(object("action", "social_add_friend",
+                "user_id", friendCode.getText().toString(), "name", friendName.getText().toString())));
+        socialList = column(); page.addView(socialList);
+        refresh();
+    }
+
+    private void showDm(String userId, String name) {
+        selectedFriend = userId; selectedFriendName = name;
+        setScreen(DM); renderedSocial = null;
+        LinearLayout shell = shell("Lira Clean", 0, 0, LiraStyle.GROUND);
+        LinearLayout bar = row(); bar.setPadding(dp(5), dp(4), dp(5), dp(6));
+        bar.setBackgroundColor(LiraStyle.PANEL);
+        iconButton(bar, LiraStyle.Icon.BACK, "Voltar aos amigos", this::showFriends);
+        LinearLayout heading = column(); bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView title = label(name, 20, true, style.ink); markHeading(title);
+        socialStatus = label("Mensagem direta cifrada", 11, false, style.muted);
+        heading.addView(title); heading.addView(socialStatus);
+        shell.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        divider(shell);
+        messageScroll = new ScrollView(this); messageScroll.setFillViewport(true);
+        history = column(); history.setPadding(dp(16), dp(14), dp(16), dp(12));
+        messageScroll.addView(history); shell.addView(messageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        divider(shell);
+        page = column(); page.setBackgroundColor(LiraStyle.PANEL); page.setPadding(dp(12), dp(8), dp(12), dp(8));
+        shell.addView(page, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout composer = row(); composer.setPadding(dp(4), 0, dp(1), 0);
+        composer.setBackground(style.fill(this, LiraStyle.SURFACE, 18));
+        page.addView(composer, new LinearLayout.LayoutParams(-1, -2));
+        draft = new EditText(this); style.text(draft, false);
+        draft.setTextSize(14); draft.setSingleLine(true); draft.setHint("Mensagem direta");
+        draft.setContentDescription("Mensagem direta"); draft.setHintTextColor(style.muted);
+        draft.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4000)});
+        draft.setBackgroundColor(Color.TRANSPARENT); draft.setPadding(dp(10), dp(10), dp(5), dp(10));
+        composer.addView(draft, new LinearLayout.LayoutParams(0, dp(48), 1));
+        sendButton = iconButton(composer, LiraStyle.Icon.SEND, "Enviar mensagem direta", this::sendDm);
+        setContentView(shell);
+        socialCall(object("action", "social_mark_read", "user_id", userId));
+        refresh();
+    }
+
+    private void sendDm() {
+        if (screen != DM || draft == null || selectedFriend == null) return;
+        String message = draft.getText().toString();
+        if (message.trim().isEmpty()) return;
+        final EditText editor = draft;
+        call(object("action", "social_send_dm", "user_id", selectedFriend, "text", message), data -> {
+            if (editor == draft && editor.getText().toString().equals(message)) editor.setText("");
+            renderSocial(data);
+            refresh();
+        });
+    }
+
+    private String accountSubmitLabel() {
+        switch (accountMode) {
+            case "sign_up": return "Criar conta";
+            case "confirm": return "Confirmar e-mail";
+            case "forgot": return "Enviar código de recuperação";
+            case "verify_recovery": return "Verificar código";
+            case "new_password": return "Salvar nova senha";
+            default: return "Entrar";
+        }
+    }
+
+    private void showAccount() {
+        if (needsName) { showFirstName(); return; }
+        setScreen(ACCOUNT); renderedSocial = null;
+        JSONObject account = socialSnapshot == null ? null : socialSnapshot.optJSONObject("account");
+        accountBuiltSignedIn = account != null && account.optBoolean("signed_in");
+        layout("Conta", true);
+        button(page, "Voltar aos grupos", this::showBrowser);
+        text(page, "Conta e sincronização", 20);
+        text(page, "Entre para salvar e recuperar seu perfil e suas amizades do Lira. Sem conta, tudo funciona neste aparelho.", 13);
+        socialStatus = text(page, "", 12);
+        socialList = column(); page.addView(socialList);
+        if (accountBuiltSignedIn) {
+            button(page, "Sincronizar agora", () -> socialCall(object("action", "account_sync")));
+            button(page, "Sair da conta", () -> socialCall(object("action", "account_logout")));
+        } else {
+            accountEmail = input(page, "E-mail", 254, false);
+            accountEmail.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+            if (account != null && !optText(account, "email").isEmpty()) accountEmail.setText(optText(account, "email"));
+            boolean needsPassword = accountMode.equals("sign_in") || accountMode.equals("sign_up") || accountMode.equals("new_password");
+            boolean needsToken = accountMode.equals("confirm") || accountMode.equals("verify_recovery");
+            accountPassword = null; accountToken = null;
+            if (needsPassword) {
+                accountPassword = input(page, accountMode.equals("new_password") ? "Nova senha" : "Senha", 256, false);
+                accountPassword.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            }
+            if (needsToken) accountToken = input(page, "Código enviado por e-mail", 64, false);
+            accountSubmit = button(page, accountSubmitLabel(), () -> socialCall(object(
+                    "action", "account_submit", "mode", accountMode,
+                    "email", accountEmail.getText().toString(),
+                    "password", accountPassword == null ? "" : accountPassword.getText().toString(),
+                    "token", accountToken == null ? "" : accountToken.getText().toString())));
+            LinearLayout modes = row(); page.addView(modes);
+            if (!accountMode.equals("sign_in")) button(modes, "Já tenho conta", () -> { accountMode = "sign_in"; showAccount(); });
+            if (!accountMode.equals("sign_up")) button(modes, "Criar conta", () -> { accountMode = "sign_up"; showAccount(); });
+            if (!accountMode.equals("forgot")) button(modes, "Esqueci a senha", () -> { accountMode = "forgot"; showAccount(); });
+        }
+        refresh();
+    }
+
+    private void renderSocial(JSONObject data) {
+        if (data == null || !isSocialScreen(screen)) return;
+        socialSnapshot = data;
+        String joinInvite = optText(data, "join_invite");
+        if (!joinInvite.isEmpty()) {
+            call(object("action", "join", "invite", joinInvite), joined -> {
+                if (joined != null && joined.optBoolean("compat")) { compatDraft = ""; showCompat(joined); }
+                else notice("Não foi possível entrar na sala do seu amigo.");
+            });
+            return;
+        }
+        if (screen == ACCOUNT) {
+            JSONObject account = data.optJSONObject("account");
+            String nextMode = account == null ? "" : optText(account, "next_mode");
+            boolean signedIn = account != null && account.optBoolean("signed_in");
+            if (signedIn != accountBuiltSignedIn) { showAccount(); return; }
+            if (!nextMode.isEmpty() && !nextMode.equals(accountMode) && !signedIn) {
+                accountMode = nextMode; showAccount(); return;
+            }
+        }
+        String key = screen + "\n" + data + "\n" + (roomsSearch == null ? "" : roomsSearch.getText().toString());
+        if (key.equals(renderedSocial)) return;
+        renderedSocial = key;
+        if (screen == SOCIAL_ROOMS) renderSocialRooms(data);
+        else if (screen == FRIENDS) renderFriends(data);
+        else if (screen == ACCOUNT) renderAccount(data);
+        else if (screen == DM) renderDm(data);
+    }
+
+    private void renderSocialRooms(JSONObject data) {
+        if (socialList == null) return;
+        JSONObject hub = data.optJSONObject("hub");
+        StringBuilder badges = new StringBuilder();
+        JSONArray badgeList = hub == null ? null : hub.optJSONArray("badges");
+        for (int i = 0; badgeList != null && i < badgeList.length(); i++) {
+            JSONObject badge = badgeList.optJSONObject(i);
+            if (badges.length() > 0) badges.append(" · ");
+            badges.append(badge.optString("name")).append(": ").append(badge.optString("label"));
+        }
+        String error = hub == null ? "" : optText(hub, "error");
+        socialStatus.setText(error.isEmpty() ? badges.toString() : badges + "\n" + error);
+        socialStatus.setTextColor(error.isEmpty() ? style.muted : LiraStyle.ERROR);
+        String query = roomsSearch == null ? "" : roomsSearch.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
+        socialList.removeAllViews();
+        JSONArray rooms = hub == null ? null : hub.optJSONArray("rooms");
+        int shown = 0;
+        for (int i = 0; rooms != null && i < rooms.length(); i++) {
+            JSONObject room = rooms.optJSONObject(i);
+            String haystack = (room.optString("name") + " " + room.optString("host_name") + " "
+                    + room.optString("code") + " " + room.optString("description")).toLowerCase(java.util.Locale.ROOT);
+            if (!query.isEmpty() && !haystack.contains(query)) continue;
+            shown++;
+            LinearLayout card = column();
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+            card.setBackground(style.surface(this, LiraStyle.SURFACE));
+            LinearLayout.LayoutParams cardLayout = new LinearLayout.LayoutParams(-1, -2);
+            cardLayout.topMargin = dp(8); socialList.addView(card, cardLayout);
+            String name = optText(room, "name");
+            text(card, name.isEmpty() ? room.optString("code") : name, 17);
+            StringBuilder meta = new StringBuilder();
+            if (!optText(room, "host_name").isEmpty()) meta.append("Host: ").append(room.optString("host_name")).append(" · ");
+            meta.append(room.optLong("player_count")).append("/").append(room.optLong("max_players")).append(" jogadores");
+            if (room.optLong("zones_count") > 0) meta.append(" · ").append(room.optLong("zones_count")).append(" zonas");
+            if (room.optBoolean("official")) meta.append(" · Oficial");
+            if (room.optBoolean("server_published")) meta.append(" · Servidor Lira");
+            text(card, meta.toString(), 12);
+            if (!optText(room, "description").isEmpty()) text(card, room.optString("description"), 12);
+            final String code = room.optString("code");
+            Button enter = button(card, "Entrar", () -> call(object("action", "social_join_room", "code", code), joined -> {
+                if (joined != null && joined.optBoolean("compat")) { compatDraft = ""; showCompat(joined); }
+                else notice("Não foi possível entrar nesta sala.");
+            }));
+            enter.setContentDescription("Entrar na sala " + (name.isEmpty() ? code : name));
+            if (!room.optBoolean("has_active_host")) {
+                enter.setEnabled(false);
+                text(card, "Sem anfitrião ativo (0 online). Abra a sala no Lira normal para iniciá-la ou aguarde alguém entrar.", 12);
+            }
+        }
+        if (shown == 0) {
+            text(socialList, hub != null && hub.optBoolean("loaded")
+                    ? "Nenhuma sala pública agora. Salas públicas aparecem aqui quando alguém abre uma no Lira."
+                    : "Buscando salas públicas…", 13);
+        }
+    }
+
+    private void renderFriends(JSONObject data) {
+        if (socialList == null) return;
+        String notice = optText(data, "notice");
+        socialStatus.setText(notice.isEmpty()
+                ? (data.optBoolean("signaling") ? "Link de amigos conectado." : "Conectando o link de amigos…")
+                : notice);
+        socialList.removeAllViews();
+        text(socialList, "Seu código de amigo", 14);
+        TextView ownCode = text(socialList, data.optString("user_id"), 15);
+        ownCode.setTextIsSelectable(true);
+        LinearLayout codeActions = row(); socialList.addView(codeActions);
+        button(codeActions, "Copiar código", () -> {
+            ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Código de amigo Lira", data.optString("user_id")));
+            notice("Código de amigo copiado.");
+        });
+        button(codeActions, "Compartilhar código", () -> startActivity(Intent.createChooser(
+                new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, data.optString("user_id")),
+                "Enviar código de amigo")));
+        JSONArray requestsIn = data.optJSONArray("requests_in");
+        if (requestsIn != null && requestsIn.length() > 0) {
+            text(socialList, "Pedidos recebidos", 18);
+            for (int i = 0; i < requestsIn.length(); i++) {
+                JSONObject request = requestsIn.optJSONObject(i);
+                text(socialList, request.optString("from_user_name") + " quer ser seu amigo.", 14);
+                LinearLayout actions = row(); socialList.addView(actions);
+                final String requestId = request.optString("request_id");
+                button(actions, "Aceitar", () -> socialCall(object("action", "social_respond_request", "request_id", requestId, "accept", true)));
+                button(actions, "Recusar", () -> socialCall(object("action", "social_respond_request", "request_id", requestId, "accept", false)));
+            }
+        }
+        text(socialList, "Amigos", 18);
+        JSONArray friends = data.optJSONArray("friends");
+        if (friends == null || friends.length() == 0) {
+            text(socialList, "Nenhum amigo ainda. Envie um pedido pelo código ou adicione alguém da sala do Lira.", 13);
+        }
+        for (int i = 0; friends != null && i < friends.length(); i++) {
+            JSONObject friend = friends.optJSONObject(i);
+            final String userId = friend.optString("user_id");
+            final String name = friend.optString("name");
+            StringBuilder meta = new StringBuilder(name);
+            meta.append(friend.optBoolean("online") ? " · online" : " · offline");
+            if (friend.optBoolean("in_room")) {
+                meta.append(" · numa sala");
+                if (!optText(friend, "room_name").isEmpty()) meta.append(" (").append(friend.optString("room_name")).append(")");
+            }
+            if (friend.optInt("unread") > 0) meta.append(" · ").append(friend.optInt("unread")).append(" não lida(s)");
+            text(socialList, meta.toString(), 15);
+            LinearLayout actions = row(); socialList.addView(actions);
+            button(actions, "Conversar", () -> showDm(userId, name));
+            if (friend.optBoolean("in_room")) {
+                Button join = button(actions, "Entrar na sala", () -> call(object("action", "social_join_friend", "user_id", userId), joined -> {
+                    if (joined != null && joined.optBoolean("compat")) { compatDraft = ""; showCompat(joined); }
+                    else renderSocial(joined);
+                }));
+                join.setContentDescription("Entrar na sala de " + name);
+            }
+            button(actions, "Remover", () -> new AlertDialog.Builder(this).setTitle("Remover amigo?")
+                    .setMessage(name + " será removido só deste aparelho.")
+                    .setNegativeButton("Cancelar", null)
+                    .setPositiveButton("Remover", (dialog, which) -> socialCall(object("action", "social_remove_friend", "user_id", userId)))
+                    .show());
+        }
+        JSONArray requestsOut = data.optJSONArray("requests_out");
+        if (requestsOut != null && requestsOut.length() > 0) {
+            text(socialList, "Pedidos enviados", 18);
+            for (int i = 0; i < requestsOut.length(); i++) {
+                JSONObject request = requestsOut.optJSONObject(i);
+                String name = optText(request, "to_user_name");
+                text(socialList, "Aguardando " + (name.isEmpty() ? request.optString("to_user_id") : name) + " aceitar.", 13);
+            }
+        }
+    }
+
+    private void renderDm(JSONObject data) {
+        if (history == null) return;
+        String notice = optText(data, "notice");
+        if (!notice.isEmpty()) socialStatus.setText(notice);
+        JSONObject thread = data.optJSONObject("thread");
+        JSONArray messages = thread == null ? null : thread.optJSONArray("messages");
+        boolean unread = false;
+        for (int i = 0; messages != null && i < messages.length(); i++) {
+            JSONObject message = messages.optJSONObject(i);
+            if (!message.optBoolean("mine") && !"read".equals(message.optString("status"))) unread = true;
+        }
+        if (unread && selectedFriend != null) {
+            socialCall(object("action", "social_mark_read", "user_id", selectedFriend));
+        }
+        boolean atBottom = !messageScroll.canScrollVertically(1);
+        int offset = messageScroll.getScrollY();
+        history.removeAllViews();
+        if (messages == null || messages.length() == 0) {
+            history.setGravity(Gravity.BOTTOM);
+            text(history, "Ainda sem mensagens", 22);
+            text(history, "Dê um oi para " + selectedFriendName + ".", 12);
+            return;
+        }
+        history.setGravity(Gravity.TOP);
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject message = messages.optJSONObject(i);
+            boolean mine = message.optBoolean("mine");
+            LinearLayout entry = row(); entry.setGravity(Gravity.TOP);
+            entry.setPadding(0, dp(7), 0, dp(7));
+            entry.addView(avatar(mine ? localName : selectedFriendName, 36));
+            LinearLayout content = column();
+            LinearLayout.LayoutParams contentLayout = new LinearLayout.LayoutParams(0, -2, 1);
+            contentLayout.setMarginStart(dp(10)); entry.addView(content, contentLayout);
+            TextView name = label(mine ? "Você" : selectedFriendName, 13, false, style.accent);
+            name.setTypeface(style.body, android.graphics.Typeface.BOLD); content.addView(name);
+            TextView body = label(message.optString("content"), 14, false, style.ink);
+            body.setLineSpacing(dp(3), 1); body.setTextIsSelectable(true);
+            body.setPadding(0, dp(3), 0, 0); content.addView(body);
+            if (mine && !"sent".equals(message.optString("status"))) {
+                content.addView(label("read".equals(message.optString("status")) ? "Lida" : "Entregue", 10, false, style.muted));
+            }
+            history.addView(entry, new LinearLayout.LayoutParams(-1, -2));
+        }
+        ScrollView scroll = messageScroll;
+        LinearLayout content = history;
+        scroll.post(() -> scroll.scrollTo(0, atBottom ? content.getHeight() : offset));
+    }
+
+    private void renderAccount(JSONObject data) {
+        if (socialList == null) return;
+        JSONObject account = data.optJSONObject("account");
+        if (account == null) return;
+        StringBuilder status = new StringBuilder();
+        if (account.optBoolean("signed_in")) status.append("Conectado como ").append(account.optString("email")).append('\n');
+        if (!optText(account, "status").isEmpty()) status.append(account.optString("status")).append('\n');
+        if (!optText(account, "notice").isEmpty()) status.append(account.optString("notice")).append('\n');
+        if (!optText(account, "error").isEmpty()) status.append(account.optString("error"));
+        socialStatus.setText(status.toString().trim());
+        socialStatus.setTextColor(optText(account, "error").isEmpty() ? style.muted : LiraStyle.ERROR);
+        if (accountSubmit != null) accountSubmit.setEnabled(!account.optBoolean("busy"));
+        socialList.removeAllViews();
+        if (account.optBoolean("busy")) text(socialList, "Aguarde…", 13);
+        text(socialList, "Sincroniza só seu perfil e suas amizades do Lira (profile e friend:*). Outros dados da conta não são tocados.", 12);
+    }
+
+    private void showCompatVolumes() {
+        if (compatSnapshot == null) return;
+        LinearLayout form = column(); form.setPadding(dp(20), dp(8), dp(20), dp(8));
+        JSONArray roster = compatSnapshot.optJSONArray("roster");
+        JSONArray volumes = compatSnapshot.optJSONArray("peer_volumes");
+        String self = optText(compatSnapshot, "peer_id");
+        boolean any = false;
+        for (int i = 0; roster != null && i < roster.length(); i++) {
+            JSONObject member = roster.optJSONObject(i);
+            final String peerId = member.optString("id");
+            if (peerId.isEmpty() || peerId.equals(self)) continue;
+            any = true;
+            int percent = 100;
+            for (int j = 0; volumes != null && j < volumes.length(); j++) {
+                JSONObject volume = volumes.optJSONObject(j);
+                if (peerId.equals(volume.optString("peer_id"))) percent = volume.optInt("percent", 100);
+            }
+            text(form, "Volume de " + member.optString("name"), 14);
+            SeekBar seek = new SeekBar(this);
+            seek.setMax(200); seek.setProgress(percent);
+            seek.setContentDescription("Volume de " + member.optString("name"));
+            form.addView(seek, new LinearLayout.LayoutParams(-1, -2));
+            seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {}
+                @Override public void onStartTrackingTouch(SeekBar bar) {}
+                @Override public void onStopTrackingTouch(SeekBar bar) {
+                    call(object("action", "compat_volume", "peer_id", peerId, "percent", bar.getProgress()), MainActivity.this::renderCompat);
+                }
+            });
+        }
+        if (!any) text(form, "Nenhum outro participante na sala ainda.", 13);
+        text(form, "Volume da live (áudio da tela compartilhada)", 14);
+        SeekBar live = new SeekBar(this);
+        live.setMax(200); live.setProgress(compatSnapshot.optInt("live_volume", 100));
+        live.setContentDescription("Volume da live");
+        form.addView(live, new LinearLayout.LayoutParams(-1, -2));
+        live.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {}
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                call(object("action", "compat_live_volume", "percent", bar.getProgress()), MainActivity.this::renderCompat);
+            }
+        });
+        ScrollView scroll = new ScrollView(this); scroll.addView(form);
+        new AlertDialog.Builder(this).setTitle("Volumes").setView(scroll)
+                .setPositiveButton("Fechar", null).show();
+    }
+
+    private void showCompatAddFriend() {
+        if (compatSnapshot == null) return;
+        JSONArray roster = compatSnapshot.optJSONArray("roster");
+        String self = optText(compatSnapshot, "peer_id");
+        java.util.List<JSONObject> candidates = new java.util.ArrayList<>();
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        for (int i = 0; roster != null && i < roster.length(); i++) {
+            JSONObject member = roster.optJSONObject(i);
+            String gameId = optText(member, "game_id");
+            if (member.optString("id").equals(self) || !gameId.startsWith("u-")) continue;
+            candidates.add(member);
+            labels.add(member.optString("name"));
+        }
+        if (candidates.isEmpty()) {
+            notice("Ninguém nesta sala pode receber pedido de amizade agora.");
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Adicionar amigo")
+                .setItems(labels.toArray(new String[0]), (dialog, index) -> {
+                    JSONObject member = candidates.get(index);
+                    call(object("action", "social_add_friend", "user_id", member.optString("game_id"),
+                            "name", member.optString("name")), data -> {
+                        if (data != null) notice(optText(data, "notice"));
+                    });
+                }).show();
     }
 
     private void notice(String message) { if (!isDestroyed()) Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }

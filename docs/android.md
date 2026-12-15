@@ -28,11 +28,33 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
   do aparelho e indicador de tela recebida. O núcleo é o mesmo
   `src/lira_compat` validado no desktop (feature `lira-compat-transport`
   ligada em `android/rust/Cargo.toml`), com identidade P-256 própria
-  persistida no perfil. A mídia ainda não tem SFrame (`e2eeMedia: false`,
-  só DTLS-SRTP; a tela avisa). Compartilhar a tela do Android e hospedar
-  sala ficam fora. **Estado em 2026-12-08: pronto no código e testado no
-  host, APK ainda não compilado com essa integração** — compilar depois com
-  `scripts/Build-Android.ps1` ou o publicador local, como abaixo.
+  persistida no perfil. A mídia usa SFrame E2EE quando a sala negocia
+  (`e2ee_media` por par; a tela mostra “Mídia cifrada de ponta a ponta
+  (SFrame)” ou avisa quando algum par está sem). Na sala dá para escolher
+  o canal de voz (zonas/casas anunciadas), ajustar o **volume por usuário**
+  e o **volume da live** (botão Volumes, 0–200%, mesmo roteamento de ganho
+  do desktop) e **adicionar amigo** a partir do roster. Compartilhar a tela
+  do Android e hospedar sala ficam fora (ver lacunas abaixo).
+- **Salas disponíveis** (botão na tela inicial): mesma lista do desktop,
+  das mesmas três fontes — relay JSON `/rooms` do code.run, MQTT EMQX e
+  HiveMQ e `GET /published-rooms` do Servidor Lira — com badges de conexão
+  dos três relays, busca local e entrada pela lista (sala publicada sem
+  anfitrião ativo fica desabilitada com explicação). O Hub só conecta com a
+  tela aberta, para poupar bateria/dados.
+- **Amigos do Lira** (botão na tela inicial): código `u-…` próprio
+  (copiar/compartilhar), enviar pedido por código ou pelo roster da sala,
+  aceitar/recusar pedidos, presença online/na sala, DM cifrada com recibos
+  de entrega/leitura, entrar na sala do amigo (pelo anúncio do Hub ou via
+  `room-entry` cifrado) e remover amigo. O link de amigos é o mesmo do
+  desktop (PeerServer + WebRTC `json`, handshake E2EE com pin); pedidos/DMs
+  também chegam pela sala compat (`E2EE_DIRECT_ENVELOPE`) e pendências são
+  reenviadas quando o link autentica, como no desktop.
+- **Conta** (botão na tela inicial): entrar, criar conta com confirmação
+  por código de e-mail, recuperar senha (código + nova senha), sair e
+  sincronizar agora, pelo mesmo proxy `/account` do desktop. O sync toca só
+  `profile` e `friend:*`; outros itens da conta e chaves E2EE nunca são
+  lidos nem apagados. Nome e código de amigo restaurados da conta são
+  adotados no perfil local.
 
 O relay público começa desativado no celular para poupar bateria e dados. A
 O serviço de sinalização no code.run continua como catálogo inicial, sem ser um requisito quando há convites e
@@ -68,8 +90,16 @@ Parar a transmissão, trocar a fonte ou sair da chamada limpa a imagem e as
 estatísticas; quadros de uma decodificação anterior são descartados.
 A distribuição da live pela árvore P2P permanece ativa automaticamente fora de
 redes móveis (Wi-Fi/Ethernet) e é desativada automaticamente em dados móveis.
-Arquivos, câmera, iniciar uma transmissão de tela e chamadas privadas Android
-ficam fora desta versão. Ao entrar em um grupo, o Android recebe o histórico que os outros
+Lacunas restantes em relação ao desktop (documentadas, não fingidas):
+arquivos (a transferência é módulo só do desktop,
+`src/native-prototype/src/bin/native/files.rs`, fora do núcleo
+compartilhado; portar exige SAF + o protocolo de transferência no núcleo),
+câmera (o cliente convidado do núcleo só publica tela codificada, sem
+trilha de câmera), iniciar transmissão de tela do Android (exige
+MediaProjection + encoder AVC + ponte JNI de frames para
+`GuestHandle::send_screen_frame`, validação em aparelho real) e chamada
+privada 1:1 do grupo Clean (UI social libp2p só do desktop; no Android
+chega o aviso de chamada privada, sem atender/iniciar). Ao entrar em um grupo, o Android recebe o histórico que os outros
 participantes atualizados ainda têm em memória, com até 100 mensagens por sala
 em cada nó.
 
