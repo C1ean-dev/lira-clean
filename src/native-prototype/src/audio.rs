@@ -239,6 +239,10 @@ fn play_device(
     client.start_stream()?;
     while !stop.load(Relaxed) {
         let frames = client.get_available_space_in_frames()? as usize;
+        if frames == 0 {
+            let _ = event.wait_for_event(20);
+            continue;
+        }
         output.clear();
         mono.clear();
         mono.resize(frames, 0.0);

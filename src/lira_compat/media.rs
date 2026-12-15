@@ -8,10 +8,10 @@
 //!   data channel do host como `{__liraSignal:1, message:{type,src,dst,
 //!   payload}}` (o host encaminha entre convidados; link só existe depois
 //!   do `{__liraSignalHello:1}`);
-//! - metadata da chamada principal: `{e2eeMedia: boolean}`. Este cliente
-//!   **não** implementa SFrame ainda, então anuncia honestamente
-//!   `e2eeMedia: false` (o Lira aceita com alerta; só DTLS-SRTP protege).
-//!   Nunca anunciar `true` sem transformar os frames;
+//! - metadata da chamada principal: `{e2eeMedia: boolean}` — negociado como
+//!   `true` quando a sessão E2EE com o par já está estabelecida (SFrame AES-GCM
+//!   + prova DTLS `E2EE_CALL_SIGNAL`, compatível com `sframe.ts` e `mediaE2ee.ts`
+//!   do Lira). Nunca anunciar `true` sem transformar os frames;
 //! - voz Opus 48 kHz com FEC/DTX (`opusVoiceSdp.ts`:
 //!   `useinbandfec=1;packetlossperc=10;usedtx=1;maxaveragebitrate=48000`);
 //! - elegibilidade por zona igual ou proximidade no corredor (≤10 tiles,
@@ -84,14 +84,56 @@ impl MediaConfig {
 pub const MAX_VOICE_PCM_QUEUE_SAMPLES: usize = 48_000 / 2;
 
 struct VoicePcmInner {
-    queue: Mutex<VecDeque<i16>>,
+    queue: Mutex<VoicePcmRing>,
     microphone: AtomicBool,
 }
 
-/// Fonte compartilhada de PCM do microfone: quem captura (ex.: Android,
-/// blocos de 480 amostras a cada 10 ms) empurra com [`Self::push`] e o
-/// codificador de voz de cada chamada principal consome frames de
-/// 20 ms. Clonar compartilha a mesma fila/estado (é um `Arc`).
+struct VoicePcmRing {
+    samples: VecDeque<i16>,
+    /// Índice monotônico da primeira amostra atualmente em `samples`.
+    base_index: u64,
+}
+
+impl Default for VoicePcmRing {
+    fn default() -> Self {
+        Self {
+            samples: VecDeque::new(),
+            base_index: 0,
+        }
+    }
+}
+
+impl VoicePcmRing {
+    fn total_written(&self) -> u64 {
+        self.base_index + self.samples.len() as u64
+    }
+
+    fn clear(&mut self) {
+        self.base_index = self.total_written();
+        self.samples.clear();
+    }
+}
+
+/// Cursor independente por consumidor (um por chamada de áudio enviada),
+/// para que múltiplos pares ou `main` + `live-voice` nunca disputem nem
+/// roubem amostras da mesma fila do microfone.
+#[derive(Default)]
+pub struct VoicePcmCursor {
+    next_index: Option<u64>,
+    primed: bool,
+}
+
+/// Pré-buffer de envio do microfone (~30 ms) para absorver pequenas variações
+/// de fase entre o callback do WASAPI (10 ms) e o relógio do Opus (20 ms),
+/// evitando frames cortados com zeros (craquelado).
+const VOICE_SEND_PRIME_SAMPLES: u64 = 1_440;
+/// Acima de ~100 ms acumulados, adianta o cursor para manter a latência baixa.
+const VOICE_SEND_MAX_LAG_SAMPLES: u64 = 4_800;
+
+/// Fonte compartilhada de PCM do microfone: quem captura (ex.: WASAPI/Android,
+/// blocos de 480 amostras a cada 10 ms) empurra com [`Self::push`] e cada
+/// codificador de voz consome seus próprios frames de 20 ms via
+/// [`VoicePcmCursor`]. Clonar compartilha o mesmo anel/estado (é um `Arc`).
 ///
 /// O microfone começa **desligado**: `push` com ele desligado descarta
 /// as amostras e o codificador emite silêncio/DTX.
@@ -125,7 +167,7 @@ impl VoicePcmSource {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(VoicePcmInner {
-                queue: Mutex::new(VecDeque::new()),
+                queue: Mutex::new(VoicePcmRing::default()),
                 microphone: AtomicBool::new(false),
             }),
         }
@@ -145,8 +187,8 @@ impl VoicePcmSource {
     }
 
     pub fn clear(&self) {
-        if let Ok(mut queue) = self.inner.queue.lock() {
-            queue.clear();
+        if let Ok(mut ring) = self.inner.queue.lock() {
+            ring.clear();
         }
     }
 
@@ -154,7 +196,7 @@ impl VoicePcmSource {
         self.inner
             .queue
             .lock()
-            .map(|queue| queue.len())
+            .map(|ring| ring.samples.len())
             .unwrap_or_default()
     }
 
@@ -165,45 +207,120 @@ impl VoicePcmSource {
         if !self.microphone() || samples.is_empty() {
             return 0;
         }
-        let Ok(mut queue) = self.inner.queue.lock() else {
+        let Ok(mut ring) = self.inner.queue.lock() else {
             return 0;
         };
         // Reconfere sob a trava: um mute concorrente não deixa resto.
         if !self.microphone() {
-            queue.clear();
+            ring.clear();
             return 0;
         }
         let accepted = samples.len().min(MAX_VOICE_PCM_QUEUE_SAMPLES);
         let samples = &samples[samples.len() - accepted..];
-        let overflow = (queue.len() + accepted).saturating_sub(MAX_VOICE_PCM_QUEUE_SAMPLES);
+        let overflow = (ring.samples.len() + accepted).saturating_sub(MAX_VOICE_PCM_QUEUE_SAMPLES);
         if overflow > 0 {
-            let drain = overflow.min(queue.len());
-            queue.drain(..drain);
+            let drain = overflow.min(ring.samples.len());
+            ring.samples.drain(..drain);
+            ring.base_index = ring.base_index.saturating_add(drain as u64);
         }
-        queue.extend(samples.iter().copied());
+        ring.samples.extend(samples.iter().copied());
         accepted
     }
 
-    /// Retira até um frame de 20 ms para o codificador, completando
-    /// com silêncio o que faltar (jitter de captura não acumula
-    /// latência). Microfone desligado limpa a fila e devolve silêncio.
-    fn take_frame(&self) -> [i16; VOICE_FRAME_SAMPLES] {
+    /// Lê um frame completo de 20 ms (960 amostras) para um consumidor
+    /// específico sem interferir em outros pares.
+    ///
+    /// - Com microfone desligado, devolve `Some(silêncio)` (para manter o
+    ///   fluxo DTX/readiness);
+    /// - Com microfone ligado, devolve `None` enquanto não houver um frame
+    ///   completo pronto (evitando preencher meio frame com zeros/craquelado).
+    pub fn take_frame_for(
+        &self,
+        cursor: &mut VoicePcmCursor,
+    ) -> Option<[i16; VOICE_FRAME_SAMPLES]> {
+        if !self.microphone() {
+            cursor.next_index = None;
+            cursor.primed = false;
+            self.clear();
+            return Some([0_i16; VOICE_FRAME_SAMPLES]);
+        }
+        let Ok(mut ring) = self.inner.queue.lock() else {
+            return None;
+        };
+        if !self.microphone() {
+            ring.clear();
+            cursor.next_index = None;
+            cursor.primed = false;
+            return Some([0_i16; VOICE_FRAME_SAMPLES]);
+        }
+        let total = ring.total_written();
+        let next = match cursor.next_index {
+            Some(idx) if idx >= ring.base_index && idx <= total => idx,
+            _ => {
+                cursor.primed = false;
+                let start = total
+                    .saturating_sub(VOICE_SEND_PRIME_SAMPLES)
+                    .max(ring.base_index);
+                cursor.next_index = Some(start);
+                start
+            }
+        };
+        let mut available = total.saturating_sub(next);
+        if !cursor.primed {
+            if available < VOICE_SEND_PRIME_SAMPLES {
+                return None;
+            }
+            cursor.primed = true;
+        }
+        let mut read_index = next;
+        if available > VOICE_SEND_MAX_LAG_SAMPLES {
+            read_index = total.saturating_sub(VOICE_SEND_PRIME_SAMPLES);
+            available = total.saturating_sub(read_index);
+        }
+        if available < VOICE_FRAME_SAMPLES as u64 {
+            return None;
+        }
+        let offset = (read_index - ring.base_index) as usize;
+        let mut frame = [0_i16; VOICE_FRAME_SAMPLES];
+        for (i, slot) in frame.iter_mut().enumerate() {
+            if let Some(&sample) = ring.samples.get(offset + i) {
+                *slot = sample;
+            }
+        }
+        cursor.next_index = Some(read_index + VOICE_FRAME_SAMPLES as u64);
+        Some(frame)
+    }
+
+    /// Compatibilidade com o caminho síncrono/testes unitários: lê um frame
+    /// do cursor legado (preenchendo com zeros se incompleto).
+    fn take_frame(&self, cursor: &mut VoicePcmCursor) -> [i16; VOICE_FRAME_SAMPLES] {
         let mut frame = [0_i16; VOICE_FRAME_SAMPLES];
         if !self.microphone() {
+            cursor.next_index = None;
+            cursor.primed = false;
             self.clear();
             return frame;
         }
-        if let Ok(mut queue) = self.inner.queue.lock() {
+        if let Ok(mut ring) = self.inner.queue.lock() {
             if !self.microphone() {
-                queue.clear();
+                ring.clear();
+                cursor.next_index = None;
+                cursor.primed = false;
                 return frame;
             }
-            let count = queue.len().min(VOICE_FRAME_SAMPLES);
-            for sample in &mut frame[..count] {
-                if let Some(value) = queue.pop_front() {
-                    *sample = value;
+            let total = ring.total_written();
+            let read_index = match cursor.next_index {
+                Some(idx) if idx >= ring.base_index && idx <= total => idx,
+                _ => ring.base_index,
+            };
+            let offset = (read_index - ring.base_index) as usize;
+            let count = (total.saturating_sub(read_index) as usize).min(VOICE_FRAME_SAMPLES);
+            for (i, slot) in frame.iter_mut().take(count).enumerate() {
+                if let Some(&sample) = ring.samples.get(offset + i) {
+                    *slot = sample;
                 }
             }
+            cursor.next_index = Some(read_index + count as u64);
         }
         frame
     }
@@ -277,20 +394,28 @@ pub struct EncodedVideoFrame {
 // ---------------------------------------------------------- sinalização
 
 /// OFFER de mídia no formato PeerJS (`payload.type == "media"`).
-/// Metadata honesta: sem SFrame, `e2eeMedia: false`.
 pub fn media_offer_signal(dst: &str, connection_id: &str, sdp: &str) -> Value {
-    media_offer_signal_with_kind(dst, connection_id, sdp, "main")
+    media_offer_signal_with_options(dst, connection_id, sdp, "main", false)
 }
 
-/// Como `media_offer_signal`, mas declara o `kind` da chamada. O Lira usa
-/// `"live-voice"` para a auxiliar que carrega o microfone durante o
-/// compartilhamento de tela (`PeerManager.ts:3732-3750`); sem o campo, o
-/// receptor trata como `main` e descarta a voz.
+/// Como `media_offer_signal`, mas declara o `kind` da chamada (`"main"` ou
+/// `"live-voice"`).
 pub fn media_offer_signal_with_kind(
     dst: &str,
     connection_id: &str,
     sdp: &str,
     kind: &str,
+) -> Value {
+    media_offer_signal_with_options(dst, connection_id, sdp, kind, false)
+}
+
+/// OFFER de mídia declarando `kind` e `e2eeMedia` (SFrame ativo ou não).
+pub fn media_offer_signal_with_options(
+    dst: &str,
+    connection_id: &str,
+    sdp: &str,
+    kind: &str,
+    e2ee_media: bool,
 ) -> Value {
     serde_json::json!({
         "type": "OFFER",
@@ -298,7 +423,7 @@ pub fn media_offer_signal_with_kind(
         "payload": {
             "type": "media",
             "connectionId": connection_id,
-            "metadata": { "e2eeMedia": false, "kind": kind },
+            "metadata": { "e2eeMedia": e2ee_media, "kind": kind },
             "sdp": { "type": "offer", "sdp": sdp },
         },
     })
@@ -556,13 +681,14 @@ pub fn opus_voice_sdp(sdp: &str) -> String {
 
 /// Reordena os payload types da seção `m=video` por preferência
 /// H264 > VP9 > VP8 (depois os demais, na ordem original), como o
-/// `prioritizeCodecInSdp` do Lira com aceleração de hardware.
+/// `prioritizeCodecInSdp` do Lira com aceleração de hardware, e anuncia
+/// teto de banda `b=AS:15000` (15 Mbps) compatível com a tela em Full HD.
 pub fn prioritize_video_codecs_sdp(sdp: &str) -> String {
     let newline = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = sdp.split(newline).map(str::to_string).collect();
     let mut start = 0;
     while start < lines.len() {
-        let end = (start + 1..lines.len())
+        let mut end = (start + 1..lines.len())
             .find(|&index| lines[index].starts_with("m="))
             .unwrap_or(lines.len());
         if lines[start].starts_with("m=video ") {
@@ -592,6 +718,18 @@ pub fn prioritize_video_codecs_sdp(sdp: &str) -> String {
                 parts.extend(payloads);
                 lines[start] = parts.join(" ");
             }
+            if !lines[start..end].iter().any(|line| line.starts_with("b=")) {
+                let insert_at = if lines
+                    .get(start + 1)
+                    .is_some_and(|line| line.starts_with("c="))
+                {
+                    start + 2
+                } else {
+                    start + 1
+                };
+                lines.insert(insert_at, "b=AS:15000".to_string());
+                end += 1;
+            }
         }
         start = end;
     }
@@ -619,6 +757,7 @@ pub struct VoiceEncoder {
     tone_hz: Option<f32>,
     phase: f64,
     pcm: Option<VoicePcmSource>,
+    cursor: VoicePcmCursor,
 }
 
 impl VoiceEncoder {
@@ -645,6 +784,7 @@ impl VoiceEncoder {
             tone_hz,
             phase: 0.0,
             pcm,
+            cursor: VoicePcmCursor::default(),
         })
     }
 
@@ -661,12 +801,33 @@ impl VoiceEncoder {
             .map_err(|error| error.to_string())
     }
 
-    /// Próximo frame Opus de 20 ms.
+    /// Próximo frame Opus de 20 ms (modo bloqueante/determinístico para testes).
     pub fn next_frame(&mut self) -> Result<Vec<u8>, String> {
         if let Some(source) = &self.pcm {
-            let pcm = source.take_frame();
+            let pcm = source.take_frame(&mut self.cursor);
             return self.encode_pcm(&pcm);
         }
+        self.next_tone_or_silence()
+    }
+
+    /// Próximo frame Opus pronto para envio em tempo real. Com microfone ativo,
+    /// devolve `Ok(None)` enquanto não houver 960 amostras completas no anel
+    /// (evitando preencher metade do frame com zeros e craquelar a voz).
+    pub fn next_ready_frame(&mut self, force_silence: bool) -> Result<Option<Vec<u8>>, String> {
+        if force_silence {
+            self.cursor = VoicePcmCursor::default();
+            return self.encode_pcm(&[0_i16; VOICE_FRAME_SAMPLES]).map(Some);
+        }
+        if let Some(source) = &self.pcm {
+            let Some(pcm) = source.take_frame_for(&mut self.cursor) else {
+                return Ok(None);
+            };
+            return self.encode_pcm(&pcm).map(Some);
+        }
+        self.next_tone_or_silence().map(Some)
+    }
+
+    fn next_tone_or_silence(&mut self) -> Result<Vec<u8>, String> {
         let mut pcm = [0_i16; VOICE_FRAME_SAMPLES];
         if let Some(hz) = self.tone_hz {
             let step = 2.0 * std::f64::consts::PI * f64::from(hz) / 48_000.0;
@@ -1116,14 +1277,51 @@ mod tests {
         let big = vec![7_i16; MAX_VOICE_PCM_QUEUE_SAMPLES + 960];
         assert_eq!(source.push(&big), MAX_VOICE_PCM_QUEUE_SAMPLES);
         assert_eq!(source.queued_samples(), MAX_VOICE_PCM_QUEUE_SAMPLES);
-        let frame = source.take_frame();
+        let mut cursor = VoicePcmCursor::default();
+        let frame = source.take_frame(&mut cursor);
         assert!(frame.iter().all(|sample| *sample == 7));
 
         // Mute limpa a fila e volta a descartar.
         source.set_microphone(false);
         assert_eq!(source.queued_samples(), 0);
         assert_eq!(source.push(&[1000; 480]), 0);
-        assert!(source.take_frame().iter().all(|sample| *sample == 0));
+        assert!(
+            source
+                .take_frame(&mut cursor)
+                .iter()
+                .all(|sample| *sample == 0)
+        );
+    }
+
+    #[test]
+    fn pcm_source_ring_serves_independent_cursors_without_zero_padding() {
+        let source = VoicePcmSource::new();
+        source.set_microphone(true);
+        let mut cursor_a = VoicePcmCursor::default();
+        let mut cursor_b = VoicePcmCursor::default();
+
+        // 10 ms (480 amostras) não completa o pré-buffer nem 1 frame de 20 ms:
+        // nunca preenche metade com zeros.
+        source.push(&[1234_i16; 480]);
+        assert!(source.take_frame_for(&mut cursor_a).is_none());
+        assert!(source.take_frame_for(&mut cursor_b).is_none());
+
+        // 30 ms acumulados (1440 amostras): ambos os cursores leem exatamente
+        // o mesmo primeiro frame completo sem roubar amostras um do outro.
+        source.push(&[1234_i16; 480]);
+        source.push(&[5678_i16; 480]);
+        let frame_a = source.take_frame_for(&mut cursor_a).unwrap();
+        let frame_b = source.take_frame_for(&mut cursor_b).unwrap();
+        assert_eq!(frame_a, frame_b);
+        assert!(frame_a.iter().all(|&s| s == 1234));
+
+        // Só restam 480 amostras: ainda não emite o próximo frame.
+        assert!(source.take_frame_for(&mut cursor_a).is_none());
+        source.push(&[5678_i16; 480]);
+        let frame_a2 = source.take_frame_for(&mut cursor_a).unwrap();
+        let frame_b2 = source.take_frame_for(&mut cursor_b).unwrap();
+        assert_eq!(frame_a2, frame_b2);
+        assert!(frame_a2.iter().all(|&s| s == 5678));
     }
 
     #[test]

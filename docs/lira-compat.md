@@ -81,19 +81,25 @@ chat de grupo cifrado de ponta a ponta (Sender Keys), heartbeat e saída
 limpa. Do mapa sincronizado pelo host, o cliente nativo guarda apenas
 os identificadores e nomes das áreas de voz. Não renderiza mapa nem assets.
 
-### Entrar numa chamada em uma casa
+### Entrar numa chamada em uma zona ou casa
 
-No Windows, selecione a casa em **Canais de voz**. No Android, toque em
-**Voz** e escolha a casa. Os nomes dos ocupantes aparecem junto ao local.
-Se a pessoa estiver num cômodo, escolha **Casa · Cômodo**. Para voltar,
-selecione **Corredor Geral**. A escolha da voz é independente do chat.
-Na interface web, escolha a casa na lista de canais e use **Entrar na chamada**.
+No Windows, selecione a zona ou casa em **Canais de voz**. No Android,
+toque em **Voz** e escolha o local. Os nomes dos ocupantes aparecem junto
+ao local. Se a pessoa estiver num cômodo, escolha **Casa · Cômodo**. Para
+voltar, selecione **Corredor Geral**. A escolha da voz é independente do
+chat. Na interface web, escolha a zona ou casa na lista de canais e use
+**Entrar na chamada**.
 
-O Lira identifica a casa por `currentHouseId` e sua área principal por
-`currentZoneId = house-zone-<id>`. Um cômodo usa o próprio ID de zona.
-Se o mapa ultrapassar o limite do canal JSON, o cliente nativo usa a
-presença para mostrar as casas ocupadas pelo ID, junto aos nomes das
-pessoas. Nesse caso, uma casa vazia pode não aparecer até alguém entrar.
+O canal de dados da sala usa `serialization: "binary"` (BinaryPack do
+PeerJS com remontagem de chunks acima de 16.300 bytes), recebendo o
+`MAP_SYNC` completo e edições ao vivo (`MAP_EDIT` e `ROOM_LOCK_TOGGLE`).
+Para manter baixo consumo, apenas os metadados de voz (`zones`, casas em
+`furniture` e `houseInteriors.{name, zones}`) são materializados; grades
+de pisos/paredes e `CUSTOM_ASSETS_SYNC` são pulados no decoder. O Lira
+identifica a casa por `currentHouseId` e sua área principal por
+`currentZoneId = house-zone-<id>`, enquanto zonas comuns usam apenas
+`currentZoneId`. Se a presença chegar antes do mapa, o cliente mostra as
+zonas e casas ocupadas até o `MAP_SYNC` completar.
 
 Voz/tela mesh: aceita e inicia chamadas PeerJS `media` com participantes
 elegíveis (mesma casa e zona ou corredor a ≤10 tiles), negociação
@@ -115,22 +121,21 @@ perfil que o codificador do Clean realmente produz e o que o
 `getH264ProfileScore` do Lira prefere.
 Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
 
-Sem mapa 2D (`MAP_SYNC` não cabe no canal JSON), o convidado se posiciona
-sozinho na posição do host ao entrar na sala — corredor quando o host está
-no corredor, ou a mesma zona **e casa** quando o host está dentro de uma
-casa. Sem isso o convidado ficava sem zona, logo inelegível no
-`arePlayersCallEligible` do Lira, e o host com `enforceAuthorization`
-descartava a chamada: era a assimetria "o Lira escuta o Clean, o Clean não
-escuta o Lira".
+Ao entrar na sala, o convidado se posiciona junto ao host — corredor
+quando o host está no corredor, ou a mesma zona **e casa** quando o host
+está dentro de uma zona ou casa. Sem isso o convidado ficava sem zona,
+logo inelegível no `arePlayersCallEligible` do Lira, e o host com
+`enforceAuthorization` descartava a chamada: era a assimetria "o Lira
+escuta o Clean, o Clean não escuta o Lira".
 
 ## O que falta
 
 - Hospedar sala (host estrela, MAP_SYNC, moderação) — hoje só convidado.
-- **SFrame/mídia E2EE**: não implementado. O cliente anuncia
-  honestamente `e2eeMedia: false` nas chamadas que disca (o Lira aceita
-  com alerta; só DTLS-SRTP protege a mídia) e recusa chamada recebida
-  com `e2eeMedia: true`, rediscando com `false`. Nunca anunciar `true`
-  sem transformar os frames. Pendência de segurança explícita.
+- **SFrame/mídia E2EE**: implementado em `src/lira_compat/sframe.rs` e
+  integrado ao transporte (`e2eeMedia: true` com AES-256-GCM por frame —
+  Opus, H.264 Annex-B com escape RBSP 0x03 e VP8/VP9 — + prova DTLS
+  assinada `E2EE_CALL_SIGNAL` compatível com `mediaE2ee.ts` do Lira).
+  Se algum par remoto negociar sem SFrame, o cliente sinaliza isso na UI.
 - Áudio de tela separado (o áudio do sistema da tela ainda não é
   capturado/enviado; só a voz), VP9 só conta frames (sem reconstruir
   bitstream), tela enviada só H264.
@@ -151,8 +156,6 @@ escuta o Lira".
   publicador) e validar no aparelho/rede real; deps nativas novas
   (`opus`, `webrtc`, `aws-lc-rs`) ainda não foram cross-compiladas para
   `aarch64-linux-android`.
-- BinaryPack: se um dia o host exigir, implementar codec; hoje o offer
-  declara `json`, que o PeerJS do host aceita.
 
 ## Decisões de segurança e limites
 
@@ -164,15 +167,13 @@ escuta o Lira".
   plano de participante é descartado (só sistema via host).
 - Limites duros de payload de peer (tamanho, ids, nomes, conteúdo,
   skip de ratchet, filas) antes de trabalho cripto — PC fraco e anti-DoS.
-- Armadilha PeerJS: o default do Lira é BinaryPack, mas quem oferece
-  escolhe a serialização; o JSON do PeerJS viaja como frame **binário**
-  SCTP e mensagens ≥ 16300 bytes são recusadas pelo serializer (sem
-  chunking no modo json). Mapa/assets grandes do host não chegam — o que
-  para o cliente leve é aceitável — e nosso envio respeita o teto
-  (`send_dc` recusa acima de 16299 bytes; sinal de mídia embutido grande
-  demais cai para o PeerServer). O erro `Message too big for JSON
-  channel` no host ao conectar é o MAP_SYNC/assets dele sendo recusado
-  pelo serializer json, não mensagem nossa.
+- Armadilha PeerJS: o canal da sala usa `serialization: "binary"`
+  (BinaryPack + chunks `{ __peerData, n, total, data }` em
+  `src/lira_compat/binarypack.rs`) para receber `MAP_SYNC` completo sem o
+  teto de 16.300 bytes do modo `json` (que permanece no transporte de
+  amigos em `friends_transport.rs`). O decoder impõe limites rígidos de
+  memória (16 MiB / 1024 chunks), pula grades `floors`/`walls` e ignora
+  `CUSTOM_ASSETS_SYNC`/`INDIVIDUAL_LIBRARY` sem alocar árvore JSON.
 - Armadilha webrtc-rs: `set_local_description` recusa SDP transformado
   (`ErrSDPDoesNotMatchOffer`). O transform de voz/vídeo do Lira vai só
   no SDP enviado ao par (como o `sdpTransform` do PeerJS); localmente

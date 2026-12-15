@@ -17,12 +17,15 @@ fica em Configurações → Conta. Sem conta, tudo funciona local.
   (`wss://broker.hivemq.com:8884/mqtt`) e o relay JSON do próprio
   signaling (`wss://p01--lira--tj9yvq5j5cgs.code.run/rooms`, tópico
   MQTT equivalente `lira_public_hub/events`).
-- O Clean implementa os **três relays**: o JSON (espera `READY`
-  protocolVersion 1, envia `QUERY_ROOMS`, refresh ~3 s) e os dois
-  MQTT públicos (cliente MQTT 3.1.1 mínimo sobre WSS, assina
-  `lira_public_hub/events` QoS 0, ping 30 s), todos alimentando o
-  mesmo diretório com verificação/pin/prune; badges mostram o
-  status real de cada relay; reconexão com backoff 2→30 s.
+- O Clean implementa os **três relays** (JSON `/rooms` e os dois
+  MQTT públicos) e também sincroniza as **salas publicadas no
+  servidor Lira** (`GET https://p01--lira--tj9yvq5j5cgs.code.run/published-rooms`,
+  mesmo endpoint de `PublishedRoomsService.listPublishedRooms`),
+  mesclando-as no diretório (inclusive salas com `0 online`,
+  exibidas com o badge `Servidor Lira`). Quando a sala publicada
+  possui anfitrião ativo, `Entrar` conecta como convidado; quando
+  está em `0 online`, a UI informa que ela precisa de um anfitrião
+  ativo no Lira normal.
   Sondagem ao vivo em 2026-12-09: 1 sala pública (“Vila friends”)
   visível no JSON e no EMQX; HiveMQ deu timeout a partir da VM de
   desenvolvimento.
@@ -200,12 +203,12 @@ fica em Configurações → Conta. Sem conta, tudo funciona local.
 
 ## Casas e zonas
 
-Para falar com alguém em uma casa, selecione o local da pessoa em
+Para falar com alguém em uma zona ou casa, selecione o local em
 **Canais de voz** no Windows ou em **Voz** no Android. Veja como
-[entrar numa chamada em uma casa](lira-compat.md#entrar-numa-chamada-em-uma-casa).
+[entrar numa chamada em uma zona ou casa](lira-compat.md#entrar-numa-chamada-em-uma-zona-ou-casa).
 
-O Clean lê os nomes das áreas no `MAP_SYNC`. Quando o mapa excede
-o limite de aproximadamente 16 KB do canal JSON, a lista ainda mostra
-casas ocupadas com base em `currentHouseId` e `currentZoneId` dos
-participantes. O Clean ainda não oferece a opção de bater na porta
-de uma zona trancada (`ROOM_KNOCK_REQUEST/RESPONSE`).
+O Clean usa a serialização `binary` (BinaryPack com chunks) do PeerJS no
+canal da sala, recebendo `MAP_SYNC`, `MAP_EDIT` e `ROOM_LOCK_TOGGLE`
+completos para listar zonas (inclusive vazias), casas e cômodos com seus
+nomes reais. O Clean ainda não oferece a opção de bater na porta de uma
+zona trancada (`ROOM_KNOCK_REQUEST/RESPONSE`).

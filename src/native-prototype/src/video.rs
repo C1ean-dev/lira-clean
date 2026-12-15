@@ -295,9 +295,12 @@ impl GraphicsCaptureApiHandler for Capture {
         if source_width == 0 || source_height == 0 {
             return Ok(());
         }
-        let Some([mut width, mut height]) =
-            scaled_dimensions(source_width, source_height, SHARE_MAX_WIDTH, SHARE_MAX_HEIGHT)
-        else {
+        let Some([mut width, mut height]) = scaled_dimensions(
+            source_width,
+            source_height,
+            SHARE_MAX_WIDTH,
+            SHARE_MAX_HEIGHT,
+        ) else {
             return Ok(());
         };
         let mode = self
@@ -379,8 +382,8 @@ impl GraphicsCaptureApiHandler for Capture {
         )?;
         // Keep headroom under the Internet video budget when a detailed image
         // requires a larger JPEG. The capture source can also update less often.
-        let interval = Duration::from_secs_f64(jpeg.len() as f64 / 110_000.0)
-            .max(SHARE_FRAME_INTERVAL);
+        let interval =
+            Duration::from_secs_f64(jpeg.len() as f64 / 110_000.0).max(SHARE_FRAME_INTERVAL);
         self.next_frame = Some(now + interval);
         self.output.media_at(Kind::Picture, jpeg, now);
         Ok(())

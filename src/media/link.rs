@@ -60,6 +60,8 @@ pub struct Incoming {
     pub window_level: f32,
     pub voice_level: f32,
     pub screen_datagram: bool,
+    voice_gain: Option<f32>,
+    live_gain: Option<f32>,
     enhancement_at: Option<Instant>,
     picture_arrivals: VecDeque<(Instant, usize)>,
     window_audio: VecDeque<f32>,
@@ -78,13 +80,29 @@ impl Incoming {
             ..Self::default()
         }
     }
+    pub fn voice_gain(&self) -> f32 {
+        self.voice_gain.unwrap_or(1.0)
+    }
+
+    pub fn set_voice_gain(&mut self, gain: f32) {
+        self.voice_gain = Some(gain.clamp(0.0, 2.0));
+    }
+
+    pub fn live_gain(&self) -> f32 {
+        self.live_gain.unwrap_or(1.0)
+    }
+
+    pub fn set_live_gain(&mut self, gain: f32) {
+        self.live_gain = Some(gain.clamp(0.0, 2.0));
+    }
+
     pub fn next_sample(&mut self) -> f32 {
         self.next_sample_with_voice(true)
     }
 
     pub fn next_sample_with_voice(&mut self, voice_enabled: bool) -> f32 {
-        let voice = self.voice_audio.pop_front().unwrap_or_default();
-        let window = self.window_audio.pop_front().unwrap_or_default();
+        let voice = self.voice_audio.pop_front().unwrap_or_default() * self.voice_gain();
+        let window = self.window_audio.pop_front().unwrap_or_default() * self.live_gain();
         (if voice_enabled {
             voice + window
         } else {
@@ -109,8 +127,12 @@ impl Incoming {
         match kind {
             Kind::Join => self.joined = true,
             Kind::Leave => {
+                let voice_gain = self.voice_gain;
+                let live_gain = self.live_gain;
                 *self = Self {
                     connected: true,
+                    voice_gain,
+                    live_gain,
                     ..Self::default()
                 }
             }
@@ -221,9 +243,10 @@ impl Incoming {
 
     pub(super) fn mix(&mut self, samples: &mut [f32], voice: bool, now: Instant) {
         let cursor = self.playout.audio_cursor(now, samples.len());
+        let live_gain = self.live_gain();
         for (offset, sample) in samples.iter_mut().enumerate() {
             let timed = cursor.map_or(0.0, |cursor| {
-                self.playout.sample(cursor.saturating_add(offset as i64))
+                self.playout.sample(cursor.saturating_add(offset as i64)) * live_gain
             });
             *sample += (self.next_sample_with_voice(voice) + timed).clamp(-1.0, 1.0);
         }

@@ -309,6 +309,40 @@ impl Media {
         }
     }
 
+    pub fn peer_volume(&self, id: &str) -> u16 {
+        self.peers()
+            .into_iter()
+            .find(|peer| peer.person.id == id)
+            .and_then(|peer| peer.incoming.lock().ok().map(|inc| inc.voice_gain()))
+            .map_or(100, |gain| (gain * 100.0).round() as u16)
+    }
+
+    pub fn set_peer_volume(&self, id: &str, percent: u16) {
+        let gain = f32::from(percent.min(200)) / 100.0;
+        if let Some(peer) = self.peers().into_iter().find(|peer| peer.person.id == id)
+            && let Ok(mut incoming) = peer.incoming.lock()
+        {
+            incoming.set_voice_gain(gain);
+        }
+    }
+
+    pub fn live_volume(&self, id: &str) -> u16 {
+        self.peers()
+            .into_iter()
+            .find(|peer| peer.person.id == id)
+            .and_then(|peer| peer.incoming.lock().ok().map(|inc| inc.live_gain()))
+            .map_or(100, |gain| (gain * 100.0).round() as u16)
+    }
+
+    pub fn set_live_volume(&self, id: &str, percent: u16) {
+        let gain = f32::from(percent.min(200)) / 100.0;
+        if let Some(peer) = self.peers().into_iter().find(|peer| peer.person.id == id)
+            && let Ok(mut incoming) = peer.incoming.lock()
+        {
+            incoming.set_live_gain(gain);
+        }
+    }
+
     pub fn set_datagrams(&self, enabled: bool) {
         self.hub.set_datagrams(enabled);
     }

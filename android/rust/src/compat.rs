@@ -402,6 +402,7 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
                 .retain(|peer| !(peer.peer_id == peer_id && peer.kind == kind));
             playback.remove_peer(&peer_id);
         }
+        GuestEvent::DirectMessage { .. } | GuestEvent::DirectReceipt { .. } => {}
         GuestEvent::System(text) => {
             let content = capped(text.trim(), 512);
             if content.is_empty() {

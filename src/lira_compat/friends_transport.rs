@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -32,6 +33,7 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
+use super::binarypack::{self, ChunkAssembler, IncomingFrame};
 use super::friends::{
     DmWire, E2eeKind, FriendPacket, Presence, Receipt, RoomEntry, bye_packet, dm_packet,
     e2ee_hello_packet, e2ee_packet, friend_peer_id, ping_packet, presence_packet, receipt_packet,
@@ -42,9 +44,12 @@ use super::transport::{
 };
 use super::{
     IceServer, Identity, PairwiseRatchets, PeerSignal, SessionManager, build_answer_signal,
-    build_candidate_signal, build_heartbeat_signal, build_offer_signal, default_stun_servers,
-    dtls_fingerprint_from_sdp, parse_peer_signal, random_uuid_v4,
+    build_candidate_signal, build_heartbeat_signal, build_offer_signal_with_serialization,
+    default_stun_servers, dtls_fingerprint_from_sdp, parse_peer_signal, random_uuid_v4,
 };
+
+const PUBLIC_SIGNALING_WSS: &str = "wss://0.peerjs.com/peerjs";
+const MAX_FRIEND_FRAME_BYTES: usize = 64 * 1024;
 
 const TICK: Duration = Duration::from_secs(1);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
@@ -277,12 +282,42 @@ enum Internal {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkSerialization {
+    Binary,
+    Json,
+}
+
+impl LinkSerialization {
+    fn from_offer(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("json") {
+            Self::Json
+        } else {
+            // PeerJS `peer.connect(..., { reliable: true })` usa `binary` por padrão.
+            Self::Binary
+        }
+    }
+}
+
+fn next_chunk_id(counter: &AtomicU32) -> u32 {
+    loop {
+        let current = counter.fetch_add(1, Ordering::Relaxed);
+        if current != 0 {
+            return current;
+        }
+    }
+}
+
 struct Link {
     connection_id: String,
+    tier: usize,
+    serialization: LinkSerialization,
     outgoing: bool,
     open: bool,
     pc: Arc<RTCPeerConnection>,
     channel: Option<Arc<RTCDataChannel>>,
+    chunks: ChunkAssembler,
+    next_chunk_id: AtomicU32,
     local_dtls: Option<String>,
     remote_dtls: Option<String>,
     remote_set: bool,
@@ -295,16 +330,23 @@ struct Link {
 
 type WsSenderSlot = Arc<Mutex<Option<WsSender>>>;
 
+struct SignalingTierState {
+    url: Option<String>,
+    ws_sender: WsSenderSlot,
+    registered: bool,
+    retry_at: Option<tokio::time::Instant>,
+    backoff: Duration,
+}
+
 struct Manager {
     config: FriendsConfig,
     ice_servers: Vec<IceServer>,
     api: webrtc::api::API,
     events: mpsc::Sender<FriendsEvent>,
     internal_tx: mpsc::Sender<Internal>,
-    ws_sender: WsSenderSlot,
-    signaling_registered: bool,
-    signaling_retry_at: Option<tokio::time::Instant>,
-    signaling_backoff: Duration,
+    tiers: Vec<SignalingTierState>,
+    signaling_announced: bool,
+    dial_tier: BTreeMap<String, usize>,
     links: BTreeMap<String, Link>,
     redial: BTreeMap<String, (usize, tokio::time::Instant)>,
     sessions: SessionManager,
@@ -324,12 +366,27 @@ struct Manager {
 }
 
 impl Manager {
+    fn any_tier_registered(&self) -> bool {
+        self.tiers.iter().any(|tier| tier.registered)
+    }
+
+    async fn sync_signaling_status(&mut self) {
+        let registered = self.any_tier_registered();
+        if registered != self.signaling_announced {
+            self.signaling_announced = registered;
+            self.emit(FriendsEvent::Signaling(registered)).await;
+        }
+    }
+
     async fn emit(&self, event: FriendsEvent) {
         let _ = self.events.send(event).await;
     }
 
-    async fn send_signal(&self, value: &Value) -> Result<(), String> {
-        let mut slot = self.ws_sender.lock().await;
+    async fn send_signal(&self, tier: usize, value: &Value) -> Result<(), String> {
+        let Some(state) = self.tiers.get(tier) else {
+            return Err("PeerServer inválido".to_string());
+        };
+        let mut slot = state.ws_sender.lock().await;
         let Some(sender) = slot.as_mut() else {
             return Err("PeerServer desconectado".to_string());
         };
@@ -343,16 +400,22 @@ impl Manager {
             .map_err(|error| format!("envio ao PeerServer falhou: {error}"))
     }
 
-    async fn connect_signaling(&mut self) -> Option<mpsc::Receiver<String>> {
+    async fn connect_signaling_tier(&mut self, tier: usize) -> Option<mpsc::Receiver<String>> {
+        let url = self.tiers.get(tier)?.url.clone();
         let peer_id = friend_peer_id(&self.config.user_id);
-        match connect_websocket(self.config.signaling_url.as_deref(), &peer_id).await {
+        match connect_websocket(url.as_deref(), &peer_id).await {
             Ok((sender, incoming)) => {
-                *self.ws_sender.lock().await = Some(sender);
+                if let Some(state) = self.tiers.get(tier) {
+                    *state.ws_sender.lock().await = Some(sender);
+                }
                 Some(incoming)
             }
             Err(error) => {
-                self.emit(FriendsEvent::Error(format!("Amigos do Lira: {error}")))
-                    .await;
+                // Só reporta erro se nenhum outro servidor de sinalização estiver ativo.
+                if !self.any_tier_registered() && tier == 0 {
+                    self.emit(FriendsEvent::Error(format!("Amigos do Lira: {error}")))
+                        .await;
+                }
                 None
             }
         }
@@ -401,16 +464,32 @@ impl Manager {
             .channel
             .clone()
             .ok_or_else(|| "amigo desconectado".to_string())?;
-        let bytes = serde_json::to_vec(value).map_err(|_| "serialização".to_string())?;
-        if bytes.len() > MAX_JSON_MESSAGE_BYTES {
-            return Err("mensagem acima do teto JSON do PeerJS".to_string());
+        match link.serialization {
+            LinkSerialization::Binary => {
+                let frames =
+                    binarypack::encode_frames(value, || next_chunk_id(&link.next_chunk_id))
+                        .map_err(|error| format!("serialização BinaryPack: {error}"))?;
+                for frame in frames {
+                    channel
+                        .send(&Bytes::from(frame))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            }
+            LinkSerialization::Json => {
+                let bytes = serde_json::to_vec(value).map_err(|_| "serialização".to_string())?;
+                if bytes.len() > MAX_JSON_MESSAGE_BYTES {
+                    return Err("mensagem acima do teto JSON do PeerJS".to_string());
+                }
+                // JSON do PeerJS é frame binário, não texto.
+                channel
+                    .send(&Bytes::from(bytes))
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
         }
-        // JSON do PeerJS é frame binário, não texto.
-        channel
-            .send(&Bytes::from(bytes))
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
     }
 
     async fn send_presence_to(&mut self, user_id: &str) {
@@ -482,7 +561,7 @@ impl Manager {
         let tx = self.internal_tx.clone();
         let (user, connection) = (user_id.to_string(), connection_id.to_string());
         channel.on_message(Box::new(move |message| {
-            if message.data.len() <= MAX_JSON_MESSAGE_BYTES {
+            if message.data.len() <= MAX_FRIEND_FRAME_BYTES {
                 let _ = tx.try_send(Internal::Message {
                     user_id: user.clone(),
                     connection_id: connection.clone(),
@@ -515,8 +594,15 @@ impl Manager {
         &mut self,
         user_id: &str,
         connection_id: &str,
+        tier: usize,
+        serialization: LinkSerialization,
         outgoing: bool,
     ) -> Result<Arc<RTCPeerConnection>, String> {
+        let ws_sender = self
+            .tiers
+            .get(tier)
+            .map(|state| state.ws_sender.clone())
+            .ok_or_else(|| "PeerServer inválido".to_string())?;
         let config: RTCConfiguration =
             rtc_configuration(&self.ice_servers, self.config.ice_relay_only);
         let pc = Arc::new(
@@ -529,7 +615,6 @@ impl Manager {
         // descarta CANDIDATE de conexão que ainda não conhece).
         let gate: Arc<Mutex<Option<Vec<Value>>>> = Arc::new(Mutex::new(Some(Vec::new())));
         {
-            let ws_sender = self.ws_sender.clone();
             let peer_id = friend_peer_id(user_id);
             let connection = connection_id.to_string();
             let gate = gate.clone();
@@ -600,7 +685,7 @@ impl Manager {
                 let message_tx = internal_tx.clone();
                 let (message_user, message_connection) = (user.clone(), connection.clone());
                 channel.on_message(Box::new(move |message| {
-                    if message.data.len() <= MAX_JSON_MESSAGE_BYTES {
+                    if message.data.len() <= MAX_FRIEND_FRAME_BYTES {
                         let _ = message_tx.try_send(Internal::Message {
                             user_id: message_user.clone(),
                             connection_id: message_connection.clone(),
@@ -639,10 +724,14 @@ impl Manager {
             user_id.to_string(),
             Link {
                 connection_id: connection_id.to_string(),
+                tier,
+                serialization,
                 outgoing,
                 open: false,
                 pc: pc.clone(),
                 channel: None,
+                chunks: ChunkAssembler::default(),
+                next_chunk_id: AtomicU32::new(1),
                 local_dtls: None,
                 remote_dtls: None,
                 remote_set: false,
@@ -661,24 +750,34 @@ impl Manager {
             return;
         };
         let connection_id = link.connection_id.clone();
+        let tier = link.tier;
         let gate = link.candidate_gate.clone();
         let queued = gate.lock().await.take().unwrap_or_default();
         for candidate in queued {
             let _ = self
-                .send_signal(&build_candidate_signal(
-                    &friend_peer_id(user_id),
-                    &connection_id,
-                    candidate,
-                ))
+                .send_signal(
+                    tier,
+                    &build_candidate_signal(&friend_peer_id(user_id), &connection_id, candidate),
+                )
                 .await;
         }
     }
 
+    fn pick_dial_tier(&self, user_id: &str) -> Option<usize> {
+        let preferred = self.dial_tier.get(user_id).copied().unwrap_or(0);
+        if self.tiers.get(preferred).is_some_and(|t| t.registered) {
+            return Some(preferred);
+        }
+        self.tiers.iter().position(|t| t.registered)
+    }
+
     async fn dial(&mut self, user_id: &str) {
+        let Some(tier) = self.pick_dial_tier(user_id) else {
+            return;
+        };
         if user_id == self.config.user_id
             || self.links.contains_key(user_id)
             || self.links.len() >= MAX_LINKS
-            || !self.signaling_registered
         {
             return;
         }
@@ -689,7 +788,15 @@ impl Manager {
         let Ok(uuid) = random_uuid_v4() else { return };
         let connection_id = format!("dc_{}", uuid.replace('-', ""));
         let result = async {
-            let pc = self.new_pc(user_id, &connection_id, true).await?;
+            let pc = self
+                .new_pc(
+                    user_id,
+                    &connection_id,
+                    tier,
+                    LinkSerialization::Binary,
+                    true,
+                )
+                .await?;
             let channel = pc
                 .create_data_channel(
                     &connection_id,
@@ -719,12 +826,16 @@ impl Manager {
             if let Some(link) = self.links.get_mut(user_id) {
                 link.local_dtls = dtls_fingerprint_from_sdp(&local_sdp);
             }
-            self.send_signal(&build_offer_signal(
-                &friend_peer_id(user_id),
-                &connection_id,
-                &local_sdp,
-                serde_json::json!({}),
-            ))
+            self.send_signal(
+                tier,
+                &build_offer_signal_with_serialization(
+                    &friend_peer_id(user_id),
+                    &connection_id,
+                    &local_sdp,
+                    serde_json::json!({}),
+                    "binary",
+                ),
+            )
             .await?;
             Ok::<(), String>(())
         }
@@ -738,7 +849,14 @@ impl Manager {
         }
     }
 
-    async fn handle_offer(&mut self, src: &str, connection_id: &str, sdp: &str) {
+    async fn handle_offer(
+        &mut self,
+        tier: usize,
+        src: &str,
+        connection_id: &str,
+        serialization: &str,
+        sdp: &str,
+    ) {
         let Some(user_id) = user_id_from_friend_peer_id(src) else {
             return;
         };
@@ -759,8 +877,12 @@ impl Manager {
         if self.links.len() >= MAX_LINKS {
             return;
         }
+        self.dial_tier.insert(user_id.clone(), tier);
+        let mode = LinkSerialization::from_offer(serialization);
         let result = async {
-            let pc = self.new_pc(&user_id, connection_id, false).await?;
+            let pc = self
+                .new_pc(&user_id, connection_id, tier, mode, false)
+                .await?;
             if let Some(link) = self.links.get_mut(&user_id) {
                 link.remote_dtls = dtls_fingerprint_from_sdp(sdp);
             }
@@ -796,7 +918,7 @@ impl Manager {
             if let Some(link) = self.links.get_mut(&user_id) {
                 link.local_dtls = dtls_fingerprint_from_sdp(&local_sdp);
             }
-            self.send_signal(&build_answer_signal(src, connection_id, &local_sdp))
+            self.send_signal(tier, &build_answer_signal(src, connection_id, &local_sdp))
                 .await?;
             Ok::<(), String>(())
         }
@@ -807,35 +929,42 @@ impl Manager {
         }
     }
 
-    async fn handle_signal(&mut self, text: &str) {
+    async fn handle_signal(&mut self, tier: usize, text: &str) {
         match parse_peer_signal(text) {
             Ok(PeerSignal::Open { .. }) => {
-                if !self.signaling_registered {
-                    self.signaling_registered = true;
-                    self.signaling_backoff = Duration::from_secs(2);
-                    self.emit(FriendsEvent::Signaling(true)).await;
+                if let Some(state) = self.tiers.get_mut(tier) {
+                    state.registered = true;
+                    state.backoff = Duration::from_secs(2);
                 }
+                self.sync_signaling_status().await;
             }
             Ok(PeerSignal::IdTaken) => {
-                self.emit(FriendsEvent::Error(
-                    "Seu código de amigo já está em uso em outra janela do Lira. Feche a outra janela para usar amigos aqui."
-                        .to_string(),
-                ))
-                .await;
-                self.drop_signaling(Duration::from_secs(30)).await;
+                if tier == 0 {
+                    self.emit(FriendsEvent::Error(
+                        "Seu código de amigo já está em uso em outra janela do Lira. Feche a outra janela para usar amigos aqui."
+                            .to_string(),
+                    ))
+                    .await;
+                }
+                self.drop_signaling_tier(tier, Duration::from_secs(30))
+                    .await;
             }
             Ok(PeerSignal::Error { message }) => {
-                self.emit(FriendsEvent::Error(format!("Amigos do Lira: {message}")))
-                    .await;
+                if !self.any_tier_registered() {
+                    self.emit(FriendsEvent::Error(format!("Amigos do Lira: {message}")))
+                        .await;
+                }
             }
             Ok(PeerSignal::Offer {
                 src,
                 connection_id,
                 connection_type,
+                serialization,
                 sdp,
                 ..
             }) if connection_type == "data" => {
-                self.handle_offer(&src, &connection_id, &sdp).await;
+                self.handle_offer(tier, &src, &connection_id, &serialization, &sdp)
+                    .await;
             }
             Ok(PeerSignal::Answer {
                 src,
@@ -847,7 +976,11 @@ impl Manager {
                     return;
                 };
                 let pc = match self.links.get_mut(&user_id) {
-                    Some(link) if link.connection_id == connection_id && !link.remote_set => {
+                    Some(link)
+                        if link.tier == tier
+                            && link.connection_id == connection_id
+                            && !link.remote_set =>
+                    {
                         link.remote_dtls = dtls_fingerprint_from_sdp(&sdp);
                         link.remote_set = true;
                         Some((link.pc.clone(), std::mem::take(&mut link.queued_candidates)))
@@ -875,7 +1008,7 @@ impl Manager {
                     return;
                 };
                 let pc = match self.links.get_mut(&user_id) {
-                    Some(link) if link.connection_id == connection_id => {
+                    Some(link) if link.tier == tier && link.connection_id == connection_id => {
                         if link.remote_set {
                             Some(link.pc.clone())
                         } else {
@@ -895,33 +1028,96 @@ impl Manager {
             }
             Ok(PeerSignal::Expire { src }) | Ok(PeerSignal::Leave { src }) => {
                 if let Some(user_id) = user_id_from_friend_peer_id(&src)
-                    && self.links.get(&user_id).is_some_and(|link| !link.open)
+                    && self
+                        .links
+                        .get(&user_id)
+                        .is_some_and(|link| link.tier == tier && !link.open)
                 {
                     self.close_link(&user_id, false).await;
-                    self.schedule_redial(&user_id);
+                    // Se o amigo não está nesse servidor de sinalização e há outro
+                    // tier registrado (ex.: render -> public 0.peerjs.com), tenta
+                    // o próximo imediatamente antes de entrar em backoff.
+                    let next_tier = (tier + 1) % self.tiers.len().max(1);
+                    if next_tier != tier
+                        && self.tiers.get(next_tier).is_some_and(|t| t.registered)
+                        && self.dial_tier.get(&user_id).copied().unwrap_or(0) == tier
+                    {
+                        self.dial_tier.insert(user_id.clone(), next_tier);
+                        self.dial(&user_id).await;
+                    } else {
+                        self.dial_tier.insert(user_id.clone(), 0);
+                        self.schedule_redial(&user_id);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    async fn drop_signaling(&mut self, retry_in: Duration) {
-        let was_registered = self.signaling_registered;
-        self.signaling_registered = false;
-        *self.ws_sender.lock().await = None;
-        self.signaling_retry_at = Some(tokio::time::Instant::now() + retry_in);
-        if was_registered {
-            self.emit(FriendsEvent::Signaling(false)).await;
+    async fn drop_signaling_tier(&mut self, tier: usize, retry_in: Duration) {
+        if let Some(state) = self.tiers.get_mut(tier) {
+            state.registered = false;
+            *state.ws_sender.lock().await = None;
+            state.retry_at = Some(tokio::time::Instant::now() + retry_in);
         }
+        self.sync_signaling_status().await;
     }
 
     async fn handle_packet(&mut self, user_id: &str, data: &[u8]) {
-        if let Some(link) = self.links.get_mut(user_id) {
-            link.last_heard = tokio::time::Instant::now();
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(data) else {
-            return;
+        let serialization = match self.links.get_mut(user_id) {
+            Some(link) => {
+                link.last_heard = tokio::time::Instant::now();
+                link.serialization
+            }
+            None => return,
         };
+        let value = match serialization {
+            LinkSerialization::Binary => {
+                let assembled = match binarypack::classify_frame(data) {
+                    Ok(IncomingFrame::Close) => {
+                        self.close_link(user_id, true).await;
+                        return;
+                    }
+                    Ok(IncomingFrame::Chunk(chunk)) => {
+                        let Some(full) = self
+                            .links
+                            .get_mut(user_id)
+                            .and_then(|link| link.chunks.push(chunk))
+                        else {
+                            return;
+                        };
+                        Some(full)
+                    }
+                    Ok(IncomingFrame::Message) => None,
+                    Err(_) => {
+                        // Compatibilidade: se o par enviou JSON cru, aceita.
+                        let Ok(val) = serde_json::from_slice::<Value>(data) else {
+                            return;
+                        };
+                        return self.handle_decoded_packet(user_id, val).await;
+                    }
+                };
+                let payload_bytes = assembled.as_deref().unwrap_or(data);
+                let Ok(val) = binarypack::unpack_value(payload_bytes) else {
+                    return;
+                };
+                val
+            }
+            LinkSerialization::Json => {
+                let Ok(val) = serde_json::from_slice::<Value>(data) else {
+                    return;
+                };
+                if val.pointer("/__peerData/type").and_then(Value::as_str) == Some("close") {
+                    self.close_link(user_id, true).await;
+                    return;
+                }
+                val
+            }
+        };
+        self.handle_decoded_packet(user_id, value).await;
+    }
+
+    async fn handle_decoded_packet(&mut self, user_id: &str, value: Value) {
         let Some(packet) = FriendPacket::parse(&value, user_id, &self.config.user_id, now_ms())
         else {
             return;
@@ -1128,7 +1324,7 @@ impl Manager {
 
     async fn tick(&mut self) {
         let now = tokio::time::Instant::now();
-        if self.signaling_registered {
+        if self.any_tier_registered() {
             let contacts = self.config.contacts.clone();
             for contact in contacts {
                 if self.links.contains_key(&contact) {
@@ -1192,11 +1388,14 @@ impl Manager {
                 ));
             }
         }
-        if self.signaling_registered
-            && now.duration_since(self.last_ws_heartbeat) >= Duration::from_secs(20)
-        {
+        if now.duration_since(self.last_ws_heartbeat) >= Duration::from_secs(20) {
             self.last_ws_heartbeat = now;
-            let _ = self.send_signal(&build_heartbeat_signal()).await;
+            let heartbeat = build_heartbeat_signal();
+            for tier_idx in 0..self.tiers.len() {
+                if self.tiers[tier_idx].registered {
+                    let _ = self.send_signal(tier_idx, &heartbeat).await;
+                }
+            }
         }
     }
 }
@@ -1220,16 +1419,32 @@ pub fn spawn_friends(config: FriendsConfig, events: mpsc::Sender<FriendsEvent>) 
         settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
         let api = APIBuilder::new().with_setting_engine(settings).build();
         let (internal_tx, mut internal_rx) = mpsc::channel::<Internal>(256);
+        let tier_urls: Vec<Option<String>> = match &config.signaling_url {
+            Some(url) => vec![Some(url.clone())],
+            None => vec![None, Some(PUBLIC_SIGNALING_WSS.to_string())],
+        };
+        let now = tokio::time::Instant::now();
+        let tiers: Vec<SignalingTierState> = tier_urls
+            .into_iter()
+            .map(|url| SignalingTierState {
+                url,
+                ws_sender: Arc::new(Mutex::new(None)),
+                registered: false,
+                retry_at: Some(now),
+                backoff: Duration::from_secs(2),
+            })
+            .collect();
+        let (ws_signal_tx, mut ws_signal_rx) = mpsc::channel::<(usize, Option<String>)>(128);
+        let mut tier_connected = vec![false; tiers.len()];
         let mut manager = Manager {
             config,
             ice_servers,
             api,
             events,
             internal_tx,
-            ws_sender: Arc::new(Mutex::new(None)),
-            signaling_registered: false,
-            signaling_retry_at: Some(tokio::time::Instant::now()),
-            signaling_backoff: Duration::from_secs(2),
+            tiers,
+            signaling_announced: false,
+            dial_tier: BTreeMap::new(),
             links: BTreeMap::new(),
             redial: BTreeMap::new(),
             sessions: SessionManager::new(),
@@ -1237,10 +1452,9 @@ pub fn spawn_friends(config: FriendsConfig, events: mpsc::Sender<FriendsEvent>) 
             authenticated: BTreeSet::new(),
             presence_shared: BTreeSet::new(),
             pending_room_entries: BTreeMap::new(),
-            last_presence_sent: tokio::time::Instant::now(),
-            last_ws_heartbeat: tokio::time::Instant::now(),
+            last_presence_sent: now,
+            last_ws_heartbeat: now,
         };
-        let mut ws_incoming: Option<mpsc::Receiver<String>> = None;
         let mut ticker = tokio::time::interval(TICK);
         loop {
             tokio::select! {
@@ -1404,41 +1618,61 @@ pub fn spawn_friends(config: FriendsConfig, events: mpsc::Sender<FriendsEvent>) 
                         None => return,
                     }
                 }
-                signal = async {
-                    match ws_incoming.as_mut() {
-                        Some(incoming) => incoming.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                Some((tier, signal)) = ws_signal_rx.recv() => {
                     match signal {
-                        Some(text) => manager.handle_signal(&text).await,
+                        Some(text) => manager.handle_signal(tier, &text).await,
                         None => {
-                            ws_incoming = None;
-                            if manager.signaling_retry_at
-                                .is_none_or(|at| at <= tokio::time::Instant::now())
-                            {
-                                let backoff = manager.signaling_backoff;
-                                manager.signaling_backoff =
+                            if let Some(slot) = tier_connected.get_mut(tier) {
+                                *slot = false;
+                            }
+                            let needs_backoff = manager
+                                .tiers
+                                .get(tier)
+                                .is_some_and(|state| {
+                                    state
+                                        .retry_at
+                                        .is_none_or(|at| at <= tokio::time::Instant::now())
+                                });
+                            if needs_backoff {
+                                let backoff = manager.tiers[tier].backoff;
+                                manager.tiers[tier].backoff =
                                     (backoff * 2).min(Duration::from_secs(30));
-                                manager.drop_signaling(backoff).await;
-                            } else {
+                                manager.drop_signaling_tier(tier, backoff).await;
+                            } else if let Some(state) = manager.tiers.get_mut(tier) {
                                 // Retry já agendado (ex.: ID-TAKEN 30 s).
-                                manager.signaling_registered = false;
-                                *manager.ws_sender.lock().await = None;
+                                state.registered = false;
+                                *state.ws_sender.lock().await = None;
+                                manager.sync_signaling_status().await;
                             }
                         }
                     }
                 }
                 _ = ticker.tick() => {
-                    if ws_incoming.is_none()
-                        && manager.signaling_retry_at.is_some_and(|at| at <= tokio::time::Instant::now())
-                    {
-                        manager.signaling_retry_at = None;
-                        ws_incoming = manager.connect_signaling().await;
-                        if ws_incoming.is_none() {
-                            let backoff = manager.signaling_backoff;
-                            manager.signaling_backoff = (backoff * 2).min(Duration::from_secs(30));
-                            manager.signaling_retry_at = Some(tokio::time::Instant::now() + backoff);
+                    let now = tokio::time::Instant::now();
+                    for tier in 0..manager.tiers.len() {
+                        let due = !tier_connected[tier]
+                            && manager.tiers[tier].retry_at.is_some_and(|at| at <= now);
+                        if !due {
+                            continue;
+                        }
+                        manager.tiers[tier].retry_at = None;
+                        if let Some(mut incoming) = manager.connect_signaling_tier(tier).await {
+                            tier_connected[tier] = true;
+                            let tx = ws_signal_tx.clone();
+                            tokio::spawn(async move {
+                                while let Some(text) = incoming.recv().await {
+                                    if tx.send((tier, Some(text))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                let _ = tx.send((tier, None)).await;
+                            });
+                        } else {
+                            let backoff = manager.tiers[tier].backoff;
+                            manager.tiers[tier].backoff =
+                                (backoff * 2).min(Duration::from_secs(30));
+                            manager.tiers[tier].retry_at =
+                                Some(tokio::time::Instant::now() + backoff);
                         }
                     }
                     manager.tick().await;
@@ -1455,6 +1689,27 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    #[test]
+    fn link_serialization_defaults_to_binary_and_respects_json() {
+        assert_eq!(LinkSerialization::from_offer(""), LinkSerialization::Binary);
+        assert_eq!(
+            LinkSerialization::from_offer("binary"),
+            LinkSerialization::Binary
+        );
+        assert_eq!(
+            LinkSerialization::from_offer("default"),
+            LinkSerialization::Binary
+        );
+        assert_eq!(
+            LinkSerialization::from_offer("json"),
+            LinkSerialization::Json
+        );
+        assert_eq!(
+            LinkSerialization::from_offer("JSON"),
+            LinkSerialization::Json
+        );
+    }
 
     /// Dois managers reais conversando por PeerServer fake em
     /// loopback: presença mútua, DM cifrada pelo ratchet e

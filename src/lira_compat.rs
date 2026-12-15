@@ -29,12 +29,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+pub mod binarypack;
 pub mod friends;
 #[cfg(feature = "lira-compat-transport")]
 pub mod friends_transport;
 pub mod hub;
 #[cfg(feature = "lira-compat-transport")]
 pub mod media;
+pub mod sframe;
 #[cfg(feature = "lira-compat-transport")]
 pub mod transport;
 
@@ -44,6 +46,7 @@ pub const SIGNALING_HOST: &str = "p01--lira--tj9yvq5j5cgs.code.run";
 pub const SIGNALING_HTTPS: &str = "https://p01--lira--tj9yvq5j5cgs.code.run";
 pub const PEERJS_WSS: &str = "wss://p01--lira--tj9yvq5j5cgs.code.run/peerjs";
 pub const ROOMS_WSS: &str = "wss://p01--lira--tj9yvq5j5cgs.code.run/rooms";
+pub const PUBLISHED_ROOMS_HTTPS: &str = "https://p01--lira--tj9yvq5j5cgs.code.run/published-rooms";
 pub const TURN_CREDENTIALS_URL: &str = "https://p01--lira--tj9yvq5j5cgs.code.run/turn/credentials";
 pub const TURN_METERED_URL: &str =
     "https://p01--lira--tj9yvq5j5cgs.code.run/turn/metered-credentials";
@@ -744,9 +747,18 @@ pub struct VerifiedRoomAnnouncement {
     pub last_heartbeat: i64,
     pub zones_count: u64,
     pub is_official: bool,
+    /// `true` quando a sala está publicada no servidor Lira (`/published-rooms`).
+    pub is_server_published: bool,
     pub announcement_id: Option<String>,
     /// Timestamp assinado do evento (frescor ±20 s já conferido).
     pub timestamp: i64,
+}
+
+impl VerifiedRoomAnnouncement {
+    /// Indica se há um anfitrião ativo pronto para receber conexões PeerJS.
+    pub fn has_active_host(&self) -> bool {
+        !self.host_peer_id.is_empty() && (!self.is_server_published || self.player_count > 0)
+    }
 }
 
 /// Verifica um anúncio do Hub `/rooms` (ANNOUNCE_ROOM/HEARTBEAT assinado):
@@ -881,6 +893,7 @@ pub fn verify_hub_announcement(event: &Value, now_ms: i64) -> Result<VerifiedRoo
             last_heartbeat: 0,
             zones_count: 0,
             is_official: false,
+            is_server_published: false,
             announcement_id: None,
             timestamp,
         });
@@ -998,6 +1011,10 @@ fn hub_announcement_fields(
             .get("isOfficial")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        is_server_published: room_info
+            .get("isServerPublished")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         announcement_id: match room_info.get("announcementId") {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if !text.is_empty() && text.chars().count() <= 512 => {
@@ -1064,6 +1081,7 @@ pub fn parse_unsigned_hub_announcement(
             last_heartbeat: 0,
             zones_count: 0,
             is_official: false,
+            is_server_published: false,
             announcement_id: None,
             timestamp,
         });
@@ -1073,6 +1091,100 @@ pub fn parse_unsigned_hub_announcement(
         .and_then(Value::as_object)
         .ok_or(CompatError::Invalid("hub roomInfo"))?;
     hub_announcement_fields(room_info, event_kind, timestamp, None)
+}
+
+/// Limite de salas aceitas na resposta de `GET /published-rooms`.
+pub const MAX_PUBLISHED_ROOMS: usize = 512;
+
+/// Extrai e valida a lista de salas publicadas no servidor Lira
+/// (`GET /published-rooms` → `{ "rooms": [ ... ] }`), espelhando
+/// `PublishedRoomsService.listPublishedRooms` do Lira normal.
+/// Entradas inválidas são ignoradas individualmente.
+pub fn parse_published_rooms_response(value: &Value, now_ms: i64) -> Vec<VerifiedRoomAnnouncement> {
+    let Some(items) = value.get("rooms").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut rooms = Vec::with_capacity(items.len().min(MAX_PUBLISHED_ROOMS));
+    for item in items.iter().take(MAX_PUBLISHED_ROOMS) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(raw_code) = obj.get("code").and_then(Value::as_str) else {
+            continue;
+        };
+        let room_code = raw_code.trim().to_ascii_uppercase();
+        if !valid_room_code(&room_code) {
+            continue;
+        }
+        let clean_text = |key: &str, max_chars: usize| -> Option<String> {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.chars().count() <= max_chars)
+                .map(str::to_string)
+        };
+        let count_or = |key: &str, fallback: u64| -> u64 {
+            obj.get(key)
+                .and_then(Value::as_u64)
+                .filter(|count| *count <= 100_000)
+                .unwrap_or(fallback)
+        };
+        let time_or = |key: &str, fallback: i64| -> i64 {
+            obj.get(key)
+                .and_then(Value::as_i64)
+                .filter(|time| *time >= 0)
+                .unwrap_or(fallback)
+        };
+        let player_count = count_or("playerCount", 0);
+        let max_players = count_or("maxPlayers", 25);
+        let raw_host_id = clean_text("hostId", MAX_ID_LEN).unwrap_or_default();
+        let host_peer_id = if raw_host_id.is_empty() || player_count == 0 {
+            String::new()
+        } else {
+            hub_announcement_peer_id(&raw_host_id, &room_code)
+        };
+        let host_key_fp = obj
+            .get("hostKeyFp")
+            .or_else(|| obj.get("ownerKeyFp"))
+            .and_then(Value::as_str)
+            .filter(|fp| valid_fingerprint(fp))
+            .map(str::to_string);
+        let color = clean_text("color", 64).unwrap_or_else(|| "#4c6ef5".to_string());
+        let host_color = clean_text("hostColor", 64)
+            .or_else(|| clean_text("ownerColor", 64))
+            .unwrap_or_else(|| color.clone());
+        let host_name = clean_text("hostName", 512)
+            .or_else(|| clean_text("ownerName", 512))
+            .unwrap_or_else(|| "Anfitrião".to_string());
+        let name = clean_text("name", 512).unwrap_or_else(|| "Sala Publicada".to_string());
+        let description = clean_text("description", 512).unwrap_or_default();
+        let created_at = time_or("createdAt", now_ms);
+        let last_heartbeat = time_or("lastHeartbeat", now_ms);
+        rooms.push(VerifiedRoomAnnouncement {
+            kind: HubEventKind::Announce,
+            room_code,
+            host_peer_id,
+            host_name,
+            host_key_fp,
+            player_count,
+            max_players,
+            name,
+            description,
+            host_color,
+            color,
+            created_at,
+            last_heartbeat,
+            zones_count: count_or("zonesCount", 0),
+            is_official: obj
+                .get("isOfficial")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            is_server_published: true,
+            announcement_id: None,
+            timestamp: last_heartbeat,
+        });
+    }
+    rooms
 }
 
 // ------------------------------------------------------- handshake e sessão
@@ -2519,6 +2631,16 @@ pub fn parse_peer_signal(text: &str) -> Result<PeerSignal> {
 }
 
 pub fn build_offer_signal(dst: &str, connection_id: &str, sdp: &str, metadata: Value) -> Value {
+    build_offer_signal_with_serialization(dst, connection_id, sdp, metadata, "json")
+}
+
+pub fn build_offer_signal_with_serialization(
+    dst: &str,
+    connection_id: &str,
+    sdp: &str,
+    metadata: Value,
+    serialization: &str,
+) -> Value {
     serde_json::json!({
         "type": "OFFER",
         "dst": dst,
@@ -2527,7 +2649,7 @@ pub fn build_offer_signal(dst: &str, connection_id: &str, sdp: &str, metadata: V
             "connectionId": connection_id,
             "label": connection_id,
             "reliable": true,
-            "serialization": "json",
+            "serialization": serialization,
             "metadata": metadata,
             "sdp": { "type": "offer", "sdp": sdp },
         },

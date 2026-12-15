@@ -198,9 +198,86 @@ pub fn avatar(ui: &mut Ui, name: &str, size: f32, theme: &Theme) {
         rect.center(),
         Align2::CENTER_CENTER,
         initials(name),
-        pixel(16.0),
+        pixel((size * 0.5).clamp(11.0, 17.0)),
         theme.accent,
     );
+}
+
+pub fn avatar_with_status(
+    ui: &mut Ui,
+    name: &str,
+    size: f32,
+    online: bool,
+    ring_bg: Color32,
+    theme: &Theme,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let radius = (size * 0.24).clamp(6.0, 10.0);
+    ui.painter().rect(
+        rect,
+        radius,
+        CONTROL,
+        Stroke::new(1.0_f32, theme.rule),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initials(name),
+        pixel((size * 0.46).clamp(11.0, 17.0)),
+        theme.accent,
+    );
+    let dot_center = pos2(rect.right() - 2.5, rect.bottom() - 2.5);
+    let dot_r = (size * 0.11).clamp(3.0, 4.2);
+    ui.painter().circle_filled(dot_center, dot_r + 1.8, ring_bg);
+    ui.painter().circle_filled(
+        dot_center,
+        dot_r,
+        if online {
+            ONLINE
+        } else {
+            theme.muted.gamma_multiply(0.55)
+        },
+    );
+}
+
+pub fn status_dot(ui: &mut Ui, radius: f32, color: Color32) {
+    let side = radius * 2.0 + 2.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    ui.painter().circle_filled(rect.center(), radius, color);
+}
+
+pub fn lock_icon(ui: &mut Ui, size: f32, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let s = size / 16.0;
+    let pt = |x: f32, y: f32| pos2(rect.left() + x * s, rect.top() + y * s);
+    let stroke = Stroke::new((1.2 * s).max(1.0), color);
+    let body = Rect::from_min_max(pt(3.0, 7.5), pt(13.0, 14.5));
+    ui.painter()
+        .rect_stroke(body, 2.0 * s, stroke, StrokeKind::Inside);
+    let shackle: Vec<Pos2> = (0..=8)
+        .map(|i| {
+            let angle = std::f32::consts::PI * (i as f32 / 8.0);
+            pt(8.0 - 2.8 * angle.cos(), 7.5 - 3.8 * angle.sin())
+        })
+        .collect();
+    ui.painter().line(shackle, stroke);
+    response
+}
+
+pub fn check_icon(ui: &mut Ui, size: f32, double: bool, color: Color32) -> Response {
+    let width = if double { size * 1.35 } else { size };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, size), Sense::hover());
+    let s = size / 16.0;
+    let pt = |x: f32, y: f32| pos2(rect.left() + x * s, rect.top() + y * s);
+    let stroke = Stroke::new((1.25 * s).max(1.0), color);
+    ui.painter()
+        .line(vec![pt(2.5, 8.5), pt(6.0, 12.0), pt(13.0, 4.5)], stroke);
+    if double {
+        ui.painter()
+            .line(vec![pt(8.5, 12.0), pt(11.5, 12.0), pt(18.5, 4.5)], stroke);
+    }
+    response
 }
 
 pub fn empty(ui: &mut Ui, title: &str, description: &str, icon: Icon, theme: &Theme) {
@@ -223,6 +300,8 @@ pub enum Icon {
     Theme(usize),
     Send,
     Chat,
+    Globe,
+    Channels,
     Settings,
     Microphone(bool),
     Headphones(bool),
@@ -241,26 +320,47 @@ impl Icon {
         round: bool,
         theme: &Theme,
     ) -> Response {
+        self.button_selected(ui, label, size, round, false, theme)
+    }
+
+    pub fn button_selected(
+        self,
+        ui: &mut Ui,
+        label: &str,
+        size: f32,
+        round: bool,
+        selected: bool,
+        theme: &Theme,
+    ) -> Response {
         let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        response.widget_info(|| {
+            if selected {
+                WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), true, label)
+            } else {
+                WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label)
+            }
+        });
         let hovered = response.hovered() || response.has_focus();
         let radius = if round { size / 2.0 } else { 8.0 };
-        let fill = if hovered {
+        let fill = if selected {
+            theme.accent.gamma_multiply(0.18)
+        } else if hovered {
             CONTROL
         } else {
             Color32::TRANSPARENT
         };
-        let border = if hovered {
+        let border = if selected || hovered {
             theme.accent
         } else {
             theme.rule.gamma_multiply(0.78)
         };
-        if hovered || !matches!(self, Self::Lira) {
+        let border_width = if selected { 1.4_f32 } else { 1.0_f32 };
+        if selected || hovered || !matches!(self, Self::Lira) {
             ui.painter().rect(
                 rect,
                 radius,
                 fill,
-                Stroke::new(1.0_f32, border),
+                Stroke::new(border_width, border),
                 StrokeKind::Inside,
             );
         }
@@ -362,7 +462,7 @@ impl Icon {
         response.on_hover_text(label)
     }
 
-    fn paint(&self, ui: &Ui, rect: Rect, ink: Color32) {
+    pub fn paint(&self, ui: &Ui, rect: Rect, ink: Color32) {
         let painter = ui.painter();
         let point = |x: f32, y: f32| {
             pos2(
@@ -470,6 +570,28 @@ impl Icon {
                 ]);
                 path(&[(6., 9.), (18., 9.)]);
                 path(&[(6., 13.), (14., 13.)]);
+            }
+            Self::Globe => {
+                circle(12., 12., 9.);
+                path(&[(3., 12.), (21., 12.)]);
+                let mut left_meridian = [(0.0_f32, 0.0_f32); 13];
+                let mut right_meridian = [(0.0_f32, 0.0_f32); 13];
+                for i in 0..13 {
+                    let t = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0);
+                    let dx = 4.2 * t.cos();
+                    let y = 12.0 + 9.0 * t.sin();
+                    left_meridian[i] = (12.0 - dx, y);
+                    right_meridian[i] = (12.0 + dx, y);
+                }
+                path(&left_meridian);
+                path(&right_meridian);
+            }
+            Self::Channels => {
+                path(&[(3., 4.), (21., 4.), (21., 20.), (3., 20.), (3., 4.)]);
+                path(&[(9., 4.), (9., 20.)]);
+                path(&[(12., 8.), (18., 8.)]);
+                path(&[(12., 12.), (18., 12.)]);
+                path(&[(12., 16.), (18., 16.)]);
             }
             Self::Settings => {
                 path(&[

@@ -547,21 +547,29 @@ impl Decoder {
         if self.svc { 2 } else { 1 }
     }
 
-    /// Decoder para H.264 Annex-B recebido de fora (tela do Lira normal):
-    /// a fonte pode ser maior que a prévia, então a saída é reduzida para
-    /// caber em 960×540 mantendo a proporção. As dimensões da fonte vêm
-    /// do SPS (ver [`h264_dimensions`]).
-    pub fn new_annex_b(width: u16, height: u16) -> Option<Self> {
+    /// Dimensões de saída do decoder H.264 Annex-B: preserva até Full HD
+    /// (1920×1080) e reduz fontes maiores (ex.: 4K) mantendo a proporção.
+    pub fn annex_b_output_size(width: u16, height: u16) -> Option<[u16; 2]> {
         if !(16..=3840).contains(&width) || !(16..=2160).contains(&height) {
             return None;
         }
-        let scale = (960.0 / f32::from(width))
-            .min(540.0 / f32::from(height))
+        let scale = (1920.0 / f32::from(width))
+            .min(1080.0 / f32::from(height))
             .min(1.0);
         let out_width = ((f32::from(width) * scale) as u16 & !1).max(2);
         let out_height = ((f32::from(height) * scale) as u16 & !1).max(2);
+        Some([out_width, out_height])
+    }
+
+    /// Decoder para H.264 Annex-B recebido de fora (tela do Lira normal):
+    /// preserva até Full HD (1920×1080) mantendo a proporção. Quando a fonte já
+    /// está dentro de 1920×1080, decodifica na resolução nativa sem reescalar.
+    pub fn new_annex_b(width: u16, height: u16) -> Option<Self> {
+        let [out_width, out_height] = Self::annex_b_output_size(width, height)?;
         let max_pixels = u32::from(width) * u32::from(height);
-        Self::start_scaled(width, height, out_width, out_height, false, max_pixels)
+        Self::start_scaled(
+            width, height, out_width, out_height, false, max_pixels, 2, 8,
+        )
     }
 
     pub fn source_size(&self) -> [u16; 2] {
@@ -569,9 +577,10 @@ impl Decoder {
     }
 
     fn start(width: u16, height: u16, svc: bool) -> Option<Self> {
-        Self::start_scaled(width, height, width, height, svc, 327_680)
+        Self::start_scaled(width, height, width, height, svc, 327_680, 1, 2)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_scaled(
         width: u16,
         height: u16,
@@ -579,50 +588,50 @@ impl Decoder {
         out_height: u16,
         svc: bool,
         max_pixels: u32,
+        threads: u8,
+        input_queue: usize,
     ) -> Option<Self> {
-        let scale = OsString::from(format!("scale={out_width}:{out_height}"));
         let max_pixels = max_pixels.to_string();
-        let mut process = Process(
-            command()
-                .ok()?
-                .args([
-                    "-flags",
-                    "low_delay",
-                    "-threads",
-                    "1",
-                    "-max_pixels",
-                    &max_pixels,
-                    "-probesize",
-                    "32",
-                    "-analyzeduration",
-                    "0",
-                    "-f",
-                    if svc { "ivf" } else { "h264" },
-                    "-i",
-                    "pipe:0",
-                    "-an",
-                    "-vf",
-                ])
-                .arg(scale)
-                .args([
-                    "-threads",
-                    "1",
-                    "-pix_fmt",
-                    "rgb24",
-                    "-fps_mode",
-                    "passthrough",
-                    "-flush_packets",
-                    "1",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
-                .spawn()
-                .ok()?,
-        );
+        let threads_arg = threads.max(1).to_string();
+        let mut cmd = command().ok()?;
+        cmd.args([
+            "-flags",
+            "low_delay",
+            "-threads",
+            &threads_arg,
+            "-max_pixels",
+            &max_pixels,
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            "-f",
+            if svc { "ivf" } else { "h264" },
+            "-i",
+            "pipe:0",
+            "-an",
+        ]);
+        if out_width != width || out_height != height {
+            let scale = OsString::from(format!("scale={out_width}:{out_height}"));
+            cmd.arg("-vf").arg(scale);
+        }
+        cmd.args([
+            "-threads",
+            &threads_arg,
+            "-pix_fmt",
+            "rgb24",
+            "-fps_mode",
+            "passthrough",
+            "-flush_packets",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+        let mut process = Process(cmd.spawn().ok()?);
         let mut stdin = process.0.stdin.take()?;
         let mut stdout = process.0.stdout.take()?;
-        let (input, units) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (input, units) = mpsc::sync_channel::<Vec<u8>>(input_queue.max(2));
         let (pictures, output) = mpsc::sync_channel(1);
         thread::spawn(move || {
             if svc && stdin.write_all(&ivf_header(width, height)).is_err() {
@@ -1044,5 +1053,13 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn annex_b_decoder_preserves_full_hd_and_scales_4k() {
+        assert_eq!(Decoder::annex_b_output_size(1920, 1080), Some([1920, 1080]));
+        assert_eq!(Decoder::annex_b_output_size(1280, 720), Some([1280, 720]));
+        assert_eq!(Decoder::annex_b_output_size(3840, 2160), Some([1920, 1080]));
+        assert_eq!(Decoder::annex_b_output_size(8, 8), None);
     }
 }
