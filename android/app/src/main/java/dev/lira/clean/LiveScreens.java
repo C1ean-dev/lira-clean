@@ -320,6 +320,20 @@ final class LiveScreens {
                     + ("VP9 SVC".equals(codec) ? (peer.optBoolean("enhancement") ? "\nCamadas temporais: base + adicional" : "\nCamadas temporais: base") : "")));
     }
 
+    /** Tela recebida da sala do Lira: um único transmissor. */
+    void renderCompat(JSONObject peer) {
+        sources.clear();
+        if (peer == null) { reset(); return; }
+        sources.put(peer.optString("id"), peer);
+        select(peer.optString("id"));
+        root.setVisibility(View.VISIBLE);
+    }
+
+    Frame decodeCompat(byte[] bytes) {
+        Bitmap bitmap = avc.decodeCompat(bytes);
+        return bitmap == null ? null : new Frame(bitmap, "H.264");
+    }
+
     Frame decode(byte[] bytes, String source) {
         if (AvcDecoder.isAvc(bytes) || AvcDecoder.isSvc(bytes)) {
             Bitmap bitmap = avc.decode(bytes);

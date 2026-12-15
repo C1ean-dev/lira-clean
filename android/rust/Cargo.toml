@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 futures = "0.3"
+libp2p = { version = "0.57", default-features = false }
 lira-clean = { path = "../..", features = ["native-media", "lira-compat-transport"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

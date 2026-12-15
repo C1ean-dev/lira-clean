@@ -10,6 +10,10 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <queries>
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -21,6 +25,8 @@
         android:supportsRtl="true" android:usesCleartextTraffic="false">
         <service android:name=".BackgroundCallsService" android:exported="false"
             android:foregroundServiceType="remoteMessaging|microphone" android:stopWithTask="false" />
+        <service android:name=".ScreenShareService" android:exported="false"
+            android:foregroundServiceType="mediaProjection|camera" />
         <provider android:name=".ApkProvider" android:authorities="${applicationId}.apk"
             android:exported="false" android:grantUriPermissions="true" />
         <activity android:name=".MainActivity" android:launchMode="singleTop" android:exported="true" android:enableOnBackInvokedCallback="true" android:windowSoftInputMode="adjustResize">

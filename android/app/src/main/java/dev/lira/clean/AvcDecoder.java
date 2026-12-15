@@ -72,6 +72,34 @@ final class AvcDecoder {
                 || (!svc && startCode(packet, header) != header)) return null;
         if (!svc && keyframe && (packet.length < header + 6 || (packet[header + 4] & 31) != 7
                 || (packet[header + 5] & 255) != 100)) return null;
+        return decodePacket(packet, header, w, h, keyframe, svc, interframe);
+    }
+
+    /**
+     * H.264 Annex-B cru da sala do Lira (tela pode passar de
+     * 640×480): cabeçalho de 5 bytes do núcleo (largura/altura u16
+     * BE + keyframe) seguido do frame. O bitmap é reduzido a no
+     * máximo 1280 px de largura para caber na UI.
+     */
+    Bitmap decodeCompat(byte[] packet) {
+        needsKeyframe = false;
+        if (!supported() || packet == null || packet.length < 10 || packet.length > 8 * 1024 * 1024) return null;
+        int w = (packet[0] & 255) << 8 | (packet[1] & 255);
+        int h = (packet[2] & 255) << 8 | (packet[3] & 255);
+        boolean keyframe = packet[4] == 1;
+        if (w < 16 || w > 3840 || h < 16 || h > 2160 || startCode(packet, 5) != 5) return null;
+        Bitmap bitmap = decodePacket(packet, 5, w, h, keyframe, false, true);
+        if (bitmap != null && bitmap.getWidth() > 1280) {
+            int scaledHeight = Math.max(1, bitmap.getHeight() * 1280 / bitmap.getWidth());
+            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, 1280, scaledHeight, true);
+            if (scaled != bitmap) bitmap.recycle();
+            return scaled;
+        }
+        return bitmap;
+    }
+
+    private Bitmap decodePacket(byte[] packet, int header, int w, int h,
+                                boolean keyframe, boolean svc, boolean interframe) {
         try {
             if (decoder == null || w != width || h != height || svc != scalable) {
                 close();

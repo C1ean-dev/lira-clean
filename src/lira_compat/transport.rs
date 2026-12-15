@@ -231,6 +231,7 @@ enum Command {
     },
     SendScreenFrame(EncodedVideoFrame),
     SetScreenSharing(bool),
+    SetCamera(bool),
     SetMicrophone(bool),
     Close,
 }
@@ -342,6 +343,18 @@ impl GuestHandle {
             .map_err(|_| TransportError("cliente encerrado".to_string()))
     }
 
+    /// Declara (ou retira) a câmera via `PLAYER_UPDATE`
+    /// (`isCameraOff: false`, `isScreenSharing: false`), como o Lira
+    /// faz ao ligar a câmera. Os frames viajam na mesma trilha de
+    /// vídeo principal (`send_screen_frame`); sem a migração de voz
+    /// para `live-voice`, que é só do compartilhamento de tela.
+    pub async fn set_camera(&self, camera: bool) -> Result<()> {
+        self.commands
+            .send(Command::SetCamera(camera))
+            .await
+            .map_err(|_| TransportError("cliente encerrado".to_string()))
+    }
+
     /// Estado real do microfone (sempre `false` sem fonte PCM).
     pub fn microphone(&self) -> bool {
         self.voice_pcm
@@ -429,6 +442,10 @@ impl GuestClient {
 
     pub async fn set_screen_sharing(&self, sharing: bool) -> Result<()> {
         self.handle.set_screen_sharing(sharing).await
+    }
+
+    pub async fn set_camera(&self, camera: bool) -> Result<()> {
+        self.handle.set_camera(camera).await
     }
 
     pub fn microphone(&self) -> bool {
@@ -1018,6 +1035,7 @@ async fn connect_guest_at_tier(
         sframe_contexts: BTreeMap::new(),
         pending_call_dtls: BTreeMap::new(),
         local_screen_sharing: Arc::new(AtomicBool::new(config.media.screen_test)),
+        local_camera: false,
         local_position: PlayerPosition::default(),
         map_catalog: locations::MapVoiceCatalog::default(),
         chunk_assembler: ChunkAssembler::new(),
@@ -1638,6 +1656,7 @@ struct GuestState {
     sframe_contexts: BTreeMap<String, Arc<std::sync::Mutex<SFrameContext>>>,
     pending_call_dtls: BTreeMap<(String, String), String>,
     local_screen_sharing: Arc<AtomicBool>,
+    local_camera: bool,
     local_position: PlayerPosition,
     map_catalog: locations::MapVoiceCatalog,
     chunk_assembler: ChunkAssembler,
@@ -3329,7 +3348,7 @@ impl GuestState {
                             self.local_screen_sharing.store(sharing, Ordering::Relaxed);
                             let player = serde_json::json!({
                                 "id": self.peer_id,
-                                "isCameraOff": !sharing,
+                                "isCameraOff": !(sharing || self.local_camera),
                                 "isScreenSharing": sharing,
                             });
                             let _ = self.send_dc(&network_message(
@@ -3355,6 +3374,22 @@ impl GuestState {
                                     self.close_media_call(&peer, "live-voice", "tela encerrada")
                                         .await;
                                 }
+                            }
+                        }
+                        Command::SetCamera(camera) => {
+                            self.local_camera = camera;
+                            if self.joined {
+                                let sharing =
+                                    self.local_screen_sharing.load(Ordering::Relaxed);
+                                let player = serde_json::json!({
+                                    "id": self.peer_id,
+                                    "isCameraOff": !(camera || sharing),
+                                    "isScreenSharing": sharing,
+                                });
+                                let _ = self.send_dc(&network_message(
+                                    "PLAYER_UPDATE", &self.peer_id,
+                                    serde_json::json!({ "player": player }), now_ms(),
+                                )).await;
                             }
                         }
                         Command::SetMicrophone(enabled) => {
