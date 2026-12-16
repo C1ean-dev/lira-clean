@@ -16,7 +16,68 @@ static CONTEXT: OnceLock<Global<JObject<'static>>> = OnceLock::new();
 #[allow(deprecated)]
 const _: jni::NativeMethod = native_method! {
     java_type = "dev.lira.clean.NativeCore",
-    static extern fn capture(samples: [short]),
+    static extern #[allow(deprecated)]
+const _: jni::NativeMethod = native_method! {
+    java_type = "dev.lira.clean.NativeCore",
+    static extern fn compat_picture() -> [byte],
+};
+#[allow(deprecated)]
+const _: jni::NativeMethod = native_method! {
+    java_type = "dev.lira.clean.NativeCore",
+    static extern fn push_video_frame(frame: [byte], keyframe: int, width: int, height: int, source: int),
+};
+
+fn compat_picture<'local>(
+    env: &mut Env<'local>,
+    _class: jni::objects::JClass<'local>,
+) -> jni::errors::Result<JByteArray<'local>> {
+    let frame = CORE
+        .lock()
+        .ok()
+        .and_then(|core| core.as_ref().and_then(|core| core.take_compat_frame()));
+    match frame {
+        Some(bytes) => env.byte_array_from_slice(&bytes),
+        None => Ok(JByteArray::null()),
+    }
+}
+
+fn push_video_frame(
+    env: &mut Env<'_>,
+    _class: jni::objects::JClass<'_>,
+    frame: JByteArray<'_>,
+    keyframe: i32,
+    width: i32,
+    height: i32,
+    source: i32,
+) -> jni::errors::Result<()> {
+    let Ok(len) = frame.len(env) else {
+        return Ok(());
+    };
+    if len <= 0 || len > 8 * 1024 * 1024 {
+        return Ok(());
+    }
+    let mut signed = vec![0_i8; len as usize];
+    if frame.get_region(env, 0, &mut signed).is_err() {
+        return Ok(());
+    }
+    let bytes: Vec<u8> = signed.into_iter().map(|byte| byte as u8).collect();
+    if let Ok(core) = CORE.lock()
+        && let Some(core) = core.as_ref()
+        && width > 0
+        && height > 0
+    {
+        core.push_video_frame(
+            bytes,
+            keyframe != 0,
+            width.min(65535) as u16,
+            height.min(65535) as u16,
+            source,
+        );
+    }
+    Ok(())
+}
+
+fn capture(samples: [short]),
 };
 #[allow(deprecated)]
 const _: jni::NativeMethod = native_method! {
@@ -61,6 +122,67 @@ fn picture<'local>(
         Some(bytes) => env.byte_array_from_slice(&bytes),
         None => Ok(JByteArray::null()),
     }
+}
+
+#[allow(deprecated)]
+const _: jni::NativeMethod = native_method! {
+    java_type = "dev.lira.clean.NativeCore",
+    static extern fn compat_picture() -> [byte],
+};
+#[allow(deprecated)]
+const _: jni::NativeMethod = native_method! {
+    java_type = "dev.lira.clean.NativeCore",
+    static extern fn push_video_frame(frame: [byte], keyframe: int, width: int, height: int, source: int),
+};
+
+fn compat_picture<'local>(
+    env: &mut Env<'local>,
+    _class: jni::objects::JClass<'local>,
+) -> jni::errors::Result<JByteArray<'local>> {
+    let frame = CORE
+        .lock()
+        .ok()
+        .and_then(|core| core.as_ref().and_then(|core| core.take_compat_frame()));
+    match frame {
+        Some(bytes) => env.byte_array_from_slice(&bytes),
+        None => Ok(JByteArray::null()),
+    }
+}
+
+fn push_video_frame(
+    env: &mut Env<'_>,
+    _class: jni::objects::JClass<'_>,
+    frame: JByteArray<'_>,
+    keyframe: i32,
+    width: i32,
+    height: i32,
+    source: i32,
+) -> jni::errors::Result<()> {
+    let Ok(len) = frame.len(env) else {
+        return Ok(());
+    };
+    if len <= 0 || len > 8 * 1024 * 1024 {
+        return Ok(());
+    }
+    let mut signed = vec![0_i8; len as usize];
+    if frame.get_region(env, 0, &mut signed).is_err() {
+        return Ok(());
+    }
+    let bytes: Vec<u8> = signed.into_iter().map(|byte| byte as u8).collect();
+    if let Ok(core) = CORE.lock()
+        && let Some(core) = core.as_ref()
+        && width > 0
+        && height > 0
+    {
+        core.push_video_frame(
+            bytes,
+            keyframe != 0,
+            width.min(65535) as u16,
+            height.min(65535) as u16,
+            source,
+        );
+    }
+    Ok(())
 }
 
 fn capture(

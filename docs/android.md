@@ -25,7 +25,7 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
 - Entrar numa sala do **Lira normal** colando o convite dele (`LIRA-ALL:`,
   `lira://join?invite=` ou link `/join#invite=`) no mesmo campo de convite:
   presença, chat cifrado de ponta a ponta, voz Opus com microfone/saída reais
-  do aparelho e indicador de tela recebida. O núcleo é o mesmo
+  do aparelho e tela recebida decodificada. O núcleo é o mesmo
   `src/lira_compat` validado no desktop (feature `lira-compat-transport`
   ligada em `android/rust/Cargo.toml`), com identidade P-256 própria
   persistida no perfil. A mídia usa SFrame E2EE quando a sala negocia
@@ -37,8 +37,8 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
   **adicionar amigo** a partir do roster, **ir até um participante**
   (teleporte) e conferir o **host verificado · SAS**. Na chamada do grupo
   Clean também há volume por usuário e da live por participante, e a
-  descrição do perfil (bio) é editável em Configurações. Compartilhar a tela
-  do Android e hospedar sala ficam fora (ver lacunas abaixo).
+  descrição do perfil (bio) é editável em Configurações. Hospedar sala do
+  Lira fica fora.
 - **Salas disponíveis** (botão na tela inicial): mesma lista do desktop,
   das mesmas três fontes — relay JSON `/rooms` do code.run, MQTT EMQX e
   HiveMQ e `GET /published-rooms` do Servidor Lira — com badges de conexão
@@ -53,6 +53,42 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
   desktop (PeerServer + WebRTC `json`, handshake E2EE com pin); pedidos/DMs
   também chegam pela sala compat (`E2EE_DIRECT_ENVELOPE`) e pendências são
   reenviadas quando o link autentica, como no desktop.
+- **Amigos Clean** (botão na tela inicial): amigos do grupo Clean
+  (libp2p, mesmo núcleo social do desktop) — adicionar pela lista de
+  Participantes de um grupo, aceitar pedidos, presença online/em chamada,
+  DM com histórico, **chamada privada 1:1** (iniciar pelo botão Ligar,
+  atender tocando no aviso de chamada privada, que abre a conversa do
+  amigo) e arquivos na DM. Na chamada privada valem os mesmos controles
+  da chamada do grupo (microfone, saída, volumes, live, tela e câmera).
+- **Arquivos** (botão + no compositor da sala e da DM Clean): enviar e
+  baixar anexos de até 100 MB pelo seletor do Android (SAF), com o mesmo
+  protocolo do desktop (`src/files.rs` no núcleo compartilhado,
+  `/lira-clean/chat-file/1` e `/2` com prova do convite e retomada).
+  Tocar em **Baixar** numa mensagem com anexo salva no destino escolhido.
+- **Compartilhar tela e câmera do aparelho**: na chamada do grupo/DM
+  Clean e na sala do Lira, **Compartilhar tela** (MediaProjection +
+  encoder AVC do aparelho, serviço de primeiro plano próprio) e
+  **Câmera** (frontal/traseira, permissão pedida na hora) publicam
+  H.264 até 640×480. Na sala do Lira a câmera é declarada como câmera
+  (`isCameraOff: false`, sem `isScreenSharing`); no grupo Clean tela e
+  câmera viajam na mesma trilha live do desktop, que não tem trilha de
+  câmera separada — quem recebe vê como transmissão ao vivo. Tela e
+  câmera são mutuamente exclusivas (uma trilha de vídeo).
+- **Assistir à tela na sala do Lira**: **Assistir à live** mostra a tela
+  compartilhada (H.264 decodificado no aparelho, tela cheia igual à live
+  do grupo). Tela em VP8/VP9 continua só no indicador textual, porque o
+  decodificador de vídeo do app é AVC.
+- **Avatar do perfil** (Configurações): escolher imagem (PNG/JPG/WebP
+  reduzida a 96×96 PNG; GIF até 512 KB como está, animado onde o
+  Android suporta), remover e ver o avatar próprio e dos amigos Clean
+  (rodapé, configurações e lista de amigos), nos mesmos limites do
+  desktop (`social::Avatar`, PNG/GIF até 512 KB).
+- **Voz e áudio** (Configurações): rota de áudio (automática,
+  alto-falante, ouvido, Bluetooth, fone com fio), volume da saída e
+  ganho do microfone (0–200%), supressão de ruído e cancelamento de eco
+  do aparelho e atenuação enquanto fala — mesmas preferências do perfil
+  do desktop (`social::Audio`), aplicadas na chamada atual e nas
+  próximas. Efeitos sonoros do desktop não têm equivalente no Android.
 - **Conta** (botão na tela inicial): entrar, criar conta com confirmação
   por código de e-mail, recuperar senha (código + nova senha), sair e
   sincronizar agora, pelo mesmo proxy `/account` do desktop. O sync toca só
@@ -94,20 +130,12 @@ Parar a transmissão, trocar a fonte ou sair da chamada limpa a imagem e as
 estatísticas; quadros de uma decodificação anterior são descartados.
 A distribuição da live pela árvore P2P permanece ativa automaticamente fora de
 redes móveis (Wi-Fi/Ethernet) e é desativada automaticamente em dados móveis.
-Lacunas restantes em relação ao desktop (documentadas, não fingidas):
-amigos/DM/chamada privada do grupo Clean (libp2p; núcleo pronto, falta
-ponte + telas), assistir à tela compartilhada na sala compat (só indicador
-textual; falta expor os frames ao decodificador), avatar do perfil (só
-iniciais; falta picker/redimensionamento) e dispositivos/ganhos de áudio,
-arquivos (a transferência é módulo só do desktop,
-`src/native-prototype/src/bin/native/files.rs`, fora do núcleo
-compartilhado; portar exige SAF + o protocolo de transferência no núcleo),
-câmera (o cliente convidado do núcleo só publica tela codificada, sem
-trilha de câmera), iniciar transmissão de tela do Android (exige
-MediaProjection + encoder AVC + ponte JNI de frames para
-`GuestHandle::send_screen_frame`, validação em aparelho real) e chamada
-privada 1:1 do grupo Clean (UI social libp2p só do desktop; no Android
-chega o aviso de chamada privada, sem atender/iniciar). Ao entrar em um grupo, o Android recebe o histórico que os outros
+Ressalvas honestas: compartilhar tela/câmera, rota Bluetooth e o
+decodificador da tela compat dependem do aparelho (MediaProjection,
+MediaCodec, Camera2) e precisam de validação em aparelho real; o
+encoder prefere H.264 High (exigido pela trilha live do grupo Clean) e
+aparelhos sem esse perfil podem não publicar no grupo, embora a sala do
+Lira aceite o H.264 codificado. Ao entrar em um grupo, o Android recebe o histórico que os outros
 participantes atualizados ainda têm em memória, com até 100 mensagens por sala
 em cada nó.
 

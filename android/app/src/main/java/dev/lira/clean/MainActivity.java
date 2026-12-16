@@ -9,7 +9,13 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
+import android.media.projection.MediaProjectionManager;
+import android.util.Base64;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -24,6 +30,10 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import org.json.*;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -33,7 +43,7 @@ import java.util.function.Consumer;
 
 /** Platform UI only: validation, crypto, persistence and P2P are implemented in Rust. */
 public final class MainActivity extends Activity {
-    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3, COMPAT = 4, SOCIAL_ROOMS = 5, FRIENDS = 6, ACCOUNT = 7, DM = 8, REQUEST_UNKNOWN_SOURCES = 401;
+    private static final int BROWSER = 0, SETTINGS = 1, FIRST_NAME = 2, CHAT = 3, COMPAT = 4, SOCIAL_ROOMS = 5, FRIENDS = 6, ACCOUNT = 7, DM = 8, CLEAN_FRIENDS = 9, CLEAN_DM = 10, REQUEST_UNKNOWN_SOURCES = 401, REQUEST_ATTACH = 402, REQUEST_DOWNLOAD = 403, REQUEST_AVATAR = 404, REQUEST_PROJECTION = 405;
     static volatile boolean visible;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
@@ -75,6 +85,19 @@ public final class MainActivity extends Activity {
     private boolean accountBuiltSignedIn;
     private LiveScreens liveScreens;
     private boolean loadingFrame;
+    private JSONObject cleanSnapshot;
+    private String renderedClean, cleanPeer, cleanPeerName = "";
+    private Button cleanCallButton, shareScreenButton, cameraButton, compatShareButton, compatCameraButton;
+    private VideoShare.Session videoSession;
+    private String videoSource;
+    private boolean videoCompat, compatWatching, pendingCamera;
+    private String pendingAttachPeer, pendingAttachGroup, pendingAttachChannel;
+    private JSONObject pendingDownloadAttachment;
+    private String pendingDownloadAuthor, pendingDownloadGroup;
+    private final Map<String, Drawable> avatarCache = new HashMap<>();
+    private final java.util.Set<String> avatarLoading = new java.util.HashSet<>();
+    private ImageView profileAvatarImage, settingsAvatarImage;
+    private JSONObject profileAudio;
     private final Runnable pollFrame = this::refreshFrame;
     private String pendingCall;
     private JSONObject updateStatus;
@@ -102,6 +125,8 @@ public final class MainActivity extends Activity {
             final long requestedNavigation = navigation;
             JSONObject request;
             if (targetScreen == COMPAT) request = object("action", "compat_snapshot");
+            else if (isCleanScreen(targetScreen)) request = object("action", "clean_snapshot",
+                    "peer", targetScreen == CLEAN_DM ? cleanPeer : JSONObject.NULL);
             else if (isSocialScreen(targetScreen)) request = object("action", "social_snapshot",
                     "hub", targetScreen == SOCIAL_ROOMS,
                     "thread", targetScreen == DM ? selectedFriend : JSONObject.NULL);
@@ -114,6 +139,7 @@ public final class MainActivity extends Activity {
                 }
                 if (targetScreen == SETTINGS) updateCatalogSummary(data);
                 else if (targetScreen == COMPAT) renderCompat(data);
+                else if (isCleanScreen(targetScreen)) { renderClean(data); if (targetScreen == CLEAN_DM) refreshCall(); }
                 else if (isSocialScreen(targetScreen)) renderSocial(data);
                 else { renderSnapshot(data); refreshCall(); }
                 if ((targetScreen != CHAT && targetScreen != COMPAT) || (updateDialog != null && updateDialog.isShowing())) refreshUpdateStatus();
@@ -145,6 +171,7 @@ public final class MainActivity extends Activity {
             if (saved.getBoolean("compat")) compatDraft = saved.getString("compat_draft", "");
         }
         if (saved != null && saved.getBoolean("compat")) showCompat(null);
+        else if (saved == null && openCall(getIntent()) && openPrivateCall()) showCleanDm(cleanPeer, cleanPeerName);
         else if ((saved == null && openCall(getIntent())) || (saved != null && saved.getBoolean("chat"))) showChat();
         else showBrowser();
     }
@@ -210,16 +237,38 @@ public final class MainActivity extends Activity {
         super.onNewIntent(intent); setIntent(intent);
         rememberDraft();
         if (ready) configureUpdates(intent);
-        if (openCall(intent)) showChat();
+        if (openCall(intent)) {
+            if (openPrivateCall()) showCleanDm(cleanPeer, cleanPeerName);
+            else showChat();
+        }
     }
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_UNKNOWN_SOURCES) resumePendingInstall();
+        else if (requestCode == REQUEST_ATTACH && resultCode == RESULT_OK && data != null && data.getData() != null)
+            attachFile(data.getData());
+        else if (requestCode == REQUEST_DOWNLOAD && resultCode == RESULT_OK && data != null && data.getData() != null)
+            startDownload(data.getData());
+        else if (requestCode == REQUEST_AVATAR && resultCode == RESULT_OK && data != null && data.getData() != null)
+            importAvatar(data.getData());
+        else if (requestCode == REQUEST_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null) startScreenShare(data);
+            else notice("Compartilhamento de tela cancelado.");
+        }
     }
     private boolean openCall(Intent intent) {
         String selected = intent.getStringExtra("call_group");
         if (selected == null || selected.isEmpty()) return false;
+        if (selected.startsWith("dm/")) {
+            cleanPeer = selected.substring(3);
+            cleanPeerName = "Amigo";
+            return true;
+        }
         group = selected; channel = "geral"; return true;
+    }
+    private boolean openPrivateCall() {
+        return cleanPeer != null && getIntent() != null && getIntent().getBooleanExtra("call_private", false)
+                && ("dm/" + cleanPeer).equals(getIntent().getStringExtra("call_group"));
     }
     @Override protected void onDestroy() {
         main.removeCallbacks(pollUpdate);
@@ -239,6 +288,7 @@ public final class MainActivity extends Activity {
 
     private void refresh() { main.removeCallbacks(poll); if (active && ready && !polling) main.post(poll); }
     private void setScreen(int next) {
+        if (videoSession != null && next != CHAT && next != CLEAN_DM && next != COMPAT) stopVideoShare();
         main.removeCallbacks(pollFrame);
         if (liveScreens != null) liveScreens.reset();
         liveScreens = null;
@@ -249,7 +299,7 @@ public final class MainActivity extends Activity {
                 getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback)backCallback);
                 backCallback = null;
             }
-            if (next == CHAT || next == SETTINGS || next == COMPAT || isSocialScreen(next)) {
+            if (next == CHAT || next == SETTINGS || next == COMPAT || isSocialScreen(next) || isCleanScreen(next)) {
                 android.window.OnBackInvokedCallback callback = this::handleBack;
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
                 backCallback = callback;
@@ -258,20 +308,22 @@ public final class MainActivity extends Activity {
         setFullscreenInsets(false);
     }
     private void handleBack() {
-        if (screen == CHAT && liveScreens != null && liveScreens.isFullscreen()) {
+        if ((screen == CHAT || screen == CLEAN_DM || screen == COMPAT) && liveScreens != null && liveScreens.isFullscreen()) {
             liveScreens.exitFullscreen();
             return;
         }
         if (screen == COMPAT) leaveCompat();
         else if (screen == DM) showFriends();
-        else if (screen == CHAT || screen == SETTINGS || isSocialScreen(screen)) showBrowser();
+        else if (screen == CLEAN_DM) showCleanFriends();
+        else if (screen == CHAT || screen == SETTINGS || isSocialScreen(screen) || isCleanScreen(screen)) showBrowser();
     }
     @Override public void onBackPressed() {
-        if (screen == CHAT && liveScreens != null && liveScreens.isFullscreen()) {
+        if ((screen == CHAT || screen == CLEAN_DM || screen == COMPAT) && liveScreens != null && liveScreens.isFullscreen()) {
             liveScreens.exitFullscreen();
         } else if (screen == COMPAT) leaveCompat();
         else if (screen == DM) showFriends();
-        else if (screen == CHAT || screen == SETTINGS || isSocialScreen(screen)) showBrowser();
+        else if (screen == CLEAN_DM) showCleanFriends();
+        else if (screen == CHAT || screen == SETTINGS || isSocialScreen(screen) || isCleanScreen(screen)) showBrowser();
         else super.onBackPressed();
     }
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -441,6 +493,9 @@ public final class MainActivity extends Activity {
         button(liraActions, "Amigos do Lira", this::showFriends);
         button(liraActions, "Conta", this::showAccount);
         page.addView(liraActions, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout cleanActions = row();
+        button(cleanActions, "Amigos Clean", this::showCleanFriends);
+        page.addView(cleanActions, new LinearLayout.LayoutParams(-1, -2));
         divider(page);
 
         LinearLayout title = row(); page.addView(title, new LinearLayout.LayoutParams(-1, -2));
@@ -457,7 +512,14 @@ public final class MainActivity extends Activity {
 
         divider(shell);
         LinearLayout footer = row(); footer.setPadding(dp(14), dp(6), dp(8), dp(6));
-        profileAvatar = avatar(localName, 38); footer.addView(profileAvatar);
+        FrameLayout avatarFrame = new FrameLayout(this);
+        profileAvatar = avatar(localName, 38); avatarFrame.addView(profileAvatar);
+        profileAvatarImage = new ImageView(this);
+        profileAvatarImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        profileAvatarImage.setVisibility(View.GONE);
+        avatarFrame.addView(profileAvatarImage, new FrameLayout.LayoutParams(dp(38), dp(38)));
+        footer.addView(avatarFrame, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        loadAvatar(null, profileAvatarImage);
         profileName = label(localName.isEmpty() ? "Seu perfil" : localName, 14, false, style.ink);
         profileName.setMaxLines(1); profileName.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams profileLayout = new LinearLayout.LayoutParams(0, -2, 1);
@@ -571,6 +633,11 @@ public final class MainActivity extends Activity {
         Button callVolumes = button(callActions, "Volumes", this::showCallVolumes);
         callVolumes.setVisibility(View.GONE);
         callVolumesButton = callVolumes;
+        LinearLayout shareActions = row(); page.addView(shareActions);
+        shareScreenButton = button(shareActions, "Compartilhar tela", () -> toggleShareScreen(false));
+        shareScreenButton.setVisibility(View.GONE);
+        cameraButton = button(shareActions, "Câmera", () -> toggleCamera(false));
+        cameraButton.setVisibility(View.GONE);
 
         LinearLayout composer = row(); composer.setPadding(dp(4), 0, dp(1), 0);
         composer.setBackground(style.fill(this, LiraStyle.SURFACE, 18));
@@ -582,6 +649,7 @@ public final class MainActivity extends Activity {
         draft.setBackgroundColor(Color.TRANSPARENT); draft.setPadding(dp(10), dp(10), dp(5), dp(10));
         draft.setText(drafts.getOrDefault(draftKey(), ""));
         composer.addView(draft, new LinearLayout.LayoutParams(0, dp(48), 1));
+        iconButton(composer, LiraStyle.Icon.ADD, "Enviar arquivo", () -> pickAttach(null));
         sendButton = iconButton(composer, LiraStyle.Icon.SEND, "Enviar mensagem", this::sendMessage);
         shell.setFocusableInTouchMode(true); shell.requestFocus();
         FrameLayout chatRoot = new FrameLayout(this);
@@ -639,15 +707,33 @@ public final class MainActivity extends Activity {
 
     private void showParticipants() {
         if (!hasCurrentSnapshot()) return;
-        StringBuilder names = new StringBuilder(localName).append(" (você)");
         JSONArray members = snapshot.optJSONArray("members");
         String id = snapshot.optJSONObject("local").optString("id");
-        for (int index = 0; index < members.length(); index++) {
-            JSONObject member = members.optJSONObject(index);
-            if (!id.equals(member.optString("id"))) names.append('\n').append(member.optString("name"));
-        }
-        new AlertDialog.Builder(this).setTitle("Participantes").setMessage(names)
-                .setPositiveButton("Fechar", null).show();
+        call(object("action", "clean_snapshot"), data -> {
+            java.util.Set<String> contacts = new java.util.HashSet<>();
+            JSONArray list = data == null ? null : data.optJSONArray("contacts");
+            for (int i = 0; list != null && i < list.length(); i++)
+                contacts.add(list.optJSONObject(i).optString("id"));
+            LinearLayout form = column(); form.setPadding(dp(20), dp(8), dp(20), dp(8));
+            text(form, localName + " (você)", 14);
+            for (int index = 0; index < members.length(); index++) {
+                JSONObject member = members.optJSONObject(index);
+                String memberId = member.optString("id");
+                if (id.equals(memberId)) continue;
+                LinearLayout entry = row(); form.addView(entry);
+                TextView name = label(member.optString("name"), 14, false, style.ink);
+                entry.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+                if (!contacts.contains(memberId)) {
+                    Button add = button(entry, "Adicionar", () ->
+                            call(object("action", "clean_invite", "peer", memberId),
+                                    ignored -> notice("Pedido de amizade enviado.")));
+                    add.setContentDescription("Adicionar " + member.optString("name"));
+                }
+            }
+            ScrollView scroll = new ScrollView(this); scroll.addView(form);
+            new AlertDialog.Builder(this).setTitle("Participantes").setView(scroll)
+                    .setPositiveButton("Fechar", null).show();
+        });
     }
 
     private void shareInvite() {
@@ -667,6 +753,8 @@ public final class MainActivity extends Activity {
 
     private void checkFirstName() {
         call(object("action", "profile"), data -> {
+            profileAudio = data.optJSONObject("audio");
+            CallAudio.configure(profileAudio);
             needsName = !data.optBoolean("name_selected");
             profileChecked = !needsName;
             if (needsName) {
@@ -756,6 +844,13 @@ public final class MainActivity extends Activity {
             TextView text = label(body, 14, false, style.ink);
             text.setLineSpacing(dp(3), 1); text.setTextIsSelectable(true);
             text.setPadding(0, dp(3), 0, 0); content.addView(text);
+            if (attachment != null) {
+                String authorId = message.optJSONObject("author").optString("id");
+                String localId = snapshot.optJSONObject("local").optString("id");
+                Button download = button(content, "Baixar " + attachment.optString("name"),
+                        () -> downloadAttachment(attachment, authorId.equals(localId) ? null : authorId, group));
+                download.setContentDescription("Baixar arquivo " + attachment.optString("name"));
+            }
             if (message.optBoolean("local_only")) content.addView(label("Só neste nó", 10, false, style.muted));
             history.addView(entry, new LinearLayout.LayoutParams(-1, -2));
         }
@@ -803,6 +898,14 @@ public final class MainActivity extends Activity {
         participants.addView(compatMedia);
         shell.addView(participants, new LinearLayout.LayoutParams(-1, -2));
         divider(shell);
+        FrameLayout compatFullscreen = new FrameLayout(this);
+        compatFullscreen.setBackgroundColor(Color.BLACK);
+        compatFullscreen.setClickable(true);
+        compatFullscreen.setFocusable(true);
+        compatFullscreen.setVisibility(View.GONE);
+        liveScreens = new LiveScreens(this, style, shell, compatFullscreen, frames,
+                (peerId, watch) -> { compatWatching = watch; renderCompat(compatSnapshot); },
+                this::setFullscreenInsets);
 
         messageScroll = new ScrollView(this); messageScroll.setFillViewport(true);
         history = column(); history.setPadding(dp(16), dp(14), dp(16), dp(12));
@@ -811,6 +914,9 @@ public final class MainActivity extends Activity {
         divider(shell);
         page = column(); page.setBackgroundColor(LiraStyle.PANEL); page.setPadding(dp(12), dp(8), dp(12), dp(8));
         shell.addView(page, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout compatVideo = row(); page.addView(compatVideo);
+        compatShareButton = button(compatVideo, "Compartilhar tela", () -> toggleShareScreen(true));
+        compatCameraButton = button(compatVideo, "Câmera", () -> toggleCamera(true));
         LinearLayout compatActions = row(); page.addView(compatActions);
         Button leave = button(compatActions, "Sair da sala", this::leaveCompat);
         leave.setTextColor(LiraStyle.ERROR);
@@ -832,7 +938,10 @@ public final class MainActivity extends Activity {
         composer.addView(draft, new LinearLayout.LayoutParams(0, dp(48), 1));
         sendButton = iconButton(composer, LiraStyle.Icon.SEND, "Enviar mensagem", this::sendCompatMessage);
         shell.setFocusableInTouchMode(true); shell.requestFocus();
-        setContentView(shell);
+        FrameLayout compatRoot = new FrameLayout(this);
+        compatRoot.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+        compatRoot.addView(compatFullscreen, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(compatRoot);
         // Voz compat usa a mesma captura/saída PCM da chamada Clean
         // (NativeCore.capture/playback); o núcleo roteia para a sessão
         // compat quando ela está ativa. Sem permissão ainda, o áudio só
@@ -886,6 +995,44 @@ public final class MainActivity extends Activity {
             compatChannelButton.setContentDescription(compatChannelButton.getText());
         }
         compatMedia.setText(compatMediaLabel(data, activeRoom, connecting));
+        if (compatShareButton != null) {
+            boolean sharing = data.optBoolean("sharing");
+            compatShareButton.setText(sharing ? "Parar tela" : "Compartilhar tela");
+            compatShareButton.setContentDescription(compatShareButton.getText());
+            compatShareButton.setEnabled(activeRoom);
+            boolean camera = data.optBoolean("camera");
+            compatCameraButton.setText(camera ? "Desligar câmera" : "Câmera");
+            compatCameraButton.setContentDescription(compatCameraButton.getText());
+            compatCameraButton.setEnabled(activeRoom);
+        }
+        if (liveScreens != null) {
+            String screenPeer = optText(data, "screen_peer");
+            JSONObject peer = null;
+            if (activeRoom && !screenPeer.isEmpty() && !screenPeer.equals(optText(data, "peer_id"))) {
+                String sharerName = "Participante";
+                for (int i = 0; roster != null && i < roster.length(); i++) {
+                    JSONObject member = roster.optJSONObject(i);
+                    if (screenPeer.equals(optText(member, "id"))) sharerName = optText(member, "name");
+                }
+                peer = object("id", screenPeer, "name", sharerName, "sharing", true,
+                        "watching", compatWatching, "connected", true, "fps", 0, "kbps", 0);
+                JSONArray stats = data.optJSONArray("media_stats");
+                for (int i = 0; stats != null && i < stats.length(); i++) {
+                    JSONObject stat = stats.optJSONObject(i);
+                    if (screenPeer.equals(optText(stat, "peer_id"))
+                            && isCompatScreenKind((optText(stat, "kind") + " " + optText(stat, "codec")).toLowerCase(java.util.Locale.ROOT))) {
+                        put(peer, "kbps", stat.optLong("bytes") * 8 / 1000);
+                    }
+                }
+            } else {
+                compatWatching = false;
+            }
+            liveScreens.renderCompat(peer);
+            if (compatWatching && !loadingFrame) {
+                main.removeCallbacks(pollFrame);
+                main.post(pollFrame);
+            }
+        }
         boolean microphone = data.optBoolean("microphone");
         compatMicButton.setText(microphone ? "Silenciar microfone" : "Ativar microfone");
         compatMicButton.setContentDescription(compatMicButton.getText());
@@ -1101,6 +1248,8 @@ public final class MainActivity extends Activity {
     private void leaveCompat() {
         if (screen != COMPAT || leavingCompat) return;
         leavingCompat = true;
+        stopVideoShare();
+        compatWatching = false;
         // Sair da tela mesmo se o núcleo recusar: o poll compat para ao trocar
         // de tela e o erro já foi mostrado pelo call().
         CallAudio.microphone(false); CallAudio.stop();
@@ -1180,6 +1329,36 @@ public final class MainActivity extends Activity {
         EditText bio = input(page, "Descrição (até 160 caracteres)", 160, true);
         call(object("action", "profile"), data -> { if (screen == SETTINGS) bio.setText(data.optString("bio")); });
         button(page, "Salvar descrição", () -> call(object("action", "save_bio", "bio", bio.getText().toString()), ignored -> notice("Descrição salva.")));
+        LinearLayout avatarRow = row(); page.addView(avatarRow);
+        FrameLayout settingsAvatarFrame = new FrameLayout(this);
+        TextView settingsInitials = avatar(localName, 56);
+        settingsAvatarFrame.addView(settingsInitials);
+        settingsAvatarImage = new ImageView(this);
+        settingsAvatarImage.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        settingsAvatarImage.setContentDescription("Seu avatar");
+        settingsAvatarImage.setVisibility(View.GONE);
+        settingsAvatarFrame.addView(settingsAvatarImage, new FrameLayout.LayoutParams(dp(56), dp(56)));
+        avatarRow.addView(settingsAvatarFrame, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        loadAvatar(null, settingsAvatarImage);
+        LinearLayout avatarActions = column(); avatarRow.addView(avatarActions, new LinearLayout.LayoutParams(0, -2, 1));
+        button(avatarActions, "Escolher avatar", () -> startActivityForResult(
+                new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                        .addCategory(Intent.CATEGORY_OPENABLE), REQUEST_AVATAR));
+        button(avatarActions, "Remover avatar", () -> call(object("action", "save_avatar"),
+                ignored -> {
+                    avatarCache.remove("");
+                    if (settingsAvatarImage != null) settingsAvatarImage.setVisibility(View.GONE);
+                    if (profileAvatarImage != null) profileAvatarImage.setVisibility(View.GONE);
+                    notice("Avatar removido.");
+                }));
+        text(page, "Voz e áudio", 18);
+        LinearLayout audioBox = column(); page.addView(audioBox);
+        call(object("action", "profile"), data -> {
+            if (screen != SETTINGS) return;
+            profileAudio = data.optJSONObject("audio");
+            CallAudio.configure(profileAudio);
+            renderAudioSettings(audioBox);
+        });
         CheckBox background = new CheckBox(this); background.setText("Receber chamadas com o app fechado"); background.setTextColor(Color.WHITE);
         background.setTypeface(style.body); background.setTextColor(style.ink); background.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
         background.setChecked(BackgroundCallsService.enabled(this)); page.addView(background);
@@ -1244,8 +1423,14 @@ public final class MainActivity extends Activity {
     }
     private boolean audioFixture() { return !BackgroundCallsService.fixtureCatalog(this, getIntent()).isEmpty(); }
     private void joinCall() {
-        if(!profileChecked || group == null || !hasCurrentSnapshot())return;
-        pendingCall = group;
+        if(!profileChecked) return;
+        if (screen == CLEAN_DM) {
+            if (cleanPeer == null) return;
+            pendingCall = "dm/" + cleanPeer;
+        } else {
+            if(group == null || !hasCurrentSnapshot()) return;
+            pendingCall = group;
+        }
         if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 3); return;
         }
@@ -1272,6 +1457,11 @@ public final class MainActivity extends Activity {
             if(results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)startAudioCall();
             else {pendingCall=null;notice("Permita o microfone para entrar na chamada. Você pode continuar usando o chat.");}
         }
+        if(request == 5) {
+            boolean wanted = pendingCamera; pendingCamera = false;
+            if(wanted && results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) startCameraShare();
+            else if(wanted) notice("Permita a câmera para ligar o vídeo. Você pode continuar na chamada sem ela.");
+        }
         if(request == 4) {
             boolean wanted = pendingCompatMic; pendingCompatMic = false;
             if(wanted && results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) setCompatMicrophone(true);
@@ -1279,6 +1469,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void leaveCall() {
+        stopVideoShare();
         if(callState==null)return;
         final String current=callState.optString("group");
         CallAudio.stop();
@@ -1291,15 +1482,30 @@ public final class MainActivity extends Activity {
         call(object("action","microphone","enabled",enabled),data -> {CallAudio.microphone(enabled);renderCall(data);});
     }
     private void refreshCall() {
-        if(!ready || screen!=CHAT)return;
+        if(!ready || (screen!=CHAT && screen!=CLEAN_DM))return;
         String failure=CallAudio.takeFailure(); if(failure!=null)notice(failure);
         call(object("action","call_state"),this::renderCall);
     }
     private void renderCall(JSONObject data) {
         callState=data;
-        if(screen!=CHAT || data==null || callStatus==null)return;
+        if((screen!=CHAT && screen!=CLEAN_DM) || data==null || callStatus==null)return;
         boolean joined=data.optBoolean("active");
-        joinCall.setVisibility(joined ? View.GONE : View.VISIBLE);
+        if (joinCall != null) joinCall.setVisibility(joined ? View.GONE : View.VISIBLE);
+        if (cleanCallButton != null) {
+            cleanCallButton.setText(joined ? "Em chamada privada" : "Ligar");
+            cleanCallButton.setEnabled(!joined);
+        }
+        String sharing = optText(data, "sharing");
+        if (shareScreenButton != null) {
+            shareScreenButton.setVisibility(joined ? View.VISIBLE : View.GONE);
+            shareScreenButton.setText("screen".equals(sharing) ? "Parar tela" : "Compartilhar tela");
+            shareScreenButton.setContentDescription(shareScreenButton.getText());
+        }
+        if (cameraButton != null) {
+            cameraButton.setVisibility(joined ? View.VISIBLE : View.GONE);
+            cameraButton.setText("camera".equals(sharing) ? "Desligar câmera" : "Câmera");
+            cameraButton.setContentDescription(cameraButton.getText());
+        }
         callStatus.setVisibility(joined ? View.VISIBLE : View.GONE);
         leaveCall.setVisibility(joined ? View.VISIBLE : View.GONE);
         micButton.setVisibility(joined ? View.VISIBLE : View.GONE);muteButton.setVisibility(joined ? View.VISIBLE : View.GONE);
@@ -1311,7 +1517,8 @@ public final class MainActivity extends Activity {
         for(int index=0;peers!=null && index<peers.length();index++)description.append("\n").append(peers.optJSONObject(index).optString("name")).append(peers.optJSONObject(index).optDouble("level")>0.01 ? " · voz recebida" : "");
         callStatus.setText(description);callStatus.setTextColor(joined ? LiraStyle.ONLINE : style.muted);
         if (liveScreens != null) {
-            liveScreens.render(active && joined && Objects.equals(group, data.optString("group")) ? peers : null);
+            String expected = screen == CLEAN_DM ? "dm/" + cleanPeer : group;
+            liveScreens.render(active && joined && Objects.equals(expected, data.optString("group")) ? peers : null);
             if (!loadingFrame) {
                 main.removeCallbacks(pollFrame);
                 main.post(pollFrame);
@@ -1324,10 +1531,13 @@ public final class MainActivity extends Activity {
         String id = target.selected();
         int detail = target.detail();
         if (id == null) return;
+        boolean compat = screen == COMPAT;
         long requestedGeneration = target.generation();
         loadingFrame = true;
         frames.execute(() -> {
-            LiveScreens.Frame frame = target.decode(NativeCore.picture(id, detail), id);
+            LiveScreens.Frame frame = compat
+                    ? target.decodeCompat(NativeCore.compat_picture())
+                    : target.decode(NativeCore.picture(id, detail), id);
             main.post(() -> {
                 loadingFrame = false;
                 if (frame != null) {
@@ -2081,6 +2291,609 @@ public final class MainActivity extends Activity {
                         if (data != null) notice(optText(data, "notice"));
                     });
                 }).show();
+    }
+
+    // Amigos/DM/chamada privada do grupo Clean (libp2p), espelhando o
+    // desktop: núcleo social compartilhado via ações clean_*.
+    private boolean isCleanScreen(int value) {
+        return value == CLEAN_FRIENDS || value == CLEAN_DM;
+    }
+
+    private void showCleanFriends() {
+        if (needsName) { showFirstName(); return; }
+        setScreen(CLEAN_FRIENDS); renderedClean = null;
+        layout("Amigos Clean", true);
+        button(page, "Voltar aos grupos", this::showBrowser);
+        text(page, "Amigos do grupo Clean. Para adicionar alguém, abra Participantes num grupo e toque em Adicionar.", 13);
+        socialStatus = text(page, "Carregando amigos…", 12);
+        socialList = column(); page.addView(socialList);
+        refresh();
+    }
+
+    private void showCleanDm(String peer, String name) {
+        if (needsName) { showFirstName(); return; }
+        cleanPeer = peer; cleanPeerName = name;
+        setScreen(CLEAN_DM); renderedClean = null;
+        LinearLayout shell = shell("Lira Clean", 0, 0, LiraStyle.GROUND);
+        LinearLayout bar = row(); bar.setPadding(dp(5), dp(4), dp(5), dp(6));
+        bar.setBackgroundColor(LiraStyle.PANEL);
+        iconButton(bar, LiraStyle.Icon.BACK, "Voltar aos amigos Clean", this::showCleanFriends);
+        LinearLayout heading = column(); bar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        channelTitle = label(name, 20, true, style.ink); markHeading(channelTitle);
+        socialStatus = label("Mensagem direta", 11, false, style.muted);
+        heading.addView(channelTitle); heading.addView(socialStatus);
+        cleanCallButton = button(bar, "Ligar", this::joinCall);
+        shell.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        divider(shell);
+        FrameLayout fullscreenLayer = new FrameLayout(this);
+        fullscreenLayer.setBackgroundColor(Color.BLACK);
+        fullscreenLayer.setClickable(true);
+        fullscreenLayer.setFocusable(true);
+        fullscreenLayer.setVisibility(View.GONE);
+        liveScreens = new LiveScreens(this, style, shell, fullscreenLayer, frames,
+                (peerId, watch) -> call(object("action", "watch_live", "peer", peerId, "watching", watch), this::renderCall),
+                this::setFullscreenInsets);
+        messageScroll = new ScrollView(this); messageScroll.setFillViewport(true);
+        history = column(); history.setPadding(dp(16), dp(14), dp(16), dp(12));
+        messageScroll.addView(history); shell.addView(messageScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        divider(shell);
+        page = column(); page.setBackgroundColor(LiraStyle.PANEL); page.setPadding(dp(12), dp(8), dp(12), dp(8));
+        shell.addView(page, new LinearLayout.LayoutParams(-1, -2));
+        callStatus = text(page, "", 10); callStatus.setVisibility(View.GONE);
+        LinearLayout callActions = row(); page.addView(callActions);
+        leaveCall = button(callActions, "Sair da chamada", this::leaveCall);
+        leaveCall.setVisibility(View.GONE); leaveCall.setTextColor(LiraStyle.ERROR);
+        micButton = button(callActions, "Ativar microfone", this::toggleMicrophone); micButton.setVisibility(View.GONE);
+        muteButton = button(callActions, "Silenciar saída", () -> {
+            if (callState != null) call(object("action", "output_muted", "muted", !callState.optBoolean("output_muted")), this::renderCall);
+        });
+        muteButton.setVisibility(View.GONE);
+        callVolumesButton = button(callActions, "Volumes", this::showCallVolumes);
+        callVolumesButton.setVisibility(View.GONE);
+        LinearLayout shareActions = row(); page.addView(shareActions);
+        shareScreenButton = button(shareActions, "Compartilhar tela", () -> toggleShareScreen(false));
+        shareScreenButton.setVisibility(View.GONE);
+        cameraButton = button(shareActions, "Câmera", () -> toggleCamera(false));
+        cameraButton.setVisibility(View.GONE);
+        LinearLayout composer = row(); composer.setPadding(dp(4), 0, dp(1), 0);
+        composer.setBackground(style.fill(this, LiraStyle.SURFACE, 18));
+        page.addView(composer, new LinearLayout.LayoutParams(-1, -2));
+        draft = new EditText(this); style.text(draft, false);
+        draft.setTextSize(14); draft.setSingleLine(true); draft.setHint("Mensagem direta");
+        draft.setContentDescription("Mensagem direta"); draft.setHintTextColor(style.muted);
+        draft.setFilters(new InputFilter[]{new InputFilter.LengthFilter(500)});
+        draft.setBackgroundColor(Color.TRANSPARENT); draft.setPadding(dp(10), dp(10), dp(5), dp(10));
+        composer.addView(draft, new LinearLayout.LayoutParams(0, dp(48), 1));
+        iconButton(composer, LiraStyle.Icon.ADD, "Enviar arquivo", () -> pickAttach(cleanPeer));
+        sendButton = iconButton(composer, LiraStyle.Icon.SEND, "Enviar mensagem direta", this::sendCleanDm);
+        shell.setFocusableInTouchMode(true); shell.requestFocus();
+        FrameLayout root = new FrameLayout(this);
+        root.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(fullscreenLayer, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
+        renderCall(callState);
+        refresh(); refreshCall();
+    }
+
+    private void sendCleanDm() {
+        if (screen != CLEAN_DM || draft == null || cleanPeer == null) return;
+        String message = draft.getText().toString();
+        if (message.trim().isEmpty()) return;
+        final EditText editor = draft;
+        call(object("action", "clean_send_dm", "peer", cleanPeer, "text", message), data -> {
+            if (editor == draft && editor.getText().toString().equals(message)) editor.setText("");
+            renderClean(data);
+            refresh();
+        });
+    }
+
+    private void renderClean(JSONObject data) {
+        if (data == null || !isCleanScreen(screen)) return;
+        cleanSnapshot = data;
+        String key = screen + "\n" + data;
+        if (key.equals(renderedClean)) return;
+        renderedClean = key;
+        if (screen == CLEAN_FRIENDS) renderCleanFriends(data);
+        else renderCleanDm(data);
+    }
+
+    private void renderCleanFriends(JSONObject data) {
+        if (socialList == null) return;
+        socialStatus.setText("");
+        socialList.removeAllViews();
+        JSONArray contacts = data.optJSONArray("contacts");
+        boolean any = false;
+        for (int i = 0; contacts != null && i < contacts.length(); i++) {
+            JSONObject contact = contacts.optJSONObject(i);
+            String relationship = contact.optString("relationship");
+            if (!"incoming".equals(relationship)) continue;
+            any = true;
+            text(socialList, contact.optString("name") + " quer ser seu amigo.", 14);
+            LinearLayout actions = row(); socialList.addView(actions);
+            final String peer = contact.optString("id");
+            button(actions, "Aceitar", () -> call(object("action", "clean_accept", "peer", peer), this::renderClean));
+        }
+        text(socialList, "Amigos", 18);
+        boolean friends = false;
+        for (int i = 0; contacts != null && i < contacts.length(); i++) {
+            JSONObject contact = contacts.optJSONObject(i);
+            String relationship = contact.optString("relationship");
+            final String peer = contact.optString("id");
+            final String name = contact.optString("name");
+            if ("outgoing".equals(relationship)) {
+                any = true;
+                text(socialList, "Convite para " + name + " aguardando aceite.", 13);
+                continue;
+            }
+            if (!"friend".equals(relationship)) continue;
+            any = true; friends = true;
+            LinearLayout entry = row(); entry.setPadding(0, dp(6), 0, dp(2));
+            socialList.addView(entry);
+            entry.addView(avatarView(name, 40, peer));
+            LinearLayout content = column();
+            LinearLayout.LayoutParams contentLayout = new LinearLayout.LayoutParams(0, -2, 1);
+            contentLayout.setMarginStart(dp(10)); entry.addView(content, contentLayout);
+            String presence = contact.optBoolean("in_call") ? "Em chamada"
+                    : contact.optBoolean("online") ? "Online" : "Offline";
+            content.addView(label(name + " · " + presence, 15, false, style.ink));
+            if (!optText(contact, "bio").isEmpty())
+                content.addView(label(contact.optString("bio"), 12, false, style.muted));
+            LinearLayout actions = row(); socialList.addView(actions);
+            button(actions, "Conversar", () -> showCleanDm(peer, name));
+            Button callButton = button(actions, "Ligar", () -> {
+                showCleanDm(peer, name);
+                joinCall();
+            });
+            callButton.setContentDescription("Ligar para " + name);
+            callButton.setEnabled(contact.optBoolean("online") || contact.optBoolean("in_call"));
+        }
+        if (!friends) text(socialList, "Nenhum amigo aceito ainda.", 13);
+        if (!any) text(socialList, "Adicione alguém pela lista de Participantes de um grupo.", 13);
+    }
+
+    private void renderCleanDm(JSONObject data) {
+        if (history == null) return;
+        JSONArray contacts = data.optJSONArray("contacts");
+        for (int i = 0; contacts != null && i < contacts.length(); i++) {
+            JSONObject contact = contacts.optJSONObject(i);
+            if (contact.optString("id").equals(cleanPeer)) {
+                cleanPeerName = contact.optString("name");
+                channelTitle.setText(cleanPeerName);
+                socialStatus.setText(contact.optBoolean("in_call") ? "Em chamada"
+                        : contact.optBoolean("online") ? "Online" : "Offline");
+            }
+        }
+        JSONArray messages = data.optJSONArray("messages");
+        boolean atBottom = !messageScroll.canScrollVertically(1);
+        int offset = messageScroll.getScrollY();
+        history.removeAllViews();
+        if (messages == null || messages.length() == 0) {
+            history.setGravity(Gravity.BOTTOM);
+            text(history, "Ainda sem mensagens", 22);
+            text(history, "Dê um oi para " + cleanPeerName + ".", 12);
+            return;
+        }
+        history.setGravity(Gravity.TOP);
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject message = messages.optJSONObject(i);
+            boolean mine = message.optBoolean("mine");
+            LinearLayout entry = row(); entry.setGravity(Gravity.TOP);
+            entry.setPadding(0, dp(7), 0, dp(7));
+            entry.addView(avatarView(mine ? localName : cleanPeerName, 36, mine ? null : cleanPeer));
+            LinearLayout content = column();
+            LinearLayout.LayoutParams contentLayout = new LinearLayout.LayoutParams(0, -2, 1);
+            contentLayout.setMarginStart(dp(10)); entry.addView(content, contentLayout);
+            TextView name = label(mine ? "Você" : cleanPeerName, 13, false, style.accent);
+            name.setTypeface(style.body, android.graphics.Typeface.BOLD); content.addView(name);
+            JSONObject attachment = message.optJSONObject("attachment");
+            String body = message.optString("text");
+            if (attachment != null && body.isEmpty()) body = attachment.optString("name");
+            if (!body.isEmpty()) {
+                TextView text = label(body, 14, false, style.ink);
+                text.setLineSpacing(dp(3), 1); text.setTextIsSelectable(true);
+                text.setPadding(0, dp(3), 0, 0); content.addView(text);
+            }
+            if (attachment != null) {
+                Button download = button(content, "Baixar " + attachment.optString("name"),
+                        () -> downloadAttachment(attachment, mine ? null : cleanPeer, null));
+                download.setContentDescription("Baixar arquivo " + attachment.optString("name"));
+            }
+            history.addView(entry, new LinearLayout.LayoutParams(-1, -2));
+        }
+        ScrollView scroll = messageScroll;
+        LinearLayout content = history;
+        scroll.post(() -> scroll.scrollTo(0, atBottom ? content.getHeight() : offset));
+    }
+
+    // Arquivos (SAF): o Java copia de/para o URI escolhido e o
+    // núcleo transfere pelo mesmo protocolo do desktop (100 MB).
+    private void pickAttach(String peer) {
+        pendingAttachPeer = peer;
+        pendingAttachGroup = peer == null ? group : null;
+        pendingAttachChannel = peer == null ? channel : null;
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), REQUEST_ATTACH);
+        } catch (ActivityNotFoundException error) {
+            notice("Nenhum seletor de arquivos neste aparelho.");
+        }
+    }
+
+    private void attachFile(Uri uri) {
+        final String peer = pendingAttachPeer, attachGroup = pendingAttachGroup, attachChannel = pendingAttachChannel;
+        notice("Enviando arquivo…");
+        new Thread(() -> {
+            try {
+                String name = displayName(uri);
+                File directory = new File(getCacheDir(), "attach");
+                if (!directory.exists() && !directory.mkdirs()) throw new java.io.IOException("cache");
+                File copy = new File(directory, name);
+                long total = 0;
+                try (InputStream input = getContentResolver().openInputStream(uri);
+                     OutputStream output = new FileOutputStream(copy)) {
+                    if (input == null) throw new java.io.IOException("leitura");
+                    byte[] buffer = new byte[64 * 1024];
+                    int read;
+                    while ((read = input.read(buffer)) >= 0) {
+                        total += read;
+                        if (total > 100L * 1024 * 1024) throw new java.io.IOException("tamanho");
+                        output.write(buffer, 0, read);
+                    }
+                }
+                JSONObject request = object("action", "send_file", "path", copy.getAbsolutePath());
+                if (peer != null) put(request, "peer", peer);
+                else { put(request, "group", attachGroup); put(request, "channel", attachChannel); }
+                main.post(() -> call(request, data ->
+                        pollFileJob(data.optLong("job"), 0, path -> {
+                            notice("Arquivo enviado.");
+                            refresh();
+                        })));
+            } catch (Exception error) {
+                main.post(() -> notice("Não foi possível enviar o arquivo. O limite é de 100 MB."));
+            }
+        }, "Lira attach").start();
+    }
+
+    private String displayName(Uri uri) {
+        String name = null;
+        try (android.database.Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                if (index >= 0) name = cursor.getString(index);
+            }
+        } catch (RuntimeException ignored) {}
+        if (name == null || name.isEmpty()) name = "arquivo";
+        name = name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        if (name.isEmpty() || name.endsWith(".") || name.endsWith(" ")) name = "arquivo";
+        if (name.length() > 120) name = name.substring(0, 120);
+        return name;
+    }
+
+    private void downloadAttachment(JSONObject attachment, String author, String downloadGroup) {
+        pendingDownloadAttachment = attachment;
+        pendingDownloadAuthor = author;
+        pendingDownloadGroup = downloadGroup;
+        String name = attachment.optString("name", "arquivo");
+        String extension = name.contains(".") ? name.substring(name.lastIndexOf('.') + 1) : "";
+        String mime = android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(extension.toLowerCase(java.util.Locale.ROOT));
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .setType(mime == null ? "application/octet-stream" : mime)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .putExtra(Intent.EXTRA_TITLE, name), REQUEST_DOWNLOAD);
+        } catch (ActivityNotFoundException error) {
+            notice("Nenhum seletor de arquivos neste aparelho.");
+        }
+    }
+
+    private void startDownload(Uri uri) {
+        if (pendingDownloadAttachment == null) return;
+        JSONObject request = object("action", "download_file", "attachment", pendingDownloadAttachment);
+        if (pendingDownloadAuthor != null) put(request, "author", pendingDownloadAuthor);
+        if (pendingDownloadGroup != null) put(request, "group", pendingDownloadGroup);
+        pendingDownloadAttachment = null;
+        notice("Baixando arquivo…");
+        call(request, data -> pollFileJob(data.optLong("job"), 0, path -> {
+            new Thread(() -> {
+                try (InputStream input = new FileInputStream(path);
+                     OutputStream output = getContentResolver().openOutputStream(uri)) {
+                    if (output == null) throw new java.io.IOException("destino");
+                    byte[] buffer = new byte[64 * 1024];
+                    int read;
+                    while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
+                    main.post(() -> notice("Arquivo baixado."));
+                } catch (Exception error) {
+                    main.post(() -> notice("Não foi possível salvar o arquivo baixado."));
+                } finally {
+                    new File(path).delete();
+                }
+            }, "Lira download").start();
+        }));
+    }
+
+    private void pollFileJob(long job, int attempt, Consumer<String> done) {
+        if (attempt > 850) { notice("A transferência demorou demais. Tente novamente."); return; }
+        call(object("action", "file_status", "job", job), data -> {
+            if (data != null && data.optBoolean("done")) {
+                String error = optText(data, "error");
+                if (!error.isEmpty()) notice(error);
+                else done.accept(optText(data, "path"));
+            } else {
+                main.postDelayed(() -> pollFileJob(job, attempt + 1, done), 700);
+            }
+        }, () -> main.postDelayed(() -> pollFileJob(job, attempt + 1, done), 2000));
+    }
+
+    // Vídeo local (tela/câmera): MediaProjection/Camera2 + encoder
+    // AVC no VideoShare; frames Annex-B vão ao núcleo pelo JNI.
+    private VideoShare.Sink videoSink(int source) {
+        return new VideoShare.Sink() {
+            @Override public void onFrame(byte[] annexB, boolean keyframe, int width, int height) {
+                NativeCore.push_video_frame(annexB, keyframe ? 1 : 0, width, height, source);
+            }
+            @Override public void onError(String message) {
+                main.post(() -> { stopVideoShare(); notice(message); });
+            }
+        };
+    }
+
+    private void toggleShareScreen(boolean compat) {
+        if (videoSession != null && "screen".equals(videoSource)) { stopVideoShare(); return; }
+        if (videoSession != null) stopVideoShare();
+        videoCompat = compat;
+        MediaProjectionManager manager = getSystemService(MediaProjectionManager.class);
+        try {
+            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_PROJECTION);
+        } catch (RuntimeException error) {
+            notice("Compartilhamento de tela indisponível neste aparelho.");
+        }
+    }
+
+    private void startScreenShare(Intent data) {
+        final boolean compat = videoCompat;
+        ScreenShareService.start(this, true, false, () -> {
+            try {
+                videoSession = VideoShare.startScreen(this, data, videoSink(compat ? 1 : 0));
+                videoSource = "screen";
+                declareVideo(true);
+            } catch (RuntimeException error) {
+                ScreenShareService.stop(this);
+                notice("Não foi possível compartilhar a tela deste aparelho.");
+            }
+        }, error -> notice(error));
+    }
+
+    private void toggleCamera(boolean compat) {
+        if (videoSession != null && "camera".equals(videoSource)) { stopVideoShare(); return; }
+        if (videoSession != null) stopVideoShare();
+        videoCompat = compat;
+        if (checkSelfPermission(android.Manifest.permission.CAMERA)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingCamera = true;
+            requestPermissions(new String[]{android.Manifest.permission.CAMERA}, 5);
+            return;
+        }
+        startCameraShare();
+    }
+
+    private void startCameraShare() {
+        final boolean compat = videoCompat;
+        new AlertDialog.Builder(this).setTitle("Câmera")
+                .setItems(new String[]{"Câmera frontal", "Câmera traseira"}, (dialog, index) -> {
+                    boolean front = index == 0;
+                    ScreenShareService.start(this, false, true, () -> {
+                        try {
+                            videoSession = VideoShare.startCamera(this, front, null,
+                                    videoSink(compat ? 2 : 3));
+                            videoSource = "camera";
+                            declareVideo(true);
+                        } catch (RuntimeException error) {
+                            ScreenShareService.stop(this);
+                            notice("Não foi possível abrir a câmera deste aparelho.");
+                        }
+                    }, error -> notice(error));
+                }).show();
+    }
+
+    private void declareVideo(boolean on) {
+        if (videoCompat) {
+            JSONObject request = "camera".equals(videoSource)
+                    ? object("action", "compat_camera", "camera", on)
+                    : object("action", "compat_sharing", "sharing", on);
+            call(request, this::renderCompat);
+        } else {
+            call(object("action", "share_screen", "sharing", on, "source", videoSource),
+                    this::renderCall);
+        }
+    }
+
+    private void stopVideoShare() {
+        if (videoSession == null) return;
+        VideoShare.Session session = videoSession;
+        videoSession = null;
+        session.stop();
+        ScreenShareService.stop(this);
+        declareVideo(false);
+        videoSource = null;
+    }
+
+    // Avatar do perfil/contatos: PNG/GIF até 512 KB (mesmo limite do
+    // desktop), foto reduzida a 96×96 PNG; GIF passa como está.
+    private FrameLayout avatarView(String name, int size, String peer) {
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(avatar(name, size));
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setVisibility(View.GONE);
+        image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        frame.addView(image, new FrameLayout.LayoutParams(dp(size), dp(size)));
+        frame.setLayoutParams(new LinearLayout.LayoutParams(dp(size), dp(size)));
+        loadAvatar(peer, image);
+        return frame;
+    }
+
+    private void loadAvatar(String peer, ImageView image) {
+        if (image == null) return;
+        String key = peer == null ? "" : peer;
+        Drawable cached = avatarCache.get(key);
+        if (cached != null) {
+            image.setImageDrawable(cached);
+            image.setVisibility(View.VISIBLE);
+            if (cached instanceof android.graphics.drawable.Animatable animatable) animatable.start();
+            return;
+        }
+        if (!avatarLoading.add(key)) return;
+        JSONObject request = object("action", "avatar_data");
+        if (peer != null) put(request, "peer", peer);
+        call(request, data -> {
+            avatarLoading.remove(key);
+            String encoded = data == null ? "" : optText(data, "data");
+            if (encoded.isEmpty()) return;
+            new Thread(() -> {
+                try {
+                    byte[] bytes = Base64.decode(encoded, Base64.DEFAULT);
+                    Drawable drawable = null;
+                    boolean gif = bytes.length > 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F';
+                    if (gif && android.os.Build.VERSION.SDK_INT >= 28) {
+                        drawable = android.graphics.ImageDecoder.decodeDrawable(
+                                android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)));
+                    } else {
+                        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                        if (bitmap != null) drawable = new android.graphics.drawable.BitmapDrawable(getResources(), bitmap);
+                    }
+                    if (drawable == null) return;
+                    Drawable ready = drawable;
+                    main.post(() -> {
+                        avatarCache.put(key, ready);
+                        if (!isDestroyed()) {
+                            image.setImageDrawable(ready);
+                            image.setVisibility(View.VISIBLE);
+                            if (ready instanceof android.graphics.drawable.Animatable animatable) animatable.start();
+                        }
+                    });
+                } catch (Exception ignored) {}
+            }, "Lira avatar").start();
+        }, () -> avatarLoading.remove(key));
+    }
+
+    private void importAvatar(Uri uri) {
+        new Thread(() -> {
+            try {
+                byte[] bytes;
+                try (InputStream input = getContentResolver().openInputStream(uri);
+                     java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+                    if (input == null) throw new java.io.IOException("leitura");
+                    byte[] buffer = new byte[64 * 1024];
+                    int read;
+                    while ((read = input.read(buffer)) >= 0) {
+                        if (output.size() + read > 16 * 1024 * 1024)
+                            throw new java.io.IOException("tamanho");
+                        output.write(buffer, 0, read);
+                    }
+                    bytes = output.toByteArray();
+                }
+                boolean gif = bytes.length > 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F';
+                byte[] avatarBytes;
+                if (gif) {
+                    if (bytes.length > 512 * 1024) throw new java.io.IOException("gif");
+                    avatarBytes = bytes;
+                } else {
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                    if (bounds.outWidth < 1 || bounds.outHeight < 1
+                            || bounds.outWidth > 8192 || bounds.outHeight > 8192)
+                        throw new java.io.IOException("imagem");
+                    BitmapFactory.Options options = new BitmapFactory.Options();
+                    options.inSampleSize = Math.max(1, Math.min(bounds.outWidth, bounds.outHeight) / 192);
+                    Bitmap decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+                    if (decoded == null) throw new java.io.IOException("imagem");
+                    int side = Math.min(decoded.getWidth(), decoded.getHeight());
+                    Bitmap square = Bitmap.createBitmap(decoded,
+                            (decoded.getWidth() - side) / 2, (decoded.getHeight() - side) / 2, side, side);
+                    Bitmap scaled = Bitmap.createScaledBitmap(square, 96, 96, true);
+                    java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+                    if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, png))
+                        throw new java.io.IOException("png");
+                    avatarBytes = png.toByteArray();
+                }
+                String encoded = Base64.encodeToString(avatarBytes, Base64.NO_WRAP);
+                main.post(() -> call(object("action", "save_avatar", "data", encoded), ignored -> {
+                    avatarCache.remove("");
+                    loadAvatar(null, settingsAvatarImage);
+                    loadAvatar(null, profileAvatarImage);
+                    notice("Avatar salvo.");
+                }));
+            } catch (Exception error) {
+                main.post(() -> notice("Escolha uma imagem PNG, JPG, WebP ou GIF de até 512 KB."));
+            }
+        }, "Lira avatar import").start();
+    }
+
+    // Voz e áudio: rota, ganhos e processamento espelhando o desktop.
+    private void renderAudioSettings(LinearLayout box) {
+        if (box == null || profileAudio == null) return;
+        box.removeAllViews();
+        text(box, "Rota de áudio", 14);
+        String[][] routes = {{"", "Automática"}, {"speaker", "Alto-falante"}, {"earpiece", "Ouvido"},
+                {"bluetooth", "Bluetooth"}, {"wired", "Fone com fio"}};
+        LinearLayout routeRow = row(); box.addView(routeRow);
+        for (String[] route : routes) {
+            Button choice = button(routeRow, route[1], () -> {
+                put(profileAudio, "output", route[0]);
+                put(profileAudio, "output_label", route[1]);
+                saveAudioSettings();
+                renderAudioSettings(box);
+            });
+            if (route[0].equals(profileAudio.optString("output"))) choice.setText("✓ " + route[1]);
+            choice.setContentDescription("Rota de áudio " + route[1]);
+        }
+        audioSlider(box, "Volume da saída %", "volume");
+        audioSlider(box, "Ganho do microfone %", "microphone");
+        audioCheck(box, "Supressão de ruído", "noise");
+        audioCheck(box, "Cancelamento de eco", "echo");
+        audioCheck(box, "Atenuar enquanto falo", "attenuation");
+        text(box, "As preferências valem na chamada atual e nas próximas.", 12);
+    }
+
+    private void audioSlider(LinearLayout box, String label, String key) {
+        text(box, label, 14);
+        SeekBar seek = new SeekBar(this);
+        seek.setMax(200);
+        seek.setProgress(profileAudio.optInt(key, 100));
+        seek.setContentDescription(label);
+        box.addView(seek, new LinearLayout.LayoutParams(-1, -2));
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {}
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                put(profileAudio, key, bar.getProgress());
+                saveAudioSettings();
+            }
+        });
+    }
+
+    private void audioCheck(LinearLayout box, String label, String key) {
+        CheckBox check = new CheckBox(this);
+        check.setText(label);
+        check.setTypeface(style.body);
+        check.setTextColor(style.ink);
+        check.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
+        check.setChecked(profileAudio.optBoolean(key, true));
+        box.addView(check);
+        check.setOnCheckedChangeListener((view, checked) -> {
+            put(profileAudio, key, checked);
+            saveAudioSettings();
+        });
+    }
+
+    private void saveAudioSettings() {
+        if (profileAudio == null) return;
+        CallAudio.configure(profileAudio);
+        call(object("action", "save_audio", "audio", profileAudio), data -> {
+            if (data != null) profileAudio = data.optJSONObject("audio");
+        });
     }
 
     private void notice(String message) { if (!isDestroyed()) Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }

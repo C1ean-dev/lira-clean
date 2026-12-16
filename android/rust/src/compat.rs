@@ -19,8 +19,8 @@ use lira_clean::{
         friends::FriendsStore,
         parse_invite, random_uuid_v4,
         transport::{
-            ChannelInfo, GuestConfig, GuestEvent, GuestHandle, MediaConfig, PlayerInfo, VoiceArea,
-            VoicePcmSource, connect_guest,
+            ChannelInfo, EncodedVideoFrame, GuestConfig, GuestEvent, GuestHandle, MediaConfig,
+            PlayerInfo, VideoCodec, VoiceArea, VoicePcmSource, connect_guest,
         },
     },
     wire,
@@ -42,6 +42,10 @@ const MAX_ROSTER: usize = 128;
 const MAX_CHANNELS: usize = 64;
 const MAX_MEDIA_PEERS: usize = 64;
 const MAX_MEDIA_STATS: usize = 64;
+/// Fila de frames de tela recebidos para o decodificador Java:
+/// ~2 s a 60 fps ou 8 MiB, o que vier primeiro (descarta o antigo).
+const MAX_VIDEO_FRAMES: usize = 120;
+const MAX_VIDEO_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PLAYBACK_PEERS: usize = 32;
 /// 200 ms a 48 kHz por par; excesso descarta o mais antigo.
 const MAX_PLAYBACK_SAMPLES_PER_PEER: usize = 9_600;
@@ -195,6 +199,14 @@ struct MediaStatEntry {
     frames: u64,
 }
 
+struct VideoFrameEntry {
+    peer_id: String,
+    keyframe: bool,
+    width: u16,
+    height: u16,
+    data: Vec<u8>,
+}
+
 #[derive(Default)]
 struct CompatState {
     active: bool,
@@ -212,6 +224,12 @@ struct CompatState {
     media_peers: Vec<MediaPeerEntry>,
     media_stats: Vec<MediaStatEntry>,
     screen_peer: Option<String>,
+    screen_codec: Option<String>,
+    sharing: bool,
+    camera: bool,
+    video_frames: VecDeque<VideoFrameEntry>,
+    video_bytes: usize,
+    video_dims: Option<(u16, u16)>,
     pending_dms: VecDeque<crate::social::IncomingDirect>,
     pending_receipts: VecDeque<crate::social::IncomingReceipt>,
     error: Option<String>,
@@ -462,12 +480,54 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
         GuestEvent::MediaVoicePcm { peer_id, samples } => {
             playback.push(&peer_id, &samples);
         }
-        GuestEvent::MediaVideoFrame { .. } => {}
+        GuestEvent::MediaVideoFrame {
+            peer_id,
+            codec,
+            keyframe,
+            data,
+        } => {
+            // Só H.264 vai ao decodificador do aparelho; VP8/VP9
+            // ficam no indicador textual (screen_codec no snapshot).
+            state.screen_codec = Some(capped(&codec, 64));
+            if !codec.to_ascii_lowercase().contains("h264") {
+                return;
+            }
+            if keyframe
+                && let Some([width, height]) =
+                    lira_clean::media::video::h264_dimensions(&data)
+            {
+                state.video_dims = Some((width, height));
+            }
+            let Some((width, height)) = state.video_dims else {
+                return;
+            };
+            if data.len() > MAX_VIDEO_BYTES {
+                return;
+            }
+            while state.video_frames.len() >= MAX_VIDEO_FRAMES
+                || state.video_bytes + data.len() > MAX_VIDEO_BYTES
+            {
+                let Some(old) = state.video_frames.pop_front() else {
+                    break;
+                };
+                state.video_bytes = state.video_bytes.saturating_sub(old.data.len());
+            }
+            state.video_bytes += data.len();
+            state.video_frames.push_back(VideoFrameEntry {
+                peer_id: capped(&peer_id, 512),
+                keyframe,
+                width,
+                height,
+                data,
+            });
+        }
         GuestEvent::MediaClosed { peer_id, kind, .. } => {
             state
                 .media_peers
                 .retain(|peer| !(peer.peer_id == peer_id && peer.kind == kind));
             playback.remove_peer(&peer_id);
+            state.video_frames.retain(|frame| frame.peer_id != peer_id);
+            state.video_bytes = state.video_frames.iter().map(|frame| frame.data.len()).sum();
         }
         GuestEvent::DirectMessage {
             peer_id,
@@ -598,6 +658,10 @@ impl CompatSession {
                 "percent": playback.peer_volume_percent(&player.id),
             })).collect::<Vec<_>>(),
             "live_volume": (playback.live_volume * 100.0).round() as u16,
+            "sharing": state.sharing,
+            "camera": state.camera,
+            "screen_peer": state.screen_peer,
+            "screen_codec": state.screen_codec,
             "error": state.error,
         })
     }
@@ -765,7 +829,7 @@ impl CompatSession {
                 voice_tone_hz: None,
                 voice_pcm: Some(self.voice.clone()),
                 screen_test: false,
-                emit_video_frames: false,
+                emit_video_frames: true,
                 emit_voice_pcm: true,
             },
         };
@@ -915,6 +979,70 @@ impl CompatSession {
             }
         });
         Ok(self.snapshot())
+    }
+
+    /// Próximo frame de tela recebido para o decodificador Java:
+    /// cabeçalho de 5 bytes (largura/altura u16 BE + keyframe u8)
+    /// seguido do H.264 Annex-B. `None` sem frame na fila.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn take_video_frame(&self) -> Option<Vec<u8>> {
+        let mut state = lock(&self.state);
+        let frame = state.video_frames.pop_front()?;
+        state.video_bytes = state.video_bytes.saturating_sub(frame.data.len());
+        let mut packet = Vec::with_capacity(5 + frame.data.len());
+        packet.extend_from_slice(&frame.width.to_be_bytes());
+        packet.extend_from_slice(&frame.height.to_be_bytes());
+        packet.push(u8::from(frame.keyframe));
+        packet.extend_from_slice(&frame.data);
+        Some(packet)
+    }
+
+    /// Declara compartilhamento de tela do aparelho (MediaProjection
+    /// + encoder AVC no Java) e limpa a fila de frames recebidos.
+    pub fn set_sharing(&self, runtime: &Runtime, sharing: bool) -> Result<Value> {
+        let handle = lock(&self.handle)
+            .clone()
+            .ok_or("Entre numa sala do Lira primeiro.")?;
+        lock(&self.state).sharing = sharing;
+        runtime.spawn(async move {
+            let _ = handle.set_screen_sharing(sharing).await;
+        });
+        Ok(self.snapshot())
+    }
+
+    /// Declara a câmera do aparelho (`isCameraOff: false` sem
+    /// `isScreenSharing`); frames pela mesma trilha de vídeo.
+    pub fn set_camera(&self, runtime: &Runtime, camera: bool) -> Result<Value> {
+        let handle = lock(&self.handle)
+            .clone()
+            .ok_or("Entre numa sala do Lira primeiro.")?;
+        lock(&self.state).camera = camera;
+        runtime.spawn(async move {
+            let _ = handle.set_camera(camera).await;
+        });
+        Ok(self.snapshot())
+    }
+
+    /// Frame H.264 Annex-B codificado no aparelho (tela ou câmera)
+    /// para a trilha de vídeo principal da sala.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn send_video_frame(&self, runtime: &Runtime, annex_b: Vec<u8>, keyframe: bool) {
+        if annex_b.is_empty() || annex_b.len() > MAX_VIDEO_BYTES {
+            return;
+        }
+        let Some(handle) = lock(&self.handle).clone() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let _ = handle
+                .send_screen_frame(EncodedVideoFrame {
+                    codec: VideoCodec::H264,
+                    data: annex_b,
+                    keyframe,
+                    duration: Duration::from_millis(33),
+                })
+                .await;
+        });
     }
 
     pub fn select_voice_area(

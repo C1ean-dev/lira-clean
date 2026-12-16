@@ -141,7 +141,7 @@ public final class BackgroundCallsService extends Service {
     }
     private PendingIntent open(String group, boolean privateCall, int id) {
         Intent activity = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                .putExtra("call_group", privateCall ? "" : group);
+                .putExtra("call_group", group).putExtra("call_private", privateCall);
         String fixture = fixtureCatalog(this, null);
         if (!fixture.isEmpty()) activity.putExtra("fixture_catalog", fixture);
         return PendingIntent.getActivity(this, id, activity, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);

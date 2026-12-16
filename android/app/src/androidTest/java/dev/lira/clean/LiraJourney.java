@@ -93,7 +93,15 @@ public final class LiraJourney extends Instrumentation {
             tap("Criar conta"); waitText("Já tenho conta");
             tap("Já tenho conta"); waitText("Esqueci a senha");
             tap("Voltar aos grupos"); waitText("Abrir sala geral");
+            // Lacunas restantes: amigos/DM do grupo Clean.
+            tap("Amigos Clean");
+            waitText("Amigos do grupo Clean. Para adicionar alguém, abra Participantes num grupo e toque em Adicionar.");
+            waitText("Nenhum amigo aceito ainda.");
+            tap("Voltar aos grupos"); waitText("Abrir sala geral");
             tap("Configurações"); waitText("Mika Android");
+            waitText("Escolher avatar");
+            waitText("Voz e áudio");
+            waitText("Rota de áudio");
             tap("Natureza"); waitText("Aparência");
             if(getTargetContext().getSharedPreferences("appearance",0).getInt("theme",0)!=2)throw new AssertionError("O tema Natureza não persistiu.");
             tap("Noite"); waitText("Aparência");
@@ -180,6 +188,8 @@ public final class LiraJourney extends Instrumentation {
             if(!BackgroundCallsService.fixtureCatalog(getTargetContext(),new Intent()).equals(arguments.getString("catalog")))
                 throw new AssertionError("A reabertura sem extras perdeu a configuração de teste do serviço.");
             tap("Entrar na chamada"); waitText("Chamada conectada · 1 pares");
+            waitText("Compartilhar tela");
+            waitText("Câmera");
             if(!CallAudio.usesTestAudio())throw new AssertionError("A chamada reaberta precisa usar áudio sintético, sem abrir microfone nem alto-falante do emulador.");
             tap("Ativar microfone"); waitText("Silenciar microfone");
             deadline = SystemClock.uptimeMillis() + 20000;
@@ -308,6 +318,8 @@ public final class LiraJourney extends Instrumentation {
             waitGone("Imagem da tela compartilhada");
             waitGone("Estatísticas da transmissão");
             tap("Entrar na chamada"); waitText("Chamada conectada · 1 pares");
+            waitText("Compartilhar tela");
+            waitText("Câmera");
             waitText("Assistir à live");
             waitGone("Imagem da tela compartilhada");
             tap("Assistir à live");
