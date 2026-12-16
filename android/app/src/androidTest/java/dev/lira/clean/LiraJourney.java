@@ -415,6 +415,23 @@ public final class LiraJourney extends Instrumentation {
             waitText("Tentar baixar novamente");
             tap("Fechar atualização");
             waitGone("Atualizar o Lira");
+        } else if ("signature".equals(updateCase)) {
+            // A lógica de comparação é pura: mesma chave atualiza por cima,
+            // outra chave exige desinstalar uma vez, sem certificado não dá
+            // para conferir. O APK de fixture não é assinado, então a tela
+            // mostra o aviso de assinatura não conferida e mantém o botão.
+            if (UpdateSignature.compare(java.util.Collections.singleton("aa"), java.util.Collections.singleton("aa")) != UpdateSignature.COMPATIBLE
+                    || UpdateSignature.compare(java.util.Collections.singleton("aa"), java.util.Collections.singleton("bb")) != UpdateSignature.DIFFERENT
+                    || UpdateSignature.compare(java.util.Collections.singleton("aa"), java.util.Collections.emptySet()) != UpdateSignature.UNREADABLE) {
+                throw new AssertionError("Comparação de assinatura da atualização incorreta.");
+            }
+            waitText("Atualizar para 999.0.0");
+            tap("Atualizar para 999.0.0");
+            waitText("Atualizar o Lira");
+            waitText("Não foi possível conferir a assinatura do arquivo baixado.");
+            waitText("Instalar atualização");
+            tap("Fechar atualização");
+            waitGone("Atualizar o Lira");
         } else if ("retry".equals(updateCase) || "new".equals(updateCase) || "github".equals(updateCase)) {
             waitText("Atualizar para 999.0.0");
             tap("Atualizar para 999.0.0");

@@ -22,10 +22,43 @@ esses dois arquivos e `SHA256SUMS.txt` na release.
 Para permitir a atualização sobre a versão instalada, configure o segredo de
 Actions `LIRA_ANDROID_DEBUG_KEYSTORE_BASE64` com o conteúdo em base64 de um
 `debug.keystore` persistente da prévia, compatível com a configuração padrão
-do Android. Use a mesma chave nas publicações locais e no GitHub. Nunca inclua
-o arquivo ou seu conteúdo no Git. Sem o segredo, o workflow avisa e gera uma
-prévia com a chave temporária do runner. O Android rejeita a instalação sobre
-um APK assinado com outra chave, inclusive prévias antigas de outros runners.
+do Android (senha `android`, alias `androiddebugkey`). Use a mesma chave nas
+publicações locais e no GitHub. Nunca inclua o arquivo ou seu conteúdo no Git
+nem cole a chave ou o base64 em chat, issue ou PR.
+
+Sem o segredo, cada execução do CD assinava com a chave temporária do runner:
+o certificado mudava a cada release e o Android rejeitava a atualização por
+cima com "App não instalado" (foi o que aconteceu de 0.1.8 para 0.1.9). Por
+isso o workflow **falha** ao publicar sem o segredo, em vez de gerar uma
+prévia que ninguém consegue atualizar; builds de PR, que não publicam, apenas
+avisam. Como as chaves temporárias dos runners se perdem, quem instalou uma
+prévia dessas precisa desinstalar e reinstalar **uma última vez**; a partir
+da primeira release assinada com a chave persistente, as atualizações voltam
+a instalar por cima. A desinstalação apaga a identidade, os grupos e o
+histórico guardados no aparelho; entrar na conta restaura o nome e os amigos
+do Lira, mas não os grupos locais do Clean — guarde os convites antes. O
+aplicativo confere a assinatura do APK baixado antes de liberar o instalador
+e explica esse caso na tela, em vez de cair no erro do sistema.
+
+Para configurar o segredo com a chave que já existe na máquina Windows do
+publicador local (a mesma das releases locais até a v0.1.7):
+
+1. Localize o `debug.keystore`: por padrão em `%USERPROFILE%\.android\debug.keystore`;
+   se `release.local.json` define `AndroidUserHome`, procure em
+   `<AndroidUserHome>\debug.keystore`.
+2. Gere o base64 em um arquivo temporário, sem imprimir no terminal:
+   `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\.android\debug.keystore")) | Set-Content -NoNewline "$env:TEMP\lira-keystore.b64"`.
+3. No GitHub, abra o repositório → **Settings** → **Secrets and variables** →
+   **Actions** → **New repository secret**. Nome:
+   `LIRA_ANDROID_DEBUG_KEYSTORE_BASE64`. Valor: o conteúdo do arquivo
+   temporário (abra no Bloco de Notas, copie tudo e cole).
+4. Apague o arquivo temporário e guarde uma cópia de segurança do
+   `debug.keystore` fora do repositório: perder essa chave volta a exigir
+   desinstalar e reinstalar em todos os aparelhos.
+
+Se a chave local não existir mais, gere uma nova persistente com
+`keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"`,
+use-a nas publicações locais e no segredo, e guarde o backup do mesmo jeito.
 
 ## O que o clique faz
 
