@@ -83,15 +83,23 @@ impl MediaConfig {
 /// continuidade) em vez de crescer sem limite.
 pub const MAX_VOICE_PCM_QUEUE_SAMPLES: usize = 48_000 / 2;
 
+#[derive(Default)]
+struct VoiceBuffer {
+    samples: VecDeque<i16>,
+    // Posição absoluta da próxima amostra a ser escrita, inclusive após mute.
+    end: u64,
+}
+
 struct VoicePcmInner {
-    queue: Mutex<VecDeque<i16>>,
+    queue: Mutex<VoiceBuffer>,
     microphone: AtomicBool,
 }
 
 /// Fonte compartilhada de PCM do microfone: quem captura (ex.: Android,
 /// blocos de 480 amostras a cada 10 ms) empurra com [`Self::push`] e o
 /// codificador de voz de cada chamada principal consome frames de
-/// 20 ms. Clonar compartilha a mesma fila/estado (é um `Arc`).
+/// 20 ms. Os pares compartilham o histórico limitado, cada um com sua
+/// posição de leitura. Uma conexão nunca retira amostras das demais.
 ///
 /// O microfone começa **desligado**: `push` com ele desligado descarta
 /// as amostras e o codificador emite silêncio/DTX.
@@ -125,7 +133,7 @@ impl VoicePcmSource {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(VoicePcmInner {
-                queue: Mutex::new(VecDeque::new()),
+                queue: Mutex::new(VoiceBuffer::default()),
                 microphone: AtomicBool::new(false),
             }),
         }
@@ -146,7 +154,7 @@ impl VoicePcmSource {
 
     pub fn clear(&self) {
         if let Ok(mut queue) = self.inner.queue.lock() {
-            queue.clear();
+            queue.samples.clear();
         }
     }
 
@@ -154,7 +162,7 @@ impl VoicePcmSource {
         self.inner
             .queue
             .lock()
-            .map(|queue| queue.len())
+            .map(|queue| queue.samples.len())
             .unwrap_or_default()
     }
 
@@ -170,40 +178,52 @@ impl VoicePcmSource {
         };
         // Reconfere sob a trava: um mute concorrente não deixa resto.
         if !self.microphone() {
-            queue.clear();
+            queue.samples.clear();
             return 0;
         }
+        queue.end += samples.len() as u64;
         let accepted = samples.len().min(MAX_VOICE_PCM_QUEUE_SAMPLES);
         let samples = &samples[samples.len() - accepted..];
-        let overflow = (queue.len() + accepted).saturating_sub(MAX_VOICE_PCM_QUEUE_SAMPLES);
+        let overflow = (queue.samples.len() + accepted).saturating_sub(MAX_VOICE_PCM_QUEUE_SAMPLES);
         if overflow > 0 {
-            let drain = overflow.min(queue.len());
-            queue.drain(..drain);
+            queue.samples.drain(..overflow);
         }
-        queue.extend(samples.iter().copied());
+        queue.samples.extend(samples.iter().copied());
         accepted
     }
 
-    /// Retira até um frame de 20 ms para o codificador, completando
-    /// com silêncio o que faltar (jitter de captura não acumula
-    /// latência). Microfone desligado limpa a fila e devolve silêncio.
-    fn take_frame(&self) -> [i16; VOICE_FRAME_SAMPLES] {
+    fn position(&self) -> u64 {
+        self.inner
+            .queue
+            .lock()
+            .map(|queue| queue.end)
+            .unwrap_or_default()
+    }
+
+    /// Aguarda os dois blocos de captura de 10 ms sem intercalar silêncio
+    /// no meio da voz. Se um par atrasar além do histórico, volta ao vivo.
+    fn read_frame(&self, cursor: &mut u64) -> [i16; VOICE_FRAME_SAMPLES] {
         let mut frame = [0_i16; VOICE_FRAME_SAMPLES];
+        let Ok(queue) = self.inner.queue.lock() else {
+            return frame;
+        };
         if !self.microphone() {
-            self.clear();
+            *cursor = queue.end;
             return frame;
         }
-        if let Ok(mut queue) = self.inner.queue.lock() {
-            if !self.microphone() {
-                queue.clear();
-                return frame;
+        let start = queue.end - queue.samples.len() as u64;
+        if *cursor < start {
+            *cursor = queue
+                .end
+                .saturating_sub(VOICE_FRAME_SAMPLES as u64)
+                .max(start);
+        }
+        let offset = (*cursor - start) as usize;
+        if offset + VOICE_FRAME_SAMPLES <= queue.samples.len() {
+            for (sample, value) in frame.iter_mut().zip(queue.samples.range(offset..)) {
+                *sample = *value;
             }
-            let count = queue.len().min(VOICE_FRAME_SAMPLES);
-            for sample in &mut frame[..count] {
-                if let Some(value) = queue.pop_front() {
-                    *sample = value;
-                }
-            }
+            *cursor += VOICE_FRAME_SAMPLES as u64;
         }
         frame
     }
@@ -600,6 +620,7 @@ pub struct VoiceEncoder {
     tone_hz: Option<f32>,
     phase: f64,
     pcm: Option<VoicePcmSource>,
+    cursor: u64,
 }
 
 impl VoiceEncoder {
@@ -625,6 +646,8 @@ impl VoiceEncoder {
             encoder,
             tone_hz,
             phase: 0.0,
+            // Um novo participante não deve ouvir áudio anterior à entrada.
+            cursor: pcm.as_ref().map_or(0, VoicePcmSource::position),
             pcm,
         })
     }
@@ -645,7 +668,7 @@ impl VoiceEncoder {
     /// Próximo frame Opus de 20 ms.
     pub fn next_frame(&mut self) -> Result<Vec<u8>, String> {
         if let Some(source) = &self.pcm {
-            let pcm = source.take_frame();
+            let pcm = source.read_frame(&mut self.cursor);
             return self.encode_pcm(&pcm);
         }
         let mut pcm = [0_i16; VOICE_FRAME_SAMPLES];
@@ -1066,14 +1089,58 @@ mod tests {
         let big = vec![7_i16; MAX_VOICE_PCM_QUEUE_SAMPLES + 960];
         assert_eq!(source.push(&big), MAX_VOICE_PCM_QUEUE_SAMPLES);
         assert_eq!(source.queued_samples(), MAX_VOICE_PCM_QUEUE_SAMPLES);
-        let frame = source.take_frame();
+        let mut cursor = 0;
+        let frame = source.read_frame(&mut cursor);
         assert!(frame.iter().all(|sample| *sample == 7));
 
         // Mute limpa a fila e volta a descartar.
         source.set_microphone(false);
         assert_eq!(source.queued_samples(), 0);
         assert_eq!(source.push(&[1000; 480]), 0);
-        assert!(source.take_frame().iter().all(|sample| *sample == 0));
+        assert!(
+            source
+                .read_frame(&mut cursor)
+                .iter()
+                .all(|sample| *sample == 0)
+        );
+    }
+
+    #[test]
+    fn each_room_peer_receives_the_entire_microphone_stream() {
+        let source = VoicePcmSource::new();
+        source.set_microphone(true);
+        let encoder = || VoiceEncoder::with_pcm(None, Some(source.clone())).unwrap();
+        let mut a = encoder();
+        let mut b = encoder();
+        let mut decoder = VoiceDecoder::new();
+        let tone: Vec<_> = (0..VOICE_FRAME_SAMPLES)
+            .map(|i| ((i as f32 * std::f32::consts::TAU / 120.0).sin() * 8000.0) as i16)
+            .collect();
+        for i in 0..12 {
+            source.push(&tone[..480]);
+            source.push(&tone[480..]);
+            let (first, second) = if i % 2 == 0 {
+                (&mut a, &mut b)
+            } else {
+                (&mut b, &mut a)
+            };
+            let packet = first.next_frame().unwrap();
+            assert_eq!(packet, second.next_frame().unwrap());
+            assert!(decoder.decode_energy(&packet).unwrap().0 > 0.05);
+        }
+        // Nenhum trecho anterior à entrada ou ao mute pode reaparecer.
+        source.push(&tone);
+        let mut late = encoder();
+        assert_eq!(late.next_frame().unwrap(), encoder().next_frame().unwrap());
+        source.set_microphone(false);
+        source.set_microphone(true);
+        let mut resumed = source.position() - VOICE_FRAME_SAMPLES as u64;
+        assert_eq!(source.read_frame(&mut resumed), [0; VOICE_FRAME_SAMPLES]);
+        source.push(&tone[..480]);
+        assert_eq!(source.read_frame(&mut resumed), [0; VOICE_FRAME_SAMPLES]);
+        source.push(&tone[480..]);
+        assert_eq!(source.read_frame(&mut resumed).as_slice(), tone);
+        assert_eq!(a.next_frame().unwrap(), b.next_frame().unwrap());
     }
 
     #[test]

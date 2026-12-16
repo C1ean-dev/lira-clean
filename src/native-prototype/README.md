@@ -6,6 +6,10 @@ Nativo são de internet, incluindo o grupo usado pelo modo de teste **Duas conta
 
 O botão **Atualizar para X.Y.Z** aparece no cabeçalho somente quando há uma release estável mais nova. O download é verificado antes da instalação. Consulte [CI/CD e atualizações](../../docs/releases.md) para o fluxo de aprovação e publicação.
 
+Em **Editar perfil → Voz e áudio**, ajuste **Ganho do microfone** e clique em **Salvar configurações**. O ajuste vale imediatamente, inclusive durante uma chamada ou em uma sala do Lira. Em 100% o nível é preservado. Para microfones baixos, aumente aos poucos até 200% (até +18 dB). O aplicativo limita os picos de voz e mantém o áudio da tela separado. Em 0% a voz fica sem sinal.
+
+Se a voz soar oca ou abafada, compare a mesma frase com **Supressão de ruído RNNoise** ligada e desligada. Salve a cada mudança, mantendo o ganho e a distância do microfone iguais. A supressão muda durante a chamada. Se estiver usando fones, também é possível testar sem **Cancelamento de eco do Windows**. Para essa opção, salve e desligue e religue o microfone no Lira.
+
 O pacote compila o aplicativo instalável e o protótipo de mídia. Na raiz do projeto, use o terminal **x64 Native Tools Command Prompt** do Visual Studio e execute:
 
 ~~~powershell
@@ -17,6 +21,8 @@ makensis "/DROOT=$($PWD.Path)" /DNATIVE_APP src/native-prototype/installer.nsi
 **abrir-lira-nativo.bat** compila o código local com **Cargo** a cada execução, reaproveitando o cache de compilação. Quando o build termina com sucesso, o script fecha normalmente as janelas do Lira instalado ou compilado neste projeto, atualiza o executável em **%LOCALAPPDATA%/Programs/lira-clean-native** e abre uma conta normal. Para abrir Mika e Nara no teste de duas contas, execute **abrir-lira-nativo.bat --duas-contas**; ambas entram no mesmo grupo de internet por convite. Uma falha de compilação interrompe a abertura e preserva as janelas em uso. Para criar os atalhos do menu Iniciar, use o instalador NSIS.
 
 Execute **npm run test:native-lira** em uma sessão gráfica do Windows para validar as duas contas da compilação local. O teste usa os controles da janela e verifica chat, perfil, grupos, canais, amizade, mensagem privada e chamada pela rede P2P. O sinal de teste é medido antes da saída física e as janelas mostram **[--muted]**.
+
+Para testar só o microfone, execute **testar-lira-nativo.bat -MicrophoneOnly**. Duas contas locais fazem uma chamada com um sinal estéreo em oposição de fase. A segunda conta mede a voz decodificada enquanto a primeira altera o ganho e o RNNoise e silencia o microfone.
 
 A suíte padrão usa a automação de acessibilidade e os diálogos de arquivo. Para incluir os testes de cursores e de arrastar e soltar, execute **npm run test:native-lira -- -UseMouse**. Esse modo move o ponteiro do Windows durante o teste.
 

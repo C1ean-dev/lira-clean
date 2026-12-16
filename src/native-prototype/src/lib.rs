@@ -2,6 +2,7 @@
 pub mod audio;
 pub mod avc;
 pub mod link;
+mod microphone;
 #[cfg_attr(not(windows), path = "video_stub.rs")]
 pub mod video;
 

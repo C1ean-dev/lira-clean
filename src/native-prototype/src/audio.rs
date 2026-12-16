@@ -11,13 +11,14 @@ use std::{
 };
 
 use lira_clean::social::Audio;
-use nnnoiseless::DenoiseState;
 use wasapi::{
     AudioClient, AudioClientProperties, Device, DeviceEnumerator, Direction, SampleType,
     StreamCategory, StreamMode, WaveFormat,
 };
 
 use crate::link::{FRAME_SAMPLES, Incoming, Kind, Outgoing};
+use crate::microphone::fixture_frame;
+pub use crate::microphone::{MicSettings, Microphone, STEREO_FIXTURE};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -61,13 +62,9 @@ pub fn capture(
     output: Outgoing,
     result: Sender<std::result::Result<(), String>>,
 ) -> Job {
-    capture_with(
-        source,
-        output,
-        result,
-        Audio::default(),
-        Arc::new(AtomicU32::new(0)),
-    )
+    let audio = Audio::default();
+    let mic = Microphone::new(&audio, Arc::new(AtomicU32::new(0)));
+    capture_with(source, output, result, audio, mic)
 }
 
 pub fn capture_with(
@@ -75,23 +72,23 @@ pub fn capture_with(
     output: Outgoing,
     result: Sender<std::result::Result<(), String>>,
     preferences: Audio,
-    level: Arc<AtomicU32>,
+    mut mic: Microphone,
 ) -> Job {
     Job::start(move |stop| {
         if matches!(source, Source::Fixture | Source::FixtureMicrophone) {
             let _ = result.send(Ok(()));
             let mut time = 0_u32;
             while !stop.load(Relaxed) {
-                let frame = std::array::from_fn(|_| {
-                    let angle = std::f32::consts::TAU * 480.0 * time as f32 / 48_000.0;
-                    time = (time + 1) % 48_000;
-                    angle.sin() * 0.25
-                });
+                let frame = fixture_frame(
+                    &mut time,
+                    matches!(source, Source::FixtureMicrophone).then_some(&mut mic),
+                    &preferences.input,
+                );
                 output.media(source.kind(), pcm(&frame));
                 thread::sleep(Duration::from_millis(10));
             }
         } else if let Err(error) =
-            capture_device(source, &output, &result, &preferences, &level, stop)
+            capture_device(source, &output, &result, &preferences, &mut mic, stop)
         {
             let _ = result.send(Err(error.to_string()));
         }
@@ -114,7 +111,7 @@ fn capture_device(
     output: &Outgoing,
     result: &Sender<std::result::Result<(), String>>,
     preferences: &Audio,
-    level: &AtomicU32,
+    mic: &mut Microphone,
     stop: &AtomicBool,
 ) -> Result<()> {
     wasapi::initialize_mta().ok()?;
@@ -144,7 +141,6 @@ fn capture_device(
     let capture = client.get_audiocaptureclient()?;
     let mut samples = VecDeque::new();
     let microphone = matches!(source, Source::Microphone);
-    let mut rnnoise = (microphone && preferences.noise).then(DenoiseState::new);
     client.start_stream()?;
     let _ = result.send(Ok(()));
     while !stop.load(Relaxed) {
@@ -157,28 +153,16 @@ fn capture_device(
             let queued = Duration::from_secs_f64(samples.len() as f64 / (8.0 * 48_000.0));
             let captured = read_at.checked_sub(queued).unwrap_or(read_at);
             let mut bytes = samples.drain(..FRAME_SAMPLES * 8);
-            let frame = std::array::from_fn(|_| {
-                let left = f32::from_le_bytes(std::array::from_fn(|_| bytes.next().unwrap_or(0)));
-                let right = f32::from_le_bytes(std::array::from_fn(|_| bytes.next().unwrap_or(0)));
-                ((left + right) / 2.0).clamp(-1.0, 1.0)
+            let stereo = std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    f32::from_le_bytes(std::array::from_fn(|_| bytes.next().unwrap_or(0)))
+                })
             });
-            let mut frame = frame;
-            if let Some(filter) = &mut rnnoise {
-                let mut filtered = [0.0; FRAME_SAMPLES];
-                filter.process_frame(&mut filtered, &frame.map(|sample| sample * 32768.0));
-                frame = filtered.map(|sample| sample / 32768.0);
-            }
-            if microphone {
-                let gain = f32::from(preferences.microphone) / 100.0;
-                frame = frame.map(|sample| sample * gain);
-                level.store(
-                    frame
-                        .iter()
-                        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
-                        .to_bits(),
-                    Relaxed,
-                );
-            }
+            let frame = if microphone {
+                mic.capture(&stereo)
+            } else {
+                stereo.map(|[left, right]| ((left + right) / 2.0).clamp(-1.0, 1.0))
+            };
             output.media_at(source.kind(), pcm(&frame), captured);
         }
         let _ = event.wait_for_event(80);

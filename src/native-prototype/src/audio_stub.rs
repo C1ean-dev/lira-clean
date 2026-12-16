@@ -18,6 +18,8 @@ use std::{
 use lira_clean::social::Audio;
 
 use crate::link::{FRAME_SAMPLES, Incoming, Kind, Outgoing};
+use crate::microphone::fixture_frame;
+pub use crate::microphone::{MicSettings, Microphone, STEREO_FIXTURE};
 
 #[derive(Clone, Copy)]
 pub enum Source {
@@ -59,32 +61,28 @@ pub fn capture(
     output: Outgoing,
     result: Sender<std::result::Result<(), String>>,
 ) -> Job {
-    capture_with(
-        source,
-        output,
-        result,
-        Audio::default(),
-        Arc::new(AtomicU32::new(0)),
-    )
+    let audio = Audio::default();
+    let mic = Microphone::new(&audio, Arc::new(AtomicU32::new(0)));
+    capture_with(source, output, result, audio, mic)
 }
 
 pub fn capture_with(
     source: Source,
     output: Outgoing,
     result: Sender<std::result::Result<(), String>>,
-    _preferences: Audio,
-    _level: Arc<AtomicU32>,
+    preferences: Audio,
+    mut mic: Microphone,
 ) -> Job {
     Job::start(move |stop| {
         if matches!(source, Source::Fixture | Source::FixtureMicrophone) {
             let _ = result.send(Ok(()));
             let mut time = 0_u32;
             while !stop.load(Relaxed) {
-                let frame = std::array::from_fn(|_| {
-                    let angle = std::f32::consts::TAU * 480.0 * time as f32 / 48_000.0;
-                    time = (time + 1) % 48_000;
-                    angle.sin() * 0.25
-                });
+                let frame = fixture_frame(
+                    &mut time,
+                    matches!(source, Source::FixtureMicrophone).then_some(&mut mic),
+                    &preferences.input,
+                );
                 output.media(source.kind(), pcm(&frame));
                 thread::sleep(Duration::from_millis(10));
             }
