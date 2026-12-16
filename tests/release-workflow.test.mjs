@@ -51,11 +51,11 @@ function workspace(t) {
   return cwd
 }
 
-test('only a push to main, a manual dispatch or a stable release starts package preparation', () => {
+test('a pull request, a push to main, a manual dispatch or a stable release starts package preparation', () => {
   assert.match(workflow, /\n  push:\n    branches: \[main\]/)
   assert.match(workflow, /workflow_dispatch:\n    inputs:\n      version:/)
   assert.match(workflow, /release:\n    types: \[published\]/)
-  assert.match(workflow, /prepare:\n    if: >-\n      github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'release' && github\.event\.release\.prerelease == false && !startsWith\(github\.event\.release\.tag_name, 'pr-'\)\) \|\|\n      github\.event_name == 'push'/)
+  assert.match(workflow, /prepare:\n    if: >-\n      github\.event_name == 'pull_request' \|\|\n      github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'release' && github\.event\.release\.prerelease == false && !startsWith\(github\.event\.release\.tag_name, 'pr-'\)\) \|\|\n      github\.event_name == 'push'/)
   assert.match(workflow, /run: node --test tests\/release-workflow\.test\.mjs/)
   assert.match(workflow, /windows:\n    if: needs\.prepare\.outputs\.version != ''\n    needs: prepare/)
   assert.match(workflow, /android:\n    if: needs\.prepare\.outputs\.version != ''\n    needs: prepare/)
@@ -149,4 +149,30 @@ test('manual dispatch keeps the tag empty and a stable release requires a versio
   const invalid = runStep(prepare, cwd, {GITHUB_EVENT_NAME: 'release', GITHUB_SHA: mergeSha, RELEASE_TAG: 'nightly'})
   assert.notEqual(invalid.status, 0)
   assert.match(invalid.stderr, /Expected a release tag/)
+})
+
+test('a pull request builds both packages from its head without publishing', t => {
+  const cwd = workspace(t)
+  const headSha = 'c'.repeat(40)
+  const prepare = runStep('Resolve package version and source', cwd, {
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_SHA: mergeSha,
+    PR_HEAD_SHA: headSha,
+    PR_NUMBER: '42',
+  })
+  assert.equal(prepare.status, 0, prepare.stderr)
+  assert.equal(prepare.stderr, '')
+  const metadata = Object.fromEntries(readFileSync(join(cwd, 'output'), 'utf8').trim().split('\n').map(line => line.split('=')))
+  assert.deepEqual(metadata, {version: '0.0.1', code: '1', sha: headSha, tag: '', pr: '42'})
+  // An empty tag keeps attach (publishing) skipped while version is set, so
+  // the windows and android package builds run as PR checks.
+  assert.match(workflow, /attach:\n    if: needs\.prepare\.outputs\.tag != ''/)
+  const invalid = runStep('Resolve package version and source', cwd, {
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_SHA: mergeSha,
+    PR_HEAD_SHA: 'not-a-sha',
+    PR_NUMBER: '42',
+  })
+  assert.notEqual(invalid.status, 0)
+  assert.match(invalid.stderr, /Invalid PR head SHA/)
 })
