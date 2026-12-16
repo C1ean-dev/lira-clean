@@ -14,6 +14,7 @@ use std::{
 use eframe::egui::{
     self, Color32, RichText, StrokeKind, TextureHandle, TextureOptions, WidgetInfo, WidgetType,
 };
+use lira_clean::lira_compat::transport::VoicePcmSource;
 use lira_clean::media::video::AvcPicture;
 use lira_clean::{
     call::{self, Action as CallAction},
@@ -834,10 +835,6 @@ impl App {
     }
 
     fn share(&mut self) {
-        if self.compat_picker {
-            self.share_compat();
-            return;
-        }
         let Some((target, title)) = self
             .selected_source
             .and_then(|index| self.sources.get(index))
@@ -853,6 +850,10 @@ impl App {
         };
         let target = *target;
         self.clear_all_previews();
+        if self.compat_picker {
+            self.share_compat(target, sound);
+            return;
+        }
         let outgoing = self.media.outgoing();
         let _ = outgoing.control(Kind::Share);
         match target.video(
@@ -894,7 +895,7 @@ impl App {
         let _ = self.media.outgoing().control(Kind::StopShare);
         if self.compat_sharing {
             self.compat_sharing = false;
-            self.compat.set_sharing(self.core.runtime.handle(), false);
+            self.compat.set_sharing(self.core.runtime.handle(), None);
         }
     }
 
@@ -1272,10 +1273,9 @@ impl App {
         self.compat_playback = Some((job, errors));
     }
 
-    fn start_compat_mic(&mut self) {
-        let voice = self.compat.voice_source();
+    fn compat_recording(&self, source: audio::Source, voice: VoicePcmSource) -> Recording {
         let outgoing = lira_native_prototype::link::Outgoing::new(move |kind, bytes, _| {
-            if matches!(kind, Kind::Mic) {
+            if matches!(kind, Kind::Mic | Kind::WindowSound) {
                 let samples: Vec<i16> = bytes
                     .as_chunks::<2>()
                     .0
@@ -1286,15 +1286,22 @@ impl App {
             }
             Ok(())
         });
-        self.compat_mic = Some(Recording::with_outgoing(
+        Recording::with_outgoing(
+            source,
+            outgoing,
+            self.profile_audio(),
+            Arc::clone(&self.level),
+        )
+    }
+
+    fn start_compat_mic(&mut self) {
+        self.compat_mic = Some(self.compat_recording(
             if self.fixture {
                 audio::Source::FixtureMicrophone
             } else {
                 audio::Source::Microphone
             },
-            outgoing,
-            self.profile_audio(),
-            Arc::clone(&self.level),
+            self.compat.voice_source(),
         ));
         self.compat.set_microphone(self.core.runtime.handle(), true);
     }
@@ -1310,15 +1317,7 @@ impl App {
     /// Compartilha a fonte escolhida no seletor com a sala do Lira:
     /// mesma captura/encode da chamada do grupo, pacotes H.264
     /// Annex-B enviados pela sessão compat.
-    fn share_compat(&mut self) {
-        let Some((target, _title)) = self
-            .selected_source
-            .and_then(|index| self.sources.get(index))
-        else {
-            return;
-        };
-        let target = *target;
-        self.clear_all_previews();
+    fn share_compat(&mut self, target: ShareSource, sound: Result<Option<audio::Source>, String>) {
         let Some(sink) = self.compat.screen_sink(self.core.runtime.handle()) else {
             self.notice = "Entre numa sala do Lira primeiro.".into();
             return;
@@ -1341,7 +1340,17 @@ impl App {
                 self.compat_sharing = true;
                 self.compat_picker = false;
                 self.notice.clear();
-                self.compat.set_sharing(self.core.runtime.handle(), true);
+                let pcm = VoicePcmSource::new();
+                match sound {
+                    Ok(Some(source)) => {
+                        pcm.set_microphone(true);
+                        self.shared_audio = Some(self.compat_recording(source, pcm.clone()));
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.notice = format!("Falha no áudio da tela: {error}"),
+                }
+                self.compat
+                    .set_sharing(self.core.runtime.handle(), Some(pcm));
             }
             Err(error) => self.notice = error,
         }
@@ -6518,8 +6527,27 @@ mod tests {
         let _ = run(&mut app, vec![accesskit_click(friends)]);
         assert_eq!(app.lira_screen, Some(LiraScreen::Friends));
         let output = run(&mut app, vec![]);
-        assert!(accesskit_button(&output, "Enviar pedido").is_some());
-        assert!(accesskit_button(&output, "Copiar").is_some());
+        let send = accesskit_button(&output, "Enviar pedido").unwrap();
+        let copy = accesskit_button(&output, "Copiar").unwrap();
+        let right_edge = |id| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(node_id, _)| *node_id == id)
+                .unwrap()
+                .1
+                .bounds()
+                .unwrap()
+                .x1
+        };
+        assert!(
+            (right_edge(copy) - right_edge(send)).abs() < 60.0,
+            "a lista de amigos deve ocupar o painel inteiro sem conversa aberta"
+        );
 
         // Configurações -> aba Conta com fluxo de entrar.
         let profile = app.social.as_ref().unwrap().profile.clone();
@@ -6534,25 +6562,21 @@ mod tests {
         assert!(accesskit_button(&output, "Esqueci a senha").is_some());
 
         // Regressão: a aba Conta não pode expandir a janela de Configurações a cada frame.
-        let modal_width = |out: &egui::FullOutput| {
-            let update = out.platform_output.accesskit_update.as_ref().unwrap();
-            update
-                .nodes
-                .iter()
-                .filter_map(|(_, node)| node.bounds())
-                .map(|bounds| bounds.x1 - bounds.x0)
-                .filter(|w| *w < 1050.0)
-                .fold(0.0_f64, f64::max)
+        // Meça só a janela, sem incluir os campos da lista de amigos ao fundo.
+        let modal_width = || {
+            ctx.memory(|memory| memory.area_rect(egui::Id::new("Configurações")))
+                .expect("janela de Configurações aberta")
+                .width()
         };
         let mut width_after_5 = 0.0;
         let mut width_after_20 = 0.0;
         for step in 1..=20 {
-            let out = run(&mut app, vec![]);
+            let _ = run(&mut app, vec![]);
             if step == 5 {
-                width_after_5 = modal_width(&out);
+                width_after_5 = modal_width();
             }
             if step == 20 {
-                width_after_20 = modal_width(&out);
+                width_after_20 = modal_width();
             }
         }
         assert!(

@@ -4,6 +4,9 @@ const MAGIC: &[u8] = b"LIRAAVC\x01";
 const INTERFRAME: &[u8] = b"LIRAAVC\x02";
 const SVC: &[u8] = b"LIRAVP9\x01";
 const HEADER: usize = MAGIC.len() + 4;
+pub const SHARE_MAX_WIDTH: u16 = 1280;
+pub const SHARE_MAX_HEIGHT: u16 = 720;
+// Preserve o limite de bytes por pacote do transporte.
 const MAX_PICTURE: usize = 640 * 480 * 3;
 
 pub struct AvcPicture<'a> {
@@ -17,8 +20,8 @@ pub struct AvcPicture<'a> {
 }
 
 fn valid_size(width: u16, height: u16) -> bool {
-    (16..=640).contains(&width)
-        && (16..=480).contains(&height)
+    (16..=SHARE_MAX_WIDTH).contains(&width)
+        && (16..=SHARE_MAX_HEIGHT).contains(&height)
         && width.is_multiple_of(2)
         && height.is_multiple_of(2)
 }

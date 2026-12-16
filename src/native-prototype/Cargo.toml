@@ -42,6 +42,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(windows)'.dependencies]
+openh264 = "0.9.10"
 wasapi = "0.26.0"
 windows-capture = "2.0.1"
 tray-icon = { version = "=0.24.1", default-features = false }

@@ -108,7 +108,9 @@ channel do host (`__liraSignal`, com hello de registro do link; o host
 encaminha entre convidados) e/ou pelo PeerServer, glare pela comparação
 de ids do Lira e chamada auxiliar `live-voice` — aceita e também
 discada ao compartilhar tela, porque o Lira move o microfone para ela
-enquanto a tela viaja no `main` (`PeerManager.ts:3732-3750`). Voz Opus
+enquanto a tela viaja no `main` (`PeerManager.ts:3732-3750`). No Windows,
+**Compartilhar áudio da fonte** envia o som da janela ou do monitor no
+`main`. Com a opção desmarcada, essa trilha envia silêncio. Voz Opus
 48 kHz FEC/DTX: envia tom sintético (`--voice-tone`) ou silêncio, recebe
 decodificando e medindo RMS/pico. Tela: recebe vídeo (pacotes/frames/
 keyframes, frames codificados H264 Annex-B/VP8 via
@@ -116,17 +118,16 @@ keyframes, frames codificados H264 Annex-B/VP8 via
 sintética H264 (`--screen-test`, ffmpeg externo) ou frames codificados
 da API (`send_screen_frame`; captura/encode de produção no
 native-prototype), declarando `isScreenSharing` via `PLAYER_UPDATE`.
-O `fmtp` H.264 anunciado é High (`profile-level-id=64001f`), que é o
+No Windows, a captura envia até 1280×720 e usa OpenH264 por software
+quando a codificação H.264 por hardware via FFmpeg não está disponível.
+O `fmtp` H.264 anunciado é High (`profile-level-id=64002a`), que é o
 perfil que o codificador do Clean realmente produz e o que o
 `getH264ProfileScore` do Lira prefere.
 Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
 
-Ao entrar na sala, o convidado se posiciona junto ao host — corredor
-quando o host está no corredor, ou a mesma zona **e casa** quando o host
-está dentro de uma zona ou casa. Sem isso o convidado ficava sem zona,
-logo inelegível no `arePlayersCallEligible` do Lira, e o host com
-`enforceAuthorization` descartava a chamada: era a assimetria "o Lira
-escuta o Clean, o Clean não escuta o Lira".
+O convidado começa no **Corredor Geral**. Se o host também estiver no
+corredor, o Clean aproxima as coordenadas para a voz por proximidade.
+A entrada em uma zona ou casa depende de seleção ou teleporte explícito.
 
 ## O que falta
 
@@ -207,11 +208,9 @@ atendendo a chamada de mídia (tom + tela sintética nos dois sentidos,
 sinalização embutida). Três cenários de sala: corredor
 (`guest_talks_to_fake_lira_host_over_loopback`), host dentro de casa com
 a área escolhida na interface
-(`guest_joins_occupied_house_without_map_over_loopback`) e host dentro de
-casa **sem** escolher nada
-(`guest_positions_itself_in_host_house_over_loopback`), que é o caminho
-automático que o usuário realmente percorre — este último falha por
-timeout se o convidado não se posicionar na casa do host. Há também um
+(`guest_joins_occupied_house_without_map_over_loopback`) e mapa fragmentado
+(`guest_receives_chunked_map_sync_zones_and_houses_over_loopback`).
+Os dois últimos verificam o corredor antes da escolha. Há também um
 teste de fallback de sinalização sem UDP
 (`guest_falls_back_to_next_signaling_tier_on_expire`): dois PeerServers
 locais, o primeiro devolve `EXPIRE` e o segundo tem de receber o mesmo

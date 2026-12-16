@@ -1,5 +1,4 @@
-//! Optional FFmpeg bridge. Only the source uses a hardware encoder
-//! (Windows); the decoder also runs elsewhere when `ffmpeg` is present.
+//! FFmpeg bridge with a software H.264 fallback for Windows screen sharing.
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
@@ -93,6 +92,59 @@ fn command() -> io::Result<Command> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     Ok(command)
+}
+
+#[cfg(windows)]
+struct SoftwareAvc {
+    encoder: openh264::encoder::Encoder,
+    yuv: openh264::formats::YUVBuffer,
+    size: [u16; 2],
+    start: Instant,
+}
+
+#[cfg(windows)]
+impl SoftwareAvc {
+    fn new(size: [u16; 2]) -> Option<Self> {
+        use openh264::encoder::{BitRate, EncoderConfig, FrameRate, IntraFramePeriod, Profile};
+        let config = EncoderConfig::new()
+            .profile(Profile::High)
+            .bitrate(BitRate::from_bps(2_500_000))
+            .max_frame_rate(FrameRate::from_hz(SHARE_FPS as f32))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(SHARE_FPS * 2));
+        let encoder = openh264::encoder::Encoder::with_api_config(
+            openh264::OpenH264API::from_source(),
+            config,
+        )
+        .ok()?;
+        Some(Self {
+            encoder,
+            yuv: openh264::formats::YUVBuffer::new(size[0].into(), size[1].into()),
+            size,
+            start: Instant::now(),
+        })
+    }
+
+    fn encode(&mut self, rgb: &[u8], sequence: &AtomicU64, request: bool) -> Option<Vec<u8>> {
+        use openh264::{Timestamp, encoder::FrameType, formats::RgbSliceU8};
+        let [w, h] = self.size;
+        self.yuv
+            .read_rgb8(RgbSliceU8::new(rgb, (w.into(), h.into())));
+        if request {
+            self.encoder.force_intra_frame();
+        }
+        let timestamp = Timestamp::from_millis(self.start.elapsed().as_millis() as u64);
+        let stream = self.encoder.encode_at(&self.yuv, timestamp).ok()?;
+        if stream.frame_type() == FrameType::Skip {
+            return None;
+        }
+        AvcPicture::wrap_interframe(
+            w,
+            h,
+            &stream.to_vec(),
+            sequence.fetch_add(1, Relaxed),
+            stream.frame_type() == FrameType::IDR,
+        )
+    }
 }
 
 struct Process(Child);
@@ -291,6 +343,10 @@ impl LiveEncoder {
             let mut observed = keyframes.as_ref().map(|requests| requests.load(Relaxed));
             let mut last = None::<Captured>;
             let mut encoder = None::<Encoder>;
+            #[cfg(windows)]
+            let mut software = None::<SoftwareAvc>;
+            #[cfg(windows)]
+            let mut last_frame = None::<Instant>;
             let mut backend = if svc { ENCODERS.len() } else { 0 };
             while active.load(Relaxed) {
                 let fresh = match frames.recv_timeout(Duration::from_millis(40)) {
@@ -309,6 +365,29 @@ impl LiveEncoder {
                     backend += 1;
                 }
                 let requested = keyframes.as_ref().map(|requests| requests.load(Relaxed));
+                #[cfg(windows)]
+                if !svc
+                    && backend >= ENCODERS.len()
+                    && let Some(sequence) = &sequence
+                {
+                    // A sala do Lira aceita H.264, mas não o JPEG de reserva
+                    // do transporte nativo. Reutilize o último quadro estático
+                    // para novos espectadores e pedidos de keyframe.
+                    let refresh = requested != observed
+                        || last_frame.is_some_and(|at| at.elapsed() >= Duration::from_secs(2));
+                    if software.is_none() {
+                        software = SoftwareAvc::new(size);
+                    }
+                    let Some(software) = &mut software else { break };
+                    if (fresh || refresh || last_frame.is_none())
+                        && let Some(packet) = software.encode(rgb, sequence, refresh)
+                    {
+                        last_frame = Some(Instant::now());
+                        output(packet, if fresh { *captured } else { Instant::now() });
+                    }
+                    observed = requested;
+                    continue;
+                }
                 if requested != observed {
                     observed = requested;
                     encoder = None;
@@ -334,7 +413,7 @@ impl LiveEncoder {
                         encoder.submit(rgb, if fresh { *captured } else { Instant::now() });
                     } else {
                         backend += 1;
-                        if backend >= ENCODERS.len() {
+                        if svc {
                             break;
                         }
                     }
@@ -577,7 +656,16 @@ impl Decoder {
     }
 
     fn start(width: u16, height: u16, svc: bool) -> Option<Self> {
-        Self::start_scaled(width, height, width, height, svc, 327_680, 1, 2)
+        Self::start_scaled(
+            width,
+            height,
+            width,
+            height,
+            svc,
+            u32::from(width).div_ceil(16) * 16 * u32::from(height).div_ceil(16) * 16,
+            1,
+            2,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -883,6 +971,24 @@ fn parse_sps_dimensions(nal: &[u8]) -> Option<[u16; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn software_live_produces_decodable_hd_keyframes() {
+        use openh264::formats::YUVSource;
+        let mut encoder = SoftwareAvc::new([1280, 720]).unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        let rgb = [32, 160, 224].repeat(1280 * 720);
+        let sequence = AtomicU64::new(0);
+        for i in 0..2 {
+            let packet = encoder.encode(&rgb, &sequence, i > 0).unwrap();
+            let frame = AvcPicture::read(&packet).unwrap();
+            assert!(frame.keyframe);
+            assert_eq!(frame.sequence, Some(i));
+            let picture = decoder.decode(frame.annex_b).unwrap().unwrap();
+            assert_eq!(picture.dimensions(), (1280, 720));
+        }
+    }
 
     #[test]
     fn converts_only_independent_access_units() {

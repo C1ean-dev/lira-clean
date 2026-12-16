@@ -13,6 +13,7 @@ use std::{
 use eframe::egui::ColorImage;
 use jpeg_decoder::{Decoder, PixelFormat};
 use jpeg_encoder::{ColorType, Encoder};
+use lira_clean::media::video::{SHARE_MAX_HEIGHT, SHARE_MAX_WIDTH};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -50,11 +51,6 @@ pub const VP9_SVC: u8 = 3;
 /// `SCREEN_MAX_FRAMERATE = 60`; 12 fps era o motivo do compartilhamento
 /// parecer travado (a tela do outro lado pulava).
 const SHARE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
-/// Dimensão máxima da tela compartilhada (antes 640×480, que borrava
-/// texto de janelas grandes).
-const SHARE_MAX_WIDTH: usize = 1280;
-const SHARE_MAX_HEIGHT: usize = 720;
-
 pub struct VideoOptions {
     pub mode: Arc<AtomicU8>,
     pub keyframes: Option<Arc<AtomicU64>>,
@@ -298,8 +294,8 @@ impl GraphicsCaptureApiHandler for Capture {
         let Some([mut width, mut height]) = scaled_dimensions(
             source_width,
             source_height,
-            SHARE_MAX_WIDTH,
-            SHARE_MAX_HEIGHT,
+            usize::from(SHARE_MAX_WIDTH),
+            usize::from(SHARE_MAX_HEIGHT),
         ) else {
             return Ok(());
         };
@@ -392,10 +388,15 @@ impl GraphicsCaptureApiHandler for Capture {
 
 pub fn decode(jpeg: Vec<u8>) -> Option<ColorImage> {
     let mut decoder = Decoder::new(Cursor::new(jpeg));
-    decoder.set_max_decoding_buffer_size(640 * 480 * 3);
+    decoder.set_max_decoding_buffer_size(
+        usize::from(SHARE_MAX_WIDTH) * usize::from(SHARE_MAX_HEIGHT) * 3,
+    );
     let pixels = decoder.decode().ok()?;
     let info = decoder.info()?;
-    if info.pixel_format != PixelFormat::RGB24 || info.width > 640 || info.height > 480 {
+    if info.pixel_format != PixelFormat::RGB24
+        || info.width > SHARE_MAX_WIDTH
+        || info.height > SHARE_MAX_HEIGHT
+    {
         return None;
     }
     Some(ColorImage::from_rgb(
@@ -426,6 +427,18 @@ mod tests {
             detail.lock().unwrap().as_deref(),
             Some("Não foi possível capturar a fonte: Windows recusou a fonte (0x80070057)")
         );
+    }
+
+    #[test]
+    fn picker_accepts_hd_preview_and_limits_larger_images() {
+        for (width, height) in [(1280, 720), (1281, 720), (1280, 721)] {
+            let rgb = vec![42; usize::from(width) * usize::from(height) * 3];
+            let mut jpeg = Vec::new();
+            Encoder::new(&mut jpeg, 72)
+                .encode(&rgb, width, height, ColorType::Rgb)
+                .unwrap();
+            assert_eq!(decode(jpeg).is_some(), width == 1280 && height == 720);
+        }
     }
 
     #[test]

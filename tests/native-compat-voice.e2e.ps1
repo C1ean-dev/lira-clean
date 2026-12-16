@@ -18,6 +18,7 @@ public static class CompatContextInput {
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref Point point);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     public static void RightClick(IntPtr window, int x, int y) {
         var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -71,7 +72,23 @@ $hostErr = Join-Path $data 'host.err'
 $hostEvents = Join-Path $data 'host-events.jsonl'
 $hostScript = Join-Path $PSScriptRoot 'fixtures\native-lira-host.mjs'
 $hostProcess = $null
+$source = $null
 $app = $null
+
+function Wait-MediaEvent([string]$Name) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        foreach ($line in (Get-Content -LiteralPath $hostEvents -Encoding utf8)) {
+            if ($line -notmatch '"event":"(TRACK|VOICE|VIDEO|SCREEN_AUDIO|SILENCE|MEDIA_ERROR)"') { continue }
+            $entry = $line | ConvertFrom-Json
+            if ($entry.event -eq 'MEDIA_ERROR') { throw "[--muted] Host Chromium: $($entry.error)" }
+            if ($entry.event -eq $Name) { return $entry }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "[--muted] Chromium não recebeu $Name."
+}
+
 $mika = 'Lira Clean Nativo — Mika [--muted]'
 
 try {
@@ -113,20 +130,26 @@ try {
 
     # Confirma que MAP_SYNC chunked (>50 KB via PeerJS BinaryPack) chegou,
     # listou zonas abertas e casas com nome real, e listou o participante abaixo da casa.
-    $null = Wait-Control $mika 'Canais de voz' -TimeoutSeconds 25
-    $null = Wait-Control $mika 'Corredor Geral' -TimeoutSeconds 15
-    $null = Wait-Control $mika 'Nova Sala Privada' -TimeoutSeconds 15
-    $null = Wait-Control $mika 'Casa da Vila' -TimeoutSeconds 15
-    $null = Wait-Control $mika 'Host (host)' -TimeoutSeconds 15
-    $null = Wait-Control $mika 'Casa da Vila · Estúdio' -TimeoutSeconds 15
+    $null = Wait-Control $mika 'Canais de voz'
+    $null = Wait-Control $mika 'Corredor Geral'
+    $null = Wait-Control $mika 'Nova Sala Privada'
+    $null = Wait-Control $mika 'Casa da Vila'
+    $null = Wait-Control $mika 'Host (host)'
+    $null = Wait-Control $mika 'Casa da Vila · Estúdio'
     Wait-Absent $mika 'Cofre'
 
-    # Deve abrir já com o chat de texto visível; como Host está na mesma casa,
-    # a faixa da chamada aparece mostrando apenas quem está na mesma chamada,
-    # o aviso lateral confirma E2EE + SFrame e o host Chromium valida a prova DTLS assinada.
-    $null = Wait-Control $mika 'Mensagem' -TimeoutSeconds 10
-    $null = Wait-Control $mika 'Na chamada · 2 pessoas' -TimeoutSeconds 10
-    $null = Wait-Control $mika 'Chat e mídia cifrados de ponta a ponta (E2EE + SFrame).' -TimeoutSeconds 10
+    # A lista já recebeu a casa do anfitrião, mas Mika deve aparecer no corredor.
+    $null = Wait-Control $mika 'Mensagem'
+    Wait-Absent $mika 'Na chamada · 2 pessoas'
+    $corridor = (Wait-Control $mika 'Corredor Geral').Current.BoundingRectangle
+    $me = (Wait-Control $mika 'Mika (você)').Current.BoundingRectangle
+    $next = (Wait-Control $mika 'Nova Sala Privada').Current.BoundingRectangle
+    if ($me.Top -lt $corridor.Bottom -or $me.Bottom -gt $next.Top) {
+        throw '[--muted] Mika deveria aparecer sob Corredor Geral.'
+    }
+    Click-Control $mika 'Casa da Vila'
+    $null = Wait-Control $mika 'Na chamada · 2 pessoas'
+    $null = Wait-Control $mika 'Chat e mídia cifrados de ponta a ponta (E2EE + SFrame).'
 
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     $mediaE2eeVerified = $false
@@ -149,12 +172,51 @@ try {
         throw "[--muted] O host PeerJS/WebCrypto não recebeu MEDIA_OFFER com e2eeMedia=true + E2EE_CALL_SIGNAL válido. Eventos: $rawEvents"
     }
 
+    $track = Wait-MediaEvent 'TRACK'
+    if ($track.kind -ne 'audio' -or $track.call -ne 'main') { throw '[--muted] Trilha inicial incorreta.' }
+    Click-Control $mika 'Ativar microfone'
+    $null = Wait-Control $mika 'Desativar microfone'
+    $voice = Wait-MediaEvent 'VOICE'
+    Write-Output "[--muted] Voz no Chromium após desmutar: $($voice.delayMs) ms, RMS $($voice.rms)."
+    if ($voice.delayMs -gt 250 -or $voice.rms -lt 0.03) { throw '[--muted] Voz atrasada ou fraca no loopback.' }
+    Click-Control $mika 'Desativar microfone'
+
+    # Janela maior que o limite antigo da prévia. Só a fonte sintética é transmitida.
+    $source = Start-Process -FilePath $Executable -ArgumentList '--fonte-teste', '--mute-audio' -PassThru
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        Start-Sleep -Milliseconds 150
+        $fixture = Find-Named $desktop $children 'Fonte nativa de teste'
+        if (!$fixture -or $fixture.Current.ProcessId -ne $source.Id) { continue }
+        if ($fixture.Current.BoundingRectangle.Width -ge 1000) { break }
+        $null = [CompatContextInput]::SetWindowPos([IntPtr]$fixture.Current.NativeWindowHandle, [IntPtr]::Zero, 0, 0, 1024, 640, 0x16)
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (!$fixture -or $fixture.Current.ProcessId -ne $source.Id -or $fixture.Current.BoundingRectangle.Width -lt 1000) {
+        throw '[--muted] Não foi possível dimensionar a janela de teste.'
+    }
+    Click-Control $mika 'Compartilhar tela'
+    Click-Control $mika 'Janelas'
+    Click-Control $mika 'Fonte nativa de teste'
+    $null = Wait-Control $mika 'Prévia da fonte pronta'
+    Click-Control $mika 'Compartilhar áudio da fonte'
+    Click-Control $mika 'Iniciar compartilhamento'
+    Wait-Absent $mika 'Iniciar compartilhamento'
+    $null = Wait-Control $mika 'AO VIVO · tela'
+    $video = Wait-MediaEvent 'VIDEO'
+    Write-Output "[--muted] Vídeo decodificado no Chromium: $($video.width)x$($video.height)."
+    if ($video.width -le 640 -or $video.height -le 480) { throw '[--muted] Imagem pequena demais.' }
+    $liveSound = Wait-MediaEvent 'SCREEN_AUDIO'
+    Write-Output "[--muted] Áudio da janela com microfone desligado: RMS $($liveSound.rms)."
+    Click-Control $mika 'Parar compartilhamento'
+    Wait-Absent $mika 'AO VIVO · tela'
+    $null = Wait-MediaEvent 'SILENCE'
+
     # Seleciona a zona vazia pela interface como o usuário faria:
     # ninguém mais está na mesma chamada, então os participantes saem da área
     # principal e fica apenas o chat de texto.
     Click-Control $mika 'Nova Sala Privada'
     Wait-Absent $mika 'Na chamada · 2 pessoas'
-    $null = Wait-Control $mika 'Mensagem' -TimeoutSeconds 10
+    $null = Wait-Control $mika 'Mensagem'
 
     # Confirma no host PeerJS real que recebeu PLAYER_UPDATE da zona selecionada
     # e confirma na UI a zona criada ao vivo via MAP_EDIT.
@@ -177,7 +239,7 @@ try {
         throw "[--muted] O host PeerJS não recebeu PLAYER_UPDATE da zona 'zone-private'. Eventos: $rawEvents"
     }
 
-    $null = Wait-Control $mika 'Sala Criada Ao Vivo' -TimeoutSeconds 15
+    $null = Wait-Control $mika 'Sala Criada Ao Vivo'
 
     # Clica com botão direito no participante listado sob o canal de voz e verifica
     # controle de volume da voz + Teleportar + Adicionar amigo; clica em Teleportar.
@@ -244,9 +306,9 @@ try {
     }
 
     Click-Control $mika 'Amigos do Lira'
-    $null = Wait-Control $mika 'Online · Na mesma sala' -TimeoutSeconds 10
-    $null = Wait-Control $mika 'Solicitação de amizade' -TimeoutSeconds 10
-    $null = Wait-Control $mika 'oi do Host na sala' -TimeoutSeconds 10
+    $null = Wait-Control $mika 'Online · Na mesma sala'
+    $null = Wait-Control $mika 'Solicitação de amizade'
+    $null = Wait-Control $mika 'oi do Host na sala'
     $mikaWindow = Find-Named $desktop $children $mika
     $badGlyph = $mikaWindow.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
         ForEach-Object { $_.Current.Name } |
@@ -254,6 +316,15 @@ try {
         Select-Object -First 1
     if ($badGlyph) {
         throw "[--muted] Glifo tofu encontrado em Amigos do Lira: $badGlyph"
+    }
+
+    Click-Control $mika 'Fechar conversa'
+    Wait-Absent $mika 'Fechar conversa'
+    Wait-Absent $mika 'Escolha um amigo na lista ou adicione alguém pelo código u-…'
+    $send = (Wait-Control $mika 'Enviar pedido').Current.BoundingRectangle
+    $copy = (Wait-Control $mika 'Copiar').Current.BoundingRectangle
+    if ([Math]::Abs($send.Right - $copy.Right) -gt 80) {
+        throw '[--muted] A lista de amigos não ocupou a largura disponível.'
     }
 
     Write-Output '[--muted] Canais de voz, volume por usuário, pedido de amizade + DM E2EE na sala, presença online e MAP_EDIT passaram.'
@@ -275,9 +346,16 @@ try {
     }
     throw
 } finally {
+    if ($source) { Close-Prototype $source }
     if ($app) { Close-Prototype $app }
     if ($hostProcess -and !$hostProcess.HasExited) {
-        try { $hostProcess.Kill() } catch {}
+        if ($wsUrl -match '^ws://127.0.0.1:(\d+)/') {
+            try {
+                $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$($Matches[1])/shutdown"
+                $null = $hostProcess.WaitForExit(3000)
+            } catch {}
+        }
+        if (!$hostProcess.HasExited) { try { $hostProcess.Kill() } catch {} }
         try { $hostProcess.WaitForExit(3000) | Out-Null } catch {}
     }
     Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction SilentlyContinue
