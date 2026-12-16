@@ -3304,6 +3304,7 @@ impl App {
                         audio::STEREO_FIXTURE.into(),
                         "Microfone estéreo de teste".into(),
                     ),
+                    (audio::VOICE_FIXTURE.into(), "Voz baixa de teste".into()),
                 ],
                 vec![("fixture-output".into(), "Headset de teste".into())],
             )
@@ -4783,7 +4784,7 @@ impl App {
                     ui.checkbox(&mut settings.attenuation, "Atenuar enquanto falo");
                     ui.checkbox(&mut settings.sounds, "Efeitos sonoros do Lira");
                     ui.small(
-                        "O ganho (até +18 dB) e o RNNoise são aplicados ao salvar. As demais preferências valem ao reabrir a chamada ou o microfone.",
+                        "O RNNoise também ajusta o volume de vozes baixas. O ganho manual (até +18 dB) e o RNNoise são aplicados ao salvar. As demais preferências valem ao reabrir a chamada ou o microfone.",
                     );
                 } else {
                     ui.label("Seu avatar, nome e descrição aparecem para seus amigos.");

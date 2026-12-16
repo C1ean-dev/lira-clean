@@ -18,7 +18,7 @@ use wasapi::{
 
 use crate::link::{FRAME_SAMPLES, Incoming, Kind, Outgoing};
 use crate::microphone::fixture_frame;
-pub use crate::microphone::{MicSettings, Microphone, STEREO_FIXTURE};
+pub use crate::microphone::{MicSettings, Microphone, STEREO_FIXTURE, VOICE_FIXTURE};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 

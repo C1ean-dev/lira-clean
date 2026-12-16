@@ -510,6 +510,11 @@ function Assert-ReceivedMicPeak([int]$Minimum, [int]$Maximum) {
     $last = 'ausente'
     do {
         $window = Find-Named $desktop $children $nara
+        if (!$window) {
+            $stable = 0
+            Start-Sleep -Milliseconds 150
+            continue
+        }
         $label = $window.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
             Where-Object { $_.Current.Name -like 'Pico de voz de Mika:*' } | Select-Object -First 1
         if ($label.Current.Name -match '^Pico de voz de Mika: (\d+)%$') {
@@ -547,6 +552,18 @@ function Test-MicrophoneSignal {
     Assert-ReceivedMicPeak 3 6
     Set-MicrophoneGain 100 -ToggleNoise
     Assert-ReceivedMicPeak 0 1
+    # Use the real denoiser on quiet, voiced harmonics. The unprocessed
+    # microphone peaks below 4%, even at the loudest part of the vowel.
+    Click-Control $mika 'Selecionar microfone'
+    Click-Control $mika 'Voz baixa de teste'
+    Wait-Absent $mika 'Entrada de áudio'
+    $null = Wait-Control $mika 'Microfone ativo com RNNoise'
+    $null = Wait-InternetControl $nara 'Voz de Mika recebida'
+    Assert-ReceivedMicPeak 6 18
+    Set-MicrophoneGain 0
+    Assert-ReceivedMicPeak 0 0
+    Set-MicrophoneGain 100
+    Assert-ReceivedMicPeak 6 18
     Click-Control $mika 'Silenciar microfone'
     $null = Wait-InternetControl $nara 'Microfone de Mika silenciado'
 }
@@ -883,7 +900,7 @@ $appArguments = @('--duas-contas', '--mute-audio', '--fixture-audio', '--dados',
 $avatarPng = Join-Path $data 'avatar.png'
 $avatarGif = Join-Path $data 'avatar.gif'
 $binary = Join-Path $data 'dados de teste.bin'
-$previousClipboard = (Get-TestClipboardData)
+$previousClipboard = if (!$MicrophoneOnly) { Get-TestClipboardData }
 $sharedInvite = ''
 try {
     $null = New-Item -ItemType Directory -Path $data

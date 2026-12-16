@@ -19,7 +19,7 @@ use lira_clean::social::Audio;
 
 use crate::link::{FRAME_SAMPLES, Incoming, Kind, Outgoing};
 use crate::microphone::fixture_frame;
-pub use crate::microphone::{MicSettings, Microphone, STEREO_FIXTURE};
+pub use crate::microphone::{MicSettings, Microphone, STEREO_FIXTURE, VOICE_FIXTURE};
 
 #[derive(Clone, Copy)]
 pub enum Source {
