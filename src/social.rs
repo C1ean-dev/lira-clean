@@ -94,8 +94,8 @@ impl Card {
     fn validate(mut self) -> Result<Self, &'static str> {
         self.name = wire::nickname(&self.name)?;
         self.bio = self.bio.trim().replace("\r\n", "\n");
-        if self.bio.chars().count() > 160 || self.bio.chars().any(|c| c.is_control() && c != '\n') {
-            return Err("Use até 160 caracteres na descrição.");
+        if self.bio.chars().count() > 240 || self.bio.chars().any(|c| c.is_control() && c != '\n') {
+            return Err("Use até 240 caracteres na descrição.");
         }
         Ok(self)
     }

@@ -27,13 +27,27 @@ pub fn import(path: &Path) -> Result<Avatar, &'static str> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("Escolha um arquivo de até 16 MB.");
     }
-    let format = image::guess_format(&bytes).map_err(|_| INVALID)?;
+    from_bytes(&bytes)
+}
+
+pub fn from_data_url(url: &str) -> Option<Avatar> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (prefix, data) = url.split_once(',')?;
+    if !prefix.starts_with("data:image/") || !prefix.ends_with(";base64") || data.len() > 2_000_000
+    {
+        return None;
+    }
+    from_bytes(&STANDARD.decode(data).ok()?).ok()
+}
+
+fn from_bytes(bytes: &[u8]) -> Result<Avatar, &'static str> {
+    let format = image::guess_format(bytes).map_err(|_| INVALID)?;
     if format == ImageFormat::Gif {
         if bytes.len() > MAX_AVATAR_BYTES {
             return Err("Escolha um GIF de até 512 KB.");
         }
-        gif_frames(&bytes)?;
-        return Avatar::from_bytes(&bytes).ok_or(INVALID);
+        gif_frames(bytes)?;
+        return Avatar::from_bytes(bytes).ok_or(INVALID);
     }
     if !matches!(
         format,
@@ -41,7 +55,7 @@ pub fn import(path: &Path) -> Result<Avatar, &'static str> {
     ) {
         return Err("Escolha uma imagem PNG, JPG, WebP ou GIF.");
     }
-    let image = square(read_image(&bytes, format, 8192)?);
+    let image = square(read_image(bytes, format, 8192)?);
     let mut output = Cursor::new(Vec::new());
     image
         .write_to(&mut output, ImageFormat::Png)

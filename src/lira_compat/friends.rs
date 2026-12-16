@@ -81,14 +81,95 @@ fn text_field(value: &Value, field: &str, max_chars: usize) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Presença publicada para amigos mútuos. Avatar/foto/perfil que o
-/// Lira manda junto são ignorados (não guardamos mídia de presença).
+/// A conta pode conter extensões e mídia. Só estes campos públicos e
+/// limitados viajam com a presença para amigos mútuos.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PublicProfile {
+    pub handle: String,
+    pub pronouns: String,
+    pub bio: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_since: Option<i64>,
+    pub banner_preset: String,
+    pub avatar_frame: String,
+    pub nameplate: String,
+    pub games: Vec<String>,
+    pub medals: Vec<String>,
+}
+
+impl PublicProfile {
+    pub fn parse(value: &Value) -> Option<Self> {
+        value.as_object()?;
+        let field = |key, len| text_field(value, key, len).unwrap_or_default();
+        let ids = |key: &str, limit| {
+            let mut ids = Vec::new();
+            for id in value
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !id.is_empty()
+                    && id.len() <= 48
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !ids.iter().any(|known| known == id)
+                {
+                    ids.push(id.to_string());
+                    if ids.len() == limit {
+                        break;
+                    }
+                }
+            }
+            ids
+        };
+        Some(Self {
+            handle: field("handle", 28),
+            pronouns: field("pronouns", 28),
+            bio: field("bio", 240)
+                .replace("\r\n", "\n")
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .collect(),
+            member_since: value
+                .get("memberSince")
+                .and_then(Value::as_i64)
+                .filter(|ms| *ms > 0),
+            banner_preset: field("bannerPreset", 32),
+            avatar_frame: field("avatarFrame", 32),
+            nameplate: field("nameplate", 32),
+            games: ids("games", 16),
+            medals: ids("medals", 8),
+        })
+    }
+}
+
+pub const STATUSES: [(&str, &str); 5] = [
+    ("available", "Disponível"),
+    ("focusing", "Em foco"),
+    ("away", "Ausente"),
+    ("busy", "Ocupado"),
+    ("invisible", "Invisível"),
+];
+
+pub fn profile_status(payload: &Value) -> (&'static str, &'static str) {
+    STATUSES
+        .into_iter()
+        .find(|(key, _)| payload["status"] == *key)
+        .unwrap_or(STATUSES[0])
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Presence {
     #[serde(rename = "userId")]
     pub user_id: String,
     #[serde(rename = "gameId", skip_serializing_if = "Option::is_none")]
     pub game_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Box<PublicProfile>>,
+    #[serde(rename = "profilePicture", skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
@@ -111,6 +192,8 @@ impl Presence {
         Self {
             user_id: user_id.to_string(),
             game_id: Some(user_id.to_string()),
+            profile: None,
+            picture: None,
             name: capped(name.trim(), MAX_PRESENCE_NAME_CHARS),
             status: Some("available".to_string()),
             status_text: Some("Disponível".to_string()),
@@ -119,6 +202,27 @@ impl Presence {
             room_name: room.map(|(_, room_name)| room_name.to_string()),
             in_room: room.is_some(),
             last_heartbeat: now_ms,
+        }
+    }
+
+    pub fn apply_profile(&mut self, payload: &Value) {
+        let (status, label) = profile_status(payload);
+        self.status = Some(status.into());
+        self.status_text =
+            Some(text_field(payload, "statusText", 80).unwrap_or_else(|| label.into()));
+        self.status_emoji = text_field(payload, "statusEmoji", 16);
+        self.profile = PublicProfile::parse(&payload["profile"]).map(Box::new);
+        // O quadro inteiro do transporte de amizades tem limite de 64 KiB.
+        self.picture = payload["profilePicture"]
+            .as_str()
+            .filter(|src| src.len() <= 48 * 1024 && src.starts_with("data:image/"))
+            .map(str::to_owned);
+        if status == "invisible" {
+            self.status_text = Some("Offline".into());
+            self.status_emoji = None;
+            self.room_code = None;
+            self.room_name = None;
+            self.in_room = false;
         }
     }
 
@@ -138,16 +242,16 @@ impl Presence {
         {
             return None;
         }
-        let status = text_field(value, "status", 20)
-            .filter(|status| matches!(status.as_str(), "available" | "busy" | "focusing" | "away"));
-        Some(Self {
+        let mut presence = Self {
             user_id: expected_user_id.to_string(),
             game_id: Some(expected_user_id.to_string()),
             name: text_field(value, "name", MAX_PRESENCE_NAME_CHARS)
                 .unwrap_or_else(|| "Amigo".to_string()),
-            status,
-            status_text: text_field(value, "statusText", 80),
-            status_emoji: text_field(value, "statusEmoji", 16),
+            profile: None,
+            picture: None,
+            status: None,
+            status_text: None,
+            status_emoji: None,
             room_code: text_field(value, "roomCode", 100),
             room_name: text_field(value, "roomName", 100),
             in_room: value
@@ -155,7 +259,9 @@ impl Presence {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             last_heartbeat: now_ms,
-        })
+        };
+        presence.apply_profile(value);
+        Some(presence)
     }
 }
 
@@ -610,6 +716,11 @@ pub struct FriendsStore {
     /// Payload `profile` da conta como veio (preservar desconhecidos).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_payload: Option<Value>,
+    /// Notas por conta e destinatário. Nunca entram nos itens sincronizados.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub private_notes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub created_at_ms: i64,
 }
 
 impl FriendsStore {
@@ -621,6 +732,8 @@ impl FriendsStore {
             messages: Vec::new(),
             removed_friend_ids: Vec::new(),
             profile_payload: None,
+            private_notes: BTreeMap::new(),
+            created_at_ms: 0,
         }
     }
 

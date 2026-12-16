@@ -7,7 +7,7 @@
 //! Nenhum segredo hardcoded, senha só vai no corpo do pedido de auth e
 //! token/senha nunca são logados.
 //!
-//! Itens sincronizados pelo Clean: `profile` (nome, preservando campos
+//! Itens sincronizados pelo Clean: `profile` (nome, foto, status e mural, preservando campos
 //! desconhecidos) e `friend:<userId>`. Os demais (`preferences`,
 //! `digimon`, `notes`, `space:<id>`) são ignorados sem deletar —
 //! abrir o Clean nunca destrói dados que só o Lira normal entende.

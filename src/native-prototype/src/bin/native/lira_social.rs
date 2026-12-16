@@ -268,6 +268,7 @@ pub struct Social {
     flush_at: Vec<(String, Instant)>,
     pending_actions: Vec<Action>,
     pending_profile_name: Option<String>,
+    pub requested_profile: Option<String>,
     last_presence_signature: String,
     link_user_id: String,
     // Conta
@@ -281,11 +282,24 @@ impl Social {
         runtime: &Handle,
         my_name: &str,
     ) -> Self {
-        let mut store = FriendsStore::load_or_create(&profile_dir)
-            .unwrap_or_else(|_| FriendsStore::new("u-aaaaaaaaaaaaaaaaaaaa".to_string()));
+        let loaded = FriendsStore::load_or_create(&profile_dir);
+        let load_error = loaded.as_ref().err().cloned();
+        let mut store =
+            loaded.unwrap_or_else(|_| FriendsStore::new("u-aaaaaaaaaaaaaaaaaaaa".to_string()));
         let mut presence = BTreeMap::new();
         if overrides.seed_fixture {
             seed_fixture(&mut store, &mut presence);
+            let _ = store.save(&profile_dir);
+        }
+        // Perfis anteriores já guardavam o payload da conta, mas só aplicavam o nome.
+        let migrate = store.created_at_ms <= 0 && store.profile_payload.is_some();
+        if store.created_at_ms <= 0 && load_error.is_none() {
+            store.created_at_ms = FriendsStore::path(&profile_dir)
+                .metadata()
+                .and_then(|m| m.created())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or_else(now_ms, |age| age.as_millis() as i64);
             let _ = store.save(&profile_dir);
         }
         let account = AccountUi::new(&profile_dir);
@@ -293,7 +307,7 @@ impl Social {
             profile_dir,
             overrides,
             store,
-            notice: String::new(),
+            notice: load_error.unwrap_or_default(),
             hub: None,
             hub_rx: None,
             hub_status: RelayStatus::Disconnected,
@@ -321,7 +335,8 @@ impl Social {
             join_busy: None,
             flush_at: Vec::new(),
             pending_actions: Vec::new(),
-            pending_profile_name: None,
+            pending_profile_name: migrate.then(|| my_name.to_string()),
+            requested_profile: None,
             last_presence_signature: String::new(),
             link_user_id: String::new(),
             account,
@@ -348,6 +363,85 @@ impl Social {
 
     pub fn take_profile_name(&mut self) -> Option<String> {
         self.pending_profile_name.take()
+    }
+
+    pub fn profile_payload(&self) -> &serde_json::Value {
+        self.store
+            .profile_payload
+            .as_ref()
+            .unwrap_or(&serde_json::Value::Null)
+    }
+
+    pub fn member_since(&self) -> i64 {
+        self.store.created_at_ms
+    }
+
+    pub fn note(&self, target: &str) -> String {
+        self.store
+            .private_notes
+            .get(&format!("{}:{target}", self.user_id()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn save_profile(
+        &mut self,
+        target: &str,
+        note: &str,
+        payload: Option<serde_json::Value>,
+    ) -> Result<(), String> {
+        let mut next = self.store.clone();
+        let key = format!("{}:{target}", self.user_id());
+        if note.trim().is_empty() {
+            next.private_notes.remove(&key);
+        } else {
+            next.private_notes.insert(key, note.trim().to_string());
+        }
+        let changed = payload.is_some() && next.profile_payload != payload;
+        if let Some(payload) = payload {
+            next.profile_payload = Some(payload);
+        }
+        next.save(&self.profile_dir)?;
+        self.store = next;
+        if changed {
+            self.last_presence_signature.clear();
+        }
+        Ok(())
+    }
+
+    pub fn friend_profile(&self, id: &str) -> Option<Presence> {
+        let friend = self.store.friends.get(id)?;
+        let mut presence = Presence::local(id, &friend.name, None, 0);
+        if let Some(payload) = &friend.account_payload {
+            presence.apply_profile(payload);
+        }
+        if let Some(live) = self.presence.get(id) {
+            let mut current = live.clone();
+            current.profile = current.profile.or(presence.profile);
+            current.picture = current.picture.or(presence.picture);
+            Some(current)
+        } else {
+            presence.status_text = Some(
+                if self.is_online(id) {
+                    "Online"
+                } else {
+                    "Offline"
+                }
+                .into(),
+            );
+            Some(presence)
+        }
+    }
+
+    fn local_presence(&self, name: &str, room: Option<&RoomContext>) -> Presence {
+        let mut presence = Presence::local(
+            self.user_id(),
+            name,
+            room.map(|r| (r.code.as_str(), r.name.as_deref().unwrap_or(&r.code))),
+            now_ms(),
+        );
+        presence.apply_profile(self.profile_payload());
+        presence
     }
 
     fn save_store(&mut self) {
@@ -400,17 +494,7 @@ impl Social {
             friends: self.store.friends.keys().cloned().collect(),
             contacts: self.store.contacts(),
             pinned: self.pinned(),
-            presence: Presence::local(
-                &self.store.user_id,
-                my_name,
-                room.map(|room| {
-                    (
-                        room.code.as_str(),
-                        room.name.as_deref().unwrap_or(room.code.as_str()),
-                    )
-                }),
-                now_ms(),
-            ),
+            presence: self.local_presence(my_name, room),
         };
         self.link_user_id = self.store.user_id.clone();
         let _guard = runtime.enter();
@@ -473,17 +557,7 @@ impl Social {
         if signature != self.last_presence_signature {
             self.last_presence_signature = signature;
             if let Some(friends) = &self.friends {
-                friends.set_presence(Presence::local(
-                    &self.store.user_id,
-                    my_name,
-                    room.as_ref().map(|room| {
-                        (
-                            room.code.as_str(),
-                            room.name.as_deref().unwrap_or(room.code.as_str()),
-                        )
-                    }),
-                    now_ms(),
-                ));
+                friends.set_presence(self.local_presence(my_name, room.as_ref()));
             }
             if self.account.state.session.is_some() {
                 self.account.sync_queued = true;
@@ -525,9 +599,10 @@ impl Social {
     }
 
     pub fn is_online(&self, user_id: &str) -> bool {
-        self.presence.contains_key(user_id)
-            || self.online.contains(user_id)
-            || self.room_peers.contains_key(user_id)
+        if let Some(presence) = self.presence.get(user_id) {
+            return presence.status.as_deref() != Some("invisible");
+        }
+        self.online.contains(user_id) || self.room_peers.contains_key(user_id)
     }
 
     /// Atualiza os participantes na sala compat atual (`user_id -> peer_id`) e
@@ -920,7 +995,9 @@ impl Social {
                 request_id: request_id.to_string(),
                 error: "not-friends".to_string(),
             }
-        } else if room.is_none_or(|room| room.code != room_code) {
+        } else if self.profile_payload()["status"] == "invisible"
+            || room.is_none_or(|room| room.code != room_code)
+        {
             RoomEntry::ResponseError {
                 request_id: request_id.to_string(),
                 error: "room-changed".to_string(),
@@ -1283,9 +1360,12 @@ impl Social {
                     && let Some((name, account_user_id)) = self.store.apply_account_profile(payload)
                 {
                     store_changed = true;
-                    if !name.is_empty() && name != my_name {
-                        self.pending_profile_name = Some(name);
-                    }
+                    self.pending_profile_name = Some(if name.is_empty() {
+                        my_name.into()
+                    } else {
+                        name
+                    });
+                    self.last_presence_signature.clear();
                     // Identidade da conta vence: adota o userId do
                     // perfil (como o restoreAccountProfile do Lira) e
                     // religa o link de amigos com ele.
@@ -1997,9 +2077,7 @@ impl Social {
                             let user_id = &record.user_id;
                             let presence = self.presence.get(user_id);
                             let in_same_room = self.room_peers.contains_key(user_id);
-                            let online = presence.is_some()
-                                || self.online.contains(user_id)
-                                || in_same_room;
+                            let online = self.is_online(user_id);
                             let detail = match presence {
                                 Some(presence) if presence.in_room => format!(
                                     "Na sala {}",
@@ -2350,7 +2428,14 @@ impl Social {
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
-                                            ui.label(RichText::new(&name).strong().size(14.5));
+                                            if self.store.is_friend(&selected) {
+                                                if ui.button(RichText::new(&name).strong().size(14.5))
+                                                    .on_hover_text("Ver perfil").clicked() {
+                                                    self.requested_profile = Some(selected.clone());
+                                                }
+                                            } else {
+                                                ui.label(RichText::new(&name).strong().size(14.5));
+                                            }
                                             if is_authenticated {
                                                 style::lock_icon(ui, 13.0, style::ONLINE)
                                                     .on_hover_text(
@@ -3122,6 +3207,8 @@ fn seed_fixture(store: &mut FriendsStore, presence: &mut BTreeMap<String, Presen
             user_id: bia.to_string(),
             game_id: Some(bia.to_string()),
             name: "Bia".to_string(),
+            profile: None,
+            picture: None,
             status: Some("available".to_string()),
             status_text: Some("Disponível".to_string()),
             status_emoji: None,
@@ -3321,6 +3408,8 @@ mod tests {
                 user_id: friend_id.to_string(),
                 game_id: Some(friend_id.to_string()),
                 name: "Player".to_string(),
+                profile: None,
+                picture: None,
                 status: Some("available".to_string()),
                 status_text: Some("Disponível".to_string()),
                 status_emoji: None,

@@ -35,6 +35,8 @@ use crate::{
 
 #[path = "avatar.rs"]
 mod avatar;
+#[path = "profile.rs"]
+mod profile;
 #[path = "style.rs"]
 pub(crate) mod style;
 
@@ -300,6 +302,9 @@ pub struct App {
     own_avatar: avatar::Preview,
     friend_avatar: avatar::Preview,
     draft_avatar: avatar::Preview,
+    profile_editor: Option<profile::Draft>,
+    covers: profile::Covers,
+    viewing_friend: bool,
     p2p: bool,
     theme: usize,
     window: window::Layout,
@@ -416,6 +421,9 @@ impl App {
             own_avatar: Default::default(),
             friend_avatar: Default::default(),
             draft_avatar: Default::default(),
+            profile_editor: None,
+            covers: Default::default(),
+            viewing_friend: false,
             p2p: false,
             theme: 0,
             window,
@@ -3230,8 +3238,18 @@ impl App {
                         }
                     });
                     ui.add(
-                        egui::Label::new(RichText::new("• Nó local").color(style::ONLINE).small())
-                            .truncate(),
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "• {}",
+                                lira_clean::lira_compat::friends::profile_status(
+                                    self.social_lira.profile_payload()
+                                )
+                                .1
+                            ))
+                            .color(style::ONLINE)
+                            .small(),
+                        )
+                        .truncate(),
                     );
                 },
             );
@@ -4644,6 +4662,32 @@ impl App {
         ctx: &egui::Context,
         pick_avatar: impl FnOnce() -> Option<PathBuf>,
     ) {
+        if self.dialog.is_none()
+            && let Some(id) = self.social_lira.requested_profile.take()
+            && let Some(friend) = self.social_lira.friend_profile(&id)
+            && let Some(view) = &self.social
+        {
+            let mut editor = profile::Draft::new(&self.social_lira);
+            editor.status = if self.social_lira.is_online(&id) {
+                lira_clean::lira_compat::friends::STATUSES
+                    .into_iter()
+                    .find(|(key, _)| Some(*key) == friend.status.as_deref())
+                    .map_or("available", |(key, _)| key)
+            } else {
+                "invisible"
+            };
+            editor.info = friend.profile.map(|p| *p).unwrap_or_default();
+            editor.note = self.social_lira.note(&id);
+            editor.target = id;
+            let mut profile = view.profile.clone();
+            profile.card.name = friend.name;
+            profile.card.bio = editor.info.bio.clone();
+            profile.avatar = friend.picture.as_deref().and_then(avatar::from_data_url);
+            self.profile_editor = Some(editor);
+            self.viewing_friend = true;
+            self.notice.clear();
+            self.dialog = Some(Dialog::Profile { profile, tab: 0 });
+        }
         let Some(mut form) = self.dialog.take() else {
             return;
         };
@@ -4655,19 +4699,23 @@ impl App {
             Dialog::Group { .. } => "Criar grupo",
             Dialog::Channel(_) => "Criar canal",
             Dialog::LeaveGroup { .. } => "Sair do grupo",
+            Dialog::Profile { .. } if self.viewing_friend => "Perfil do amigo",
             Dialog::Profile { .. } => "Configurações",
         };
-        let max_modal_width = (ctx.content_rect().width() - 32.0).clamp(320.0, 460.0);
+        let wide = matches!(form, Dialog::Profile { tab: 0, .. });
+        let max_modal_width =
+            (ctx.content_rect().width() - 32.0).clamp(300.0, if wide { 960. } else { 460. });
         egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(420.0_f32.min(max_modal_width))
             .max_width(max_modal_width)
-            .max_height(560.0)
+            .max_height((ctx.content_rect().height()-32.).clamp(260.,740.))
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_max_width((max_modal_width - 24.0).max(280.0));
+                ui.set_max_width((max_modal_width - 24.0).max(276.0));
+                if wide {ui.set_width(max_modal_width-24.); }
                 match &mut form {
                     Dialog::Group {
                         name,
@@ -4721,6 +4769,8 @@ impl App {
             self.dialog = Some(form);
         } else {
             self.draft_avatar = Default::default();
+            self.profile_editor = None;
+            self.viewing_friend = false;
         }
     }
 
@@ -4731,7 +4781,11 @@ impl App {
         tab: &mut u8,
         pick_avatar: impl FnOnce() -> Option<PathBuf>,
     ) -> bool {
-        ui.horizontal(|ui| {
+        if self.viewing_friend {
+            self.profile_panel(ui, profile, pick_avatar);
+            return ui.button("Salvar nota").clicked();
+        }
+        ui.horizontal_wrapped(|ui| {
             for (label, value) in [("Seu perfil", 0u8), ("Voz e áudio", 1), ("Conta", 2)] {
                 if ui
                     .add(egui::Button::new(label).selected(*tab == value))
@@ -4742,7 +4796,10 @@ impl App {
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical()
+        if *tab == 0 {
+            self.profile_panel(ui, profile, pick_avatar);
+        } else {
+            egui::ScrollArea::vertical()
             .max_height(400.0)
             .show(ui, |ui| {
                 if *tab == 2 {
@@ -4786,57 +4843,9 @@ impl App {
                     ui.small(
                         "O RNNoise também ajusta o volume de vozes baixas. O ganho manual (até +18 dB) e o RNNoise são aplicados ao salvar. As demais preferências valem ao reabrir a chamada ou o microfone.",
                     );
-                } else {
-                    ui.label("Seu avatar, nome e descrição aparecem para seus amigos.");
-                    let image = self.draft_avatar.image(ui.ctx(), profile.avatar.as_ref());
-                    ui.horizontal(|ui| {
-                        avatar::Image::show(
-                            ui,
-                            image,
-                            &profile.card.name,
-                            56.0,
-                            &THEMES[self.theme],
-                        );
-                        ui.vertical(|ui| {
-                            if ui.button("Escolher avatar").clicked() {
-                                self.reports.record(
-                                    "INFO",
-                                    "avatar-picker-opened",
-                                    "profile-avatar",
-                                );
-                                let selected = pick_avatar();
-                                self.reports.record(
-                                    "INFO",
-                                    "avatar-picker-closed",
-                                    if selected.is_some() {
-                                        "file-selected"
-                                    } else {
-                                        "cancelled"
-                                    },
-                                );
-                                if let Some(path) = selected {
-                                    match avatar::import(&path) {
-                                        Ok(avatar) => {
-                                            profile.avatar = Some(avatar);
-                                            self.notice.clear();
-                                        }
-                                        Err(error) => self.notice = error.into(),
-                                    }
-                                }
-                            }
-                            if profile.avatar.is_some()
-                                && ui.small_button("Remover avatar").clicked()
-                            {
-                                profile.avatar = None;
-                                self.notice.clear();
-                            }
-                        });
-                    });
-                    ui.small("PNG, JPG, WebP ou GIF animado de até 512 KB.");
-                    field(ui, "Nickname", &mut profile.card.name, false);
-                    field(ui, "Descrição", &mut profile.card.bio, true);
                 }
             });
+        }
         ui.separator();
         if ui.button("Enviar logs").clicked() {
             self.report_panel.open = true;
@@ -4846,6 +4855,130 @@ impl App {
         }
         self.updater.settings(ui);
         ui.button("Salvar configurações").clicked()
+    }
+
+    fn profile_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        profile: &mut social::Profile,
+        pick_avatar: impl FnOnce() -> Option<PathBuf>,
+    ) {
+        let theme = &THEMES[self.theme];
+        let editor = self
+            .profile_editor
+            .get_or_insert_with(|| profile::Draft::new(&self.social_lira));
+        let own = !self.viewing_friend;
+        let mut activity = Vec::new();
+        if own {
+            if let Some((_, label)) = lira_clean::lira_compat::friends::STATUSES
+                .iter()
+                .find(|(id, _)| *id == editor.status)
+            {
+                activity.push(format!("Status · {label}"));
+            }
+            let room = self.compat.state();
+            if room.active
+                && let Some(code) = &room.room
+            {
+                activity.push(format!("Sala do Lira · {code}"));
+            }
+            if self.call.is_some() || self.compat_mic.is_some() {
+                activity.push("Em chamada de voz".into());
+            }
+            if self.screen.is_some() {
+                activity.push("Compartilhando tela".into());
+            }
+        } else if let Some(friend) = self.social_lira.friend_profile(&editor.target) {
+            activity.push(friend.status_text.unwrap_or_else(|| "Offline".into()));
+            if friend.in_room
+                && let Some(room) = friend.room_name.or(friend.room_code)
+            {
+                activity.push(format!("Sala · {room}"));
+            }
+        } else {
+            activity.push("Offline".into());
+        }
+        let image = self.draft_avatar.image(ui.ctx(), profile.avatar.as_ref());
+        let identity = |ui: &mut egui::Ui, editor: &mut profile::Draft| {
+            editor.identity(ui, &profile.card.name, image, theme);
+            if own {
+                ui.horizontal_wrapped(|ui| {
+                    editor.style_button(ui);
+                    if ui.button("Escolher avatar").clicked() {
+                        self.reports
+                            .record("INFO", "avatar-picker-opened", "profile-avatar");
+                        let selected = pick_avatar();
+                        self.reports.record(
+                            "INFO",
+                            "avatar-picker-closed",
+                            if selected.is_some() {
+                                "file-selected"
+                            } else {
+                                "cancelled"
+                            },
+                        );
+                        if let Some(path) = selected {
+                            match avatar::import(&path) {
+                                Ok(avatar) => {
+                                    profile.avatar = Some(avatar);
+                                    editor.changed_picture = true;
+                                    self.notice.clear();
+                                }
+                                Err(error) => self.notice = error.into(),
+                            }
+                        }
+                    }
+                    if profile.avatar.is_some() && ui.small_button("Remover avatar").clicked() {
+                        profile.avatar = None;
+                        editor.changed_picture = true;
+                        self.notice.clear();
+                    }
+                });
+                editor.fields(ui, profile);
+            } else {
+                if !editor.info.pronouns.is_empty() {
+                    ui.small(&editor.info.pronouns);
+                }
+                if !profile.card.bio.is_empty() {
+                    ui.strong("Sobre mim");
+                    ui.label(&profile.card.bio);
+                }
+                editor.private_fields(ui);
+            }
+        };
+        let mut mural = |ui: &mut egui::Ui, editor: &mut profile::Draft| {
+            editor.mural(ui, &mut self.covers, theme, &activity, own)
+        };
+        let height = (ui.ctx().content_rect().height() - 250.).clamp(170., 490.);
+        let scroll = |id| {
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .max_height(height)
+                .auto_shrink([false, false])
+        };
+        let width = ui.available_width();
+        if width >= 690. {
+            ui.horizontal_top(|ui| {
+                let left = (width * 0.40).floor();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left, height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        scroll("profile-details").show(ui, |ui| identity(ui, editor));
+                    },
+                );
+                ui.separator();
+                ui.vertical(|ui| {
+                    scroll("profile-mural").show(ui, |ui| mural(ui, editor));
+                });
+            });
+        } else {
+            scroll("profile-compact").show(ui, |ui| {
+                identity(ui, editor);
+                ui.separator();
+                mural(ui, editor);
+            });
+        }
     }
 
     fn save_dialog(&mut self, form: &Dialog) -> bool {
@@ -4911,15 +5044,30 @@ impl App {
                         Ok(())
                     })
             }
+            Dialog::Profile { .. } if self.viewing_friend => {
+                let editor = self.profile_editor.as_ref().unwrap();
+                self.social_lira
+                    .save_profile(&editor.target, &editor.note, None)
+            }
             Dialog::Profile { profile, .. } => {
                 self.reports
                     .record("INFO", "profile-save-requested", "settings-form");
                 self.core
                     .action(|reply| Command::SaveProfile(profile.clone(), reply))
-                    .map(|()| {
+                    .and_then(|()| {
                         for recording in self.microphone.iter().chain(&self.compat_mic) {
                             recording.mic_settings.update(&profile.audio);
                         }
+                        if let Some(editor) = &self.profile_editor {
+                            let payload =
+                                editor.payload(self.social_lira.profile_payload(), profile);
+                            self.social_lira.save_profile(
+                                &editor.target,
+                                &editor.note,
+                                Some(payload),
+                            )?;
+                        }
+                        Ok(())
                     })
             }
         };
@@ -5108,18 +5256,28 @@ impl eframe::App for App {
                 }
             }
             self.flush_social_room_outbound(&runtime);
-            if let Some(name) = self.social_lira.take_profile_name()
-                && let Some(view) = &self.social
+            if let Some(view) = &self.social
+                && let Some(name) = self.social_lira.take_profile_name()
             {
                 let mut profile = view.profile.clone();
                 profile.card.name = name;
+                profile::restore(&mut profile, self.social_lira.profile_payload());
                 let result = self
                     .core
                     .action(|reply| Command::SaveProfile(profile.clone(), reply));
                 if result.is_ok()
                     && let Some(view) = &mut self.social
                 {
+                    if !self.viewing_friend
+                        && let Some(Dialog::Profile { profile: draft, .. }) = &mut self.dialog
+                    {
+                        draft.card = profile.card.clone();
+                        draft.avatar = profile.avatar.clone();
+                        self.profile_editor = None;
+                    }
                     view.profile = profile;
+                } else if let Err(error) = result {
+                    self.notice = error;
                 }
             }
             if self.fixture_open_account
@@ -5446,6 +5604,81 @@ mod tests {
             action: Action::Click,
             data: None,
         })
+    }
+
+    #[test]
+    fn profile_mural_and_status_survive_reopening_and_respect_privacy() {
+        use lira_clean::lira_compat::friends::{Presence, PublicProfile};
+        let data = tempfile::tempdir().unwrap();
+        let mut app = test_app(data.path());
+        let ctx = egui::Context::default();
+        configure_ui(&ctx);
+        ctx.enable_accesskit();
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 860.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |_| app.forms_with_picker(&ctx, || None),
+            )
+        };
+        let open = |app: &mut App| {
+            app.dialog = Some(Dialog::Profile {
+                profile: app.social.as_ref().unwrap().profile.clone(),
+                tab: 0,
+            });
+            let _ = frame(app, vec![]);
+            let _ = frame(app, vec![]);
+        };
+        let click = |app: &mut App, label: &str| {
+            let output = frame(app, vec![]);
+            let button = accesskit_button(&output, label)
+                .unwrap_or_else(|| panic!("controle ausente: {label}"));
+            let _ = frame(app, vec![accesskit_click(button)]);
+            frame(app, vec![])
+        };
+        let has_text = |output: &egui::FullOutput, text: &str| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+        };
+        open(&mut app);
+        let output = click(&mut app, "Invisível");
+        assert!(accesskit_button(&output, "Mural").is_some());
+        let output = click(&mut app, "Carregar mais jogos");
+        assert!(has_text(&output, "Mostrando 20 de 64 jogos"));
+        let output = click(&mut app, "VALORANT");
+        assert!(has_text(&output, "1/16"));
+        app.profile_editor.as_mut().unwrap().note = "Nota pessoal".into();
+        click(&mut app, "Salvar configurações");
+        assert!(app.dialog.is_none(), "{}", app.notice);
+        let payload = app.social_lira.profile_payload();
+        assert_eq!(
+            PublicProfile::parse(&payload["profile"]).unwrap().games,
+            ["valorant"]
+        );
+        assert!(!payload.to_string().contains("Nota pessoal"));
+        let mut presence = Presence::local("test", "Mika", Some(("SALA", "Grupo")), 1);
+        presence.apply_profile(payload);
+        assert!(!presence.in_room && presence.room_code.is_none() && presence.room_name.is_none());
+        assert_eq!(presence.status_text.as_deref(), Some("Offline"));
+        open(&mut app);
+        assert_eq!(app.profile_editor.as_ref().unwrap().note, "Nota pessoal");
+        let output = click(&mut app, "No mural");
+        assert!(accesskit_button(&output, "VALORANT").is_some());
+        assert!(accesskit_button(&output, "Minecraft").is_none());
+        let output = click(&mut app, "VALORANT");
+        assert!(has_text(&output, "Nenhum jogo no mural."));
     }
 
     #[test]
