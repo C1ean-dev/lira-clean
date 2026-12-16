@@ -110,6 +110,8 @@ public final class MainActivity extends Activity {
     private Button updateDialogInstallButton, updateDialogRetryButton;
     private boolean pendingInstallAfterPermission;
     private String localInstallError = "";
+    private String updateSignaturePath = "";
+    private int updateSignatureCached = UpdateSignature.COMPATIBLE;
     private final Runnable pollUpdate = new Runnable() {
         @Override public void run() {
             if (!active || !ready || updateDialog == null || !updateDialog.isShowing()) return;
@@ -1723,17 +1725,49 @@ public final class MainActivity extends Activity {
             updateDialogProgressBar.setProgress(barProgress);
         }
         boolean readyToInstall = !downloading && !readyPath.isEmpty();
+        int signature = readyToInstall ? updateSignatureState(readyPath) : UpdateSignature.COMPATIBLE;
+        if (signature == UpdateSignature.DIFFERENT) {
+            updateDialogReadyText.setText("Atualização baixada e verificada, mas assinada com outra chave.");
+            updateDialogReadyHint.setText("O Android não atualiza por cima quando a assinatura muda. "
+                    + "Para usar esta versão, desinstale o Lira Clean uma vez e instale a nova versão pela página de releases. "
+                    + "A desinstalação apaga a identidade, os grupos e o histórico guardados neste aparelho; "
+                    + "entrar na conta restaura o nome e os amigos do Lira. "
+                    + "Depois dessa troca, as próximas atualizações voltam a instalar por cima.");
+        } else if (signature == UpdateSignature.UNREADABLE) {
+            updateDialogReadyText.setText("Atualização baixada e verificada.");
+            updateDialogReadyHint.setText("Não foi possível conferir a assinatura do arquivo baixado. "
+                    + "Se o Android recusar a instalação, a nova versão foi assinada com outra chave e exige desinstalar uma vez.");
+        } else {
+            updateDialogReadyText.setText("Atualização baixada e verificada.");
+            updateDialogReadyHint.setText("A instalação atualizará o aplicativo preservando seus grupos e configurações.");
+        }
         updateDialogReadyText.setVisibility(readyToInstall ? View.VISIBLE : View.GONE);
         updateDialogReadyHint.setVisibility(readyToInstall ? View.VISIBLE : View.GONE);
-        updateDialogInstallButton.setVisibility(readyToInstall ? View.VISIBLE : View.GONE);
+        updateDialogInstallButton.setVisibility(readyToInstall && signature != UpdateSignature.DIFFERENT ? View.VISIBLE : View.GONE);
         updateDialogTestText.setVisibility(testStarted ? View.VISIBLE : View.GONE);
         updateDialogError.setVisibility(error.isEmpty() ? View.GONE : View.VISIBLE);
         updateDialogError.setText(error);
         updateDialogRetryButton.setVisibility(!downloading && readyPath.isEmpty() && !error.isEmpty() ? View.VISIBLE : View.GONE);
     }
 
+    private int updateSignatureState(String readyPath) {
+        if (!readyPath.equals(updateSignaturePath)) {
+            updateSignaturePath = readyPath;
+            updateSignatureCached = UpdateSignature.check(getPackageManager(), getPackageName(), readyPath);
+        }
+        return updateSignatureCached;
+    }
+
     private void installReadyApk() {
         if (updateStatus == null) return;
+        String readyPath = optText(updateStatus, "ready_path");
+        if (!readyPath.isEmpty()
+                && updateSignatureState(readyPath) == UpdateSignature.DIFFERENT) {
+            localInstallError = "Esta versão foi assinada com outra chave e não instala por cima. "
+                    + "Desinstale o Lira Clean uma vez e instale a nova versão pela página de releases.";
+            renderUpdateDialog();
+            return;
+        }
         String fileName = optText(updateStatus, "file_name");
         Uri apkUri = ApkProvider.contentUri(this, fileName);
         if (apkUri == null || !ApkProvider.verifyOpenable(this, apkUri)) {

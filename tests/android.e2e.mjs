@@ -83,7 +83,7 @@ try {
   }
   const expectedApk=readFileSync(join(updatesDir,'apk.bin'))
   const expectedSha=createHash('sha256').update(expectedApk).digest('hex')
-  for(const scenario of ['current','older','preview','offline','bad-hash','retry','new','github']){
+  for(const scenario of ['current','older','preview','offline','bad-hash','signature','retry','new','github']){
     android('shell','am','force-stop','dev.lira.clean')
     android('shell','run-as','dev.lira.clean','rm','-rf','files/profile/updates','files/profile/update-installer-test.json')
     const result=android('shell','am','instrument','-w','-r','-e','peer_api',`http://127.0.0.1:${apiPort}/api`,'-e','catalog',catalog,'-e','updates',updatesEndpoint,'-e','update_case',scenario,'dev.lira.clean.test/dev.lira.clean.LiraJourney')
