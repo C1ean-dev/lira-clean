@@ -1747,13 +1747,19 @@ impl Social {
             });
         theme.rule(ui);
 
-        // Coluna esquerda: adicionar amigo, pedidos e lista de contatos/conversas
-        let default_list_width = (ui.available_width() * 0.34).clamp(240.0, 296.0);
-        egui::Panel::left("lira_friends_list")
-            .default_size(default_list_width)
-            .size_range(220.0..=380.0)
-            .resizable(true)
-            .show_separator_line(true)
+        let conversation_open = self.selected_friend.is_some();
+        let list = if conversation_open {
+            egui::Panel::left("lira_friends_list")
+                .default_size((ui.available_width() * 0.34).clamp(240.0, 296.0))
+                .size_range(220.0..=380.0)
+                .resizable(true)
+        } else {
+            egui::Panel::left("lira_friends_full")
+                .exact_size(ui.available_width())
+                .resizable(false)
+                .show_separator_line(false)
+        };
+        list
             .frame(style::panel(style::SIDEBAR, 12, 12))
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -2223,20 +2229,18 @@ impl Social {
                     });
             });
 
-        // Coluna direita: conversa em altura total
+        if !conversation_open {
+            if self.selected_friend.is_some() {
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        let Some(selected) = self.selected_friend.clone() else {
+            return;
+        };
         egui::CentralPanel::default()
             .frame(style::panel(style::CHAT, 0, 0))
             .show_inside(ui, |ui| {
-                let Some(selected) = self.selected_friend.clone() else {
-                    style::empty(
-                        ui,
-                        "Amigos do Lira",
-                        "Escolha um amigo na lista ou adicione alguém pelo código u-…",
-                        style::Icon::People,
-                        theme,
-                    );
-                    return;
-                };
                 let is_friend = self.store.is_friend(&selected);
                 let has_pending_outgoing = self.store.requests.iter().any(|r| {
                     r.from_user_id == self.store.user_id
@@ -2279,6 +2283,9 @@ impl Social {
                     .frame(style::panel(style::CHAT, 18, 0))
                     .show_inside(ui, |ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Fechar conversa").clicked() {
+                                self.selected_friend = None;
+                            }
                             if is_friend {
                                 if ui.button("Remover amigo").clicked() {
                                     self.remove_friend(&selected);

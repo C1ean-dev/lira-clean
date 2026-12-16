@@ -1065,13 +1065,12 @@ impl Session {
         });
     }
 
-    /// Declara compartilhamento de tela e envia frames H.264 já
-    /// codificados pela captura existente da UI.
-    pub fn set_sharing(&self, runtime: &Handle, sharing: bool) {
-        lock(&self.state).sharing = sharing;
+    /// Uma fonte desativada mantém a live sem som. None encerra a live.
+    pub fn set_sharing(&self, runtime: &Handle, audio: Option<VoicePcmSource>) {
+        lock(&self.state).sharing = audio.is_some();
         if let Some(handle) = lock(&self.handle).clone() {
             runtime.spawn(async move {
-                let _ = handle.set_screen_sharing(sharing).await;
+                let _ = handle.set_screen_audio(audio).await;
             });
         }
     }

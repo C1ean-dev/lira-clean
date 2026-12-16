@@ -85,6 +85,7 @@ pub const MAX_VOICE_PCM_QUEUE_SAMPLES: usize = 48_000 / 2;
 
 struct VoicePcmInner {
     queue: Mutex<VoicePcmRing>,
+    changed: tokio::sync::Notify,
     microphone: AtomicBool,
 }
 
@@ -120,15 +121,10 @@ impl VoicePcmRing {
 #[derive(Default)]
 pub struct VoicePcmCursor {
     next_index: Option<u64>,
-    primed: bool,
 }
 
-/// Pré-buffer de envio do microfone (~30 ms) para absorver pequenas variações
-/// de fase entre o callback do WASAPI (10 ms) e o relógio do Opus (20 ms),
-/// evitando frames cortados com zeros (craquelado).
-const VOICE_SEND_PRIME_SAMPLES: u64 = 1_440;
-/// Acima de ~100 ms acumulados, adianta o cursor para manter a latência baixa.
-const VOICE_SEND_MAX_LAG_SAMPLES: u64 = 4_800;
+// Um lote de até dois frames ainda pode ser enviado sem perder amostras.
+const VOICE_SEND_MAX_LAG_SAMPLES: u64 = 2 * VOICE_FRAME_SAMPLES as u64;
 
 /// Fonte compartilhada de PCM do microfone: quem captura (ex.: WASAPI/Android,
 /// blocos de 480 amostras a cada 10 ms) empurra com [`Self::push`] e cada
@@ -168,6 +164,7 @@ impl VoicePcmSource {
         Self {
             inner: Arc::new(VoicePcmInner {
                 queue: Mutex::new(VoicePcmRing::default()),
+                changed: tokio::sync::Notify::new(),
                 microphone: AtomicBool::new(false),
             }),
         }
@@ -187,7 +184,6 @@ impl VoicePcmSource {
                 .lock()
                 .map(|ring| ring.total_written())
                 .ok(),
-            primed: false,
         }
     }
 
@@ -198,6 +194,7 @@ impl VoicePcmSource {
         if !enabled {
             self.clear();
         }
+        self.inner.changed.notify_waiters();
     }
 
     pub fn clear(&self) {
@@ -238,6 +235,8 @@ impl VoicePcmSource {
             ring.base_index = ring.base_index.saturating_add(drain as u64);
         }
         ring.samples.extend(samples.iter().copied());
+        drop(ring);
+        self.inner.changed.notify_waiters();
         accepted
     }
 
@@ -254,7 +253,6 @@ impl VoicePcmSource {
     ) -> Option<[i16; VOICE_FRAME_SAMPLES]> {
         if !self.microphone() {
             cursor.next_index = None;
-            cursor.primed = false;
             self.clear();
             return Some([0_i16; VOICE_FRAME_SAMPLES]);
         }
@@ -264,34 +262,19 @@ impl VoicePcmSource {
         if !self.microphone() {
             ring.clear();
             cursor.next_index = None;
-            cursor.primed = false;
             return Some([0_i16; VOICE_FRAME_SAMPLES]);
         }
         let total = ring.total_written();
-        let next = match cursor.next_index {
-            Some(idx) if idx >= ring.base_index && idx <= total => idx,
-            _ => {
-                cursor.primed = false;
-                let start = total
-                    .saturating_sub(VOICE_SEND_PRIME_SAMPLES)
-                    .max(ring.base_index);
-                cursor.next_index = Some(start);
-                start
-            }
-        };
-        let mut available = total.saturating_sub(next);
-        if !cursor.primed {
-            if available < VOICE_SEND_PRIME_SAMPLES {
-                return None;
-            }
-            cursor.primed = true;
-        }
-        let mut read_index = next;
-        if available > VOICE_SEND_MAX_LAG_SAMPLES {
-            read_index = total.saturating_sub(VOICE_SEND_PRIME_SAMPLES);
-            available = total.saturating_sub(read_index);
-        }
-        if available < VOICE_FRAME_SAMPLES as u64 {
+        let frame_size = VOICE_FRAME_SAMPLES as u64;
+        let latest = total.saturating_sub(frame_size).max(ring.base_index);
+        let read_index = cursor
+            .next_index
+            .filter(|&index| {
+                (ring.base_index..=total).contains(&index)
+                    && total - index <= VOICE_SEND_MAX_LAG_SAMPLES
+            })
+            .unwrap_or(latest);
+        if total - read_index < frame_size {
             return None;
         }
         let offset = (read_index - ring.base_index) as usize;
@@ -311,7 +294,6 @@ impl VoicePcmSource {
         let mut frame = [0_i16; VOICE_FRAME_SAMPLES];
         if !self.microphone() {
             cursor.next_index = None;
-            cursor.primed = false;
             self.clear();
             return frame;
         }
@@ -319,7 +301,6 @@ impl VoicePcmSource {
             if !self.microphone() {
                 ring.clear();
                 cursor.next_index = None;
-                cursor.primed = false;
                 return frame;
             }
             let total = ring.total_written();
@@ -827,21 +808,31 @@ impl VoiceEncoder {
         self.next_tone_or_silence()
     }
 
-    /// Próximo frame Opus pronto para envio em tempo real. Com microfone ativo,
-    /// devolve `Ok(None)` enquanto não houver 960 amostras completas no anel
-    /// (evitando preencher metade do frame com zeros e craquelar a voz).
-    pub fn next_ready_frame(&mut self, force_silence: bool) -> Result<Option<Vec<u8>>, String> {
-        if force_silence {
-            self.cursor = VoicePcmCursor::default();
-            return self.encode_pcm(&[0_i16; VOICE_FRAME_SAMPLES]).map(Some);
+    /// O relógio só marca tom e silêncio. Para voz e som da tela, a captura
+    /// acorda todos os pares assim que completa um frame de 20 ms.
+    pub(super) async fn next_live_frame(
+        &mut self,
+        interval: &mut tokio::time::Interval,
+    ) -> Result<Vec<u8>, String> {
+        let Some(source) = self.pcm.clone() else {
+            interval.tick().await;
+            return self.next_tone_or_silence();
+        };
+        loop {
+            // Registre antes de ler a fila para não perder um push concorrente.
+            let changed = source.inner.changed.notified();
+            tokio::pin!(changed);
+            if !source.microphone() {
+                tokio::select! {
+                    _ = &mut changed => continue,
+                    _ = interval.tick() => {}
+                }
+            }
+            if let Some(frame) = source.take_frame_for(&mut self.cursor) {
+                return self.encode_pcm(&frame);
+            }
+            changed.await;
         }
-        if let Some(source) = &self.pcm {
-            let Some(pcm) = source.take_frame_for(&mut self.cursor) else {
-                return Ok(None);
-            };
-            return self.encode_pcm(&pcm).map(Some);
-        }
-        self.next_tone_or_silence().map(Some)
     }
 
     fn next_tone_or_silence(&mut self) -> Result<Vec<u8>, String> {
@@ -1352,28 +1343,39 @@ mod tests {
         let mut cursor_a = VoicePcmCursor::default();
         let mut cursor_b = VoicePcmCursor::default();
 
-        // 10 ms (480 amostras) não completa o pré-buffer nem 1 frame de 20 ms:
+        // 10 ms (480 amostras) não completam 1 frame de 20 ms:
         // nunca preenche metade com zeros.
         source.push(&[1234_i16; 480]);
         assert!(source.take_frame_for(&mut cursor_a).is_none());
         assert!(source.take_frame_for(&mut cursor_b).is_none());
 
-        // 30 ms acumulados (1440 amostras): ambos os cursores leem exatamente
+        // 20 ms acumulados (960 amostras): ambos os cursores leem exatamente
         // o mesmo primeiro frame completo sem roubar amostras um do outro.
         source.push(&[1234_i16; 480]);
-        source.push(&[5678_i16; 480]);
         let frame_a = source.take_frame_for(&mut cursor_a).unwrap();
         let frame_b = source.take_frame_for(&mut cursor_b).unwrap();
         assert_eq!(frame_a, frame_b);
         assert!(frame_a.iter().all(|&s| s == 1234));
 
-        // Só restam 480 amostras: ainda não emite o próximo frame.
+        // Com mais 480 amostras ainda não emite o próximo frame.
+        source.push(&[5678_i16; 480]);
         assert!(source.take_frame_for(&mut cursor_a).is_none());
         source.push(&[5678_i16; 480]);
         let frame_a2 = source.take_frame_for(&mut cursor_a).unwrap();
         let frame_b2 = source.take_frame_for(&mut cursor_b).unwrap();
         assert_eq!(frame_a2, frame_b2);
         assert!(frame_a2.iter().all(|&s| s == 5678));
+
+        // Um par travado volta ao último frame, sem atrasar os outros.
+        for value in 1..=4 {
+            source.push(&[value; VOICE_FRAME_SAMPLES]);
+            assert_eq!(source.take_frame_for(&mut cursor_a).unwrap()[0], value);
+        }
+        assert_eq!(
+            source.take_frame_for(&mut cursor_b).unwrap(),
+            [4; VOICE_FRAME_SAMPLES]
+        );
+        assert!(source.take_frame_for(&mut cursor_b).is_none());
     }
 
     #[test]

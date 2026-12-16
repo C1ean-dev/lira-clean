@@ -18,13 +18,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Value;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use webrtc::api::interceptor_registry::{configure_nack, configure_rtcp_reports};
 use webrtc::api::media_engine::MediaEngine;
@@ -230,7 +230,7 @@ enum Command {
         receipt: Value,
     },
     SendScreenFrame(EncodedVideoFrame),
-    SetScreenSharing(bool),
+    SetScreenSharing(Option<VoicePcmSource>),
     SetCamera(bool),
     SetMicrophone(bool),
     Close,
@@ -337,8 +337,14 @@ impl GuestHandle {
     /// Declara (ou retira) `isScreenSharing` via `PLAYER_UPDATE`, como o
     /// Lira faz ao compartilhar tela.
     pub async fn set_screen_sharing(&self, sharing: bool) -> Result<()> {
+        self.set_screen_audio(sharing.then(VoicePcmSource::new))
+            .await
+    }
+
+    /// Some inicia uma live (fonte desativada = silêncio), None encerra.
+    pub async fn set_screen_audio(&self, source: Option<VoicePcmSource>) -> Result<()> {
         self.commands
-            .send(Command::SetScreenSharing(sharing))
+            .send(Command::SetScreenSharing(source))
             .await
             .map_err(|_| TransportError("cliente encerrado".to_string()))
     }
@@ -1034,13 +1040,12 @@ async fn connect_guest_at_tier(
         media_announced: false,
         sframe_contexts: BTreeMap::new(),
         pending_call_dtls: BTreeMap::new(),
-        local_screen_sharing: Arc::new(AtomicBool::new(config.media.screen_test)),
+        screen_audio: watch::Sender::new(config.media.screen_test.then(VoicePcmSource::new)),
         local_camera: false,
         local_position: PlayerPosition::default(),
         map_catalog: locations::MapVoiceCatalog::default(),
         chunk_assembler: ChunkAssembler::new(),
         next_peer_data_id: Arc::new(AtomicU32::new(1)),
-        positioned_near_host: false,
         pending_media_candidates: BTreeMap::new(),
         config,
         peer_id: peer_id.to_string(),
@@ -1285,56 +1290,39 @@ fn spawn_audio_sender(
     tone_hz: Option<f32>,
     voice_pcm: Option<VoicePcmSource>,
     sframe: Option<Arc<std::sync::Mutex<SFrameContext>>>,
-    silence_when_sharing: Option<Arc<AtomicBool>>,
+    mut screen_audio: Option<watch::Receiver<Option<VoicePcmSource>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let pcm_ref = voice_pcm.clone();
-        let has_pcm = voice_pcm.is_some();
-        let Ok(mut encoder) = VoiceEncoder::with_pcm(tone_hz, voice_pcm) else {
+        // Na live, a trilha principal muda para o som da fonte (ou silêncio).
+        // A auxiliar live-voice nunca troca seu microfone pelo som da tela.
+        let input = screen_audio
+            .as_mut()
+            .and_then(|rx| rx.borrow_and_update().clone())
+            .or_else(|| voice_pcm.clone());
+        let Ok(mut encoder) = VoiceEncoder::with_pcm(tone_hz, input) else {
             return;
         };
-        // Com microfone real (WASAPI entrega blocos de 10 ms), verificamos a
-        // cada 10 ms e emitimos o frame Opus de 20 ms assim que 960 amostras
-        // completas estiverem prontas (evita meio-frame preenchido com zeros).
-        let tick = if has_pcm {
-            Duration::from_millis(10)
-        } else {
-            super::media::VOICE_FRAME_DURATION
-        };
-        let mut interval = tokio::time::interval(tick);
+        let mut interval = tokio::time::interval(super::media::VOICE_FRAME_DURATION);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut consecutive_errors = 0_u32;
-        let mut last_silence_sent =
-            tokio::time::Instant::now() - super::media::VOICE_FRAME_DURATION;
         loop {
-            interval.tick().await;
-            let force_silence = silence_when_sharing
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed));
-            let frame = if has_pcm {
-                let sending_silence =
-                    force_silence || !pcm_ref.as_ref().is_some_and(|src| src.microphone());
-                if sending_silence
-                    && last_silence_sent.elapsed() < super::media::VOICE_FRAME_DURATION
-                {
-                    continue;
-                }
-                match encoder.next_ready_frame(force_silence) {
-                    Ok(Some(frame)) => {
-                        if sending_silence {
-                            last_silence_sent = tokio::time::Instant::now();
-                        }
-                        frame
+            let next_frame = encoder.next_live_frame(&mut interval);
+            let frame = if let Some(rx) = &mut screen_audio {
+                tokio::select! {
+                    biased;
+                    updated = rx.changed() => {
+                        if updated.is_err() { return; }
+                        let input = rx.borrow_and_update().clone().or_else(|| voice_pcm.clone());
+                        let Ok(next) = VoiceEncoder::with_pcm(tone_hz, input) else { return };
+                        encoder = next;
+                        continue;
                     }
-                    Ok(None) => continue,
-                    Err(_) => return,
+                    frame = next_frame => frame,
                 }
             } else {
-                let Ok(frame) = encoder.next_frame() else {
-                    return;
-                };
-                frame
+                next_frame.await
             };
+            let Ok(frame) = frame else { return };
             let payload = if let Some(ctx) = &sframe {
                 let Ok(mut guard) = ctx.lock() else {
                     continue;
@@ -1655,13 +1643,12 @@ struct GuestState {
     media_announced: bool,
     sframe_contexts: BTreeMap<String, Arc<std::sync::Mutex<SFrameContext>>>,
     pending_call_dtls: BTreeMap<(String, String), String>,
-    local_screen_sharing: Arc<AtomicBool>,
+    screen_audio: watch::Sender<Option<VoicePcmSource>>,
     local_camera: bool,
     local_position: PlayerPosition,
     map_catalog: locations::MapVoiceCatalog,
     chunk_assembler: ChunkAssembler,
     next_peer_data_id: Arc<AtomicU32>,
-    positioned_near_host: bool,
     pending_media_candidates: BTreeMap<String, Vec<Value>>,
     peer_id: String,
     connection_id: String,
@@ -1751,6 +1738,7 @@ impl GuestState {
                 Ok(join) => match self.send_dc(&join).await {
                     Ok(()) => {
                         self.joined = true;
+                        self.publish_voice_areas().await;
                         self.announce_media_state().await;
                         let _ = self
                             .events
@@ -2139,23 +2127,18 @@ impl GuestState {
                         {
                             let _ = self.start_handshake_with(&peer_id).await;
                         }
-                        // Sem mapa (MAP_SYNC não cabe no canal JSON), o
-                        // convidado se posiciona junto ao host: no corredor
-                        // quando ele está no corredor, ou na mesma zona/casa
-                        // quando ele está dentro de uma casa. É o que torna
-                        // a chamada elegível no `arePlayersCallEligible` do
-                        // Lira, que aceita mesma zona — sem isso o Clean
-                        // ficava fora do raio de voz de quem está na casa e
-                        // só ouvia (era ouvido) depois de uma chamada que o
-                        // host era obrigado a descartar.
-                        if peer_id == self.host_peer_id()
-                            && !self.positioned_near_host
+                        // A entrada é sempre no corredor. Só aproxime as coordenadas
+                        // para voz por proximidade se o host também estiver nele.
+                        if is_new
+                            && peer_id == self.host_peer_id()
                             && self.local_position.zone_id.is_none()
+                            && self.local_position.house_id.is_none()
+                            && self.roster[&peer_id].position.zone_id.is_none()
+                            && self.roster[&peer_id].position.house_id.is_none()
                         {
                             let host = self.roster[&peer_id].position.clone();
-                            self.positioned_near_host = true;
-                            self.local_position = host.clone();
-                            self.publish_voice_areas().await;
+                            self.local_position.x = host.x;
+                            self.local_position.y = host.y;
                             let _ = self
                                 .send_dc(&network_message(
                                     "PLAYER_UPDATE",
@@ -2163,8 +2146,7 @@ impl GuestState {
                                     serde_json::json!({ "player": {
                                         "id": self.peer_id,
                                         "x": host.x, "y": host.y,
-                                        "currentZoneId": host.zone_id,
-                                        "currentHouseId": host.house_id,
+                                        "currentZoneId": null, "currentHouseId": null,
                                     }}),
                                     now_ms(),
                                 ))
@@ -2726,32 +2708,15 @@ impl GuestState {
         }
 
         let mut tasks = Vec::new();
-        // Voz: microfone real (PCM) ou tom sintético na chamada
-        // principal; silêncio no resto (mutado como o Lira, mas com
-        // RTP fluindo para readiness).
-        //
-        // A auxiliar `live-voice` é a exceção: o Lira move o microfone
-        // para ela ao compartilhar tela (`PeerManager.ts:3732-3750`) e
-        // deixa silêncio no `main` (`mediaCalls.ts:231-235`). Se o Clean
-        // não carregar o microfone aqui, quem está na live não ouve nada
-        // daqui durante o compartilhamento.
-        let (tone, voice_pcm) = if kind == "main" || kind == "live-voice" {
-            (
-                self.config.media.voice_tone_hz,
-                self.config.media.voice_pcm.clone(),
-            )
-        } else {
-            (None, None)
-        };
-        // Durante compartilhamento de tela, o microfone vai pela auxiliar `live-voice`
-        // e `main` envia silêncio (evita microfone duplicado no Lira normal).
-        let silence_when_sharing = (kind == "main").then(|| self.local_screen_sharing.clone());
+        let voice_pcm = self.config.media.voice_pcm.clone();
+        let screen_audio =
+            (kind == "main" && voice_pcm.is_some()).then(|| self.screen_audio.subscribe());
         tasks.push(spawn_audio_sender(
             audio_track,
-            tone,
+            self.config.media.voice_tone_hz,
             voice_pcm,
             sframe.clone(),
-            silence_when_sharing,
+            screen_audio,
         ));
         if kind == "main" && self.config.media.screen_test {
             if let Some(track) = &video_track {
@@ -3248,6 +3213,11 @@ impl GuestState {
                                         direction: direction.to_string(),
                                         e2ee_media,
                                     }).await;
+                                    let needs_voice = key.1 == "main" && self.screen_audio.borrow().is_some()
+                                        && self.config.media.voice_pcm.is_some();
+                                    if needs_voice {
+                                        self.dial_live_voice(&watch_peer).await;
+                                    }
                                     if should_watch {
                                         self.send_live_view(&watch_peer).await;
                                     }
@@ -3344,8 +3314,9 @@ impl GuestState {
                                 }
                             }
                         }
-                        Command::SetScreenSharing(sharing) => {
-                            self.local_screen_sharing.store(sharing, Ordering::Relaxed);
+                        Command::SetScreenSharing(source) => {
+                            let sharing = source.is_some();
+                            self.screen_audio.send_replace(source);
                             let player = serde_json::json!({
                                 "id": self.peer_id,
                                 "isCameraOff": !(sharing || self.local_camera),
@@ -3380,7 +3351,7 @@ impl GuestState {
                             self.local_camera = camera;
                             if self.joined {
                                 let sharing =
-                                    self.local_screen_sharing.load(Ordering::Relaxed);
+                                    self.screen_audio.borrow().is_some();
                                 let player = serde_json::json!({
                                     "id": self.peer_id,
                                     "isCameraOff": !(camera || sharing),
@@ -3742,29 +3713,13 @@ mod tests {
     #[tokio::test]
     #[ignore = "requer UDP loopback para ICE"]
     async fn guest_talks_to_fake_lira_host_over_loopback() {
-        run_loopback(false).await;
+        run_loopback(false, false).await;
     }
 
     #[tokio::test]
     #[ignore = "requer UDP loopback para ICE"]
     async fn guest_joins_occupied_house_without_map_over_loopback() {
-        run_loopback(true).await;
-    }
-
-    /// Sem escolher área de voz na interface: o convidado precisa se
-    /// posicionar sozinho na zona/casa do host ao receber o roster, senão
-    /// fica inelegível e o host (com `enforceAuthorization`) descarta a
-    /// chamada — é a assimetria relatada ("o Lira escuta, o Clean não").
-    #[tokio::test]
-    #[ignore = "requer UDP loopback para ICE"]
-    async fn guest_positions_itself_in_host_house_over_loopback() {
-        run_loopback_with(RunOptions {
-            in_house: true,
-            auto_voice_area: false,
-            expect_audio: true,
-            send_large_map: false,
-        })
-        .await;
+        run_loopback(true, false).await;
     }
 
     /// Host envia `MAP_SYNC` real (> 40 KB com grade 68x40) fragmentado em
@@ -3774,39 +3729,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requer UDP loopback para ICE"]
     async fn guest_receives_chunked_map_sync_zones_and_houses_over_loopback() {
-        run_loopback_with(RunOptions {
-            in_house: true,
-            auto_voice_area: true,
-            expect_audio: true,
-            send_large_map: true,
-        })
-        .await;
+        run_loopback(true, true).await;
     }
 
-    async fn run_loopback(in_house: bool) {
-        run_loopback_with(RunOptions {
-            in_house,
-            auto_voice_area: in_house,
-            expect_audio: true,
-            send_large_map: false,
-        })
-        .await;
-    }
-
-    struct RunOptions {
-        in_house: bool,
-        /// Seleciona a área de voz pela interface (como um usuário faria).
-        auto_voice_area: bool,
-        expect_audio: bool,
-        /// Envia `MAP_SYNC` grande (> 16300 bytes) via chunks BinaryPack + `MAP_EDIT`.
-        send_large_map: bool,
-    }
-
-    async fn run_loopback_with(options: RunOptions) {
-        let in_house = options.in_house;
-        let auto_voice_area = options.auto_voice_area;
-        let expect_audio = options.expect_audio;
-        let send_large_map = options.send_large_map;
+    async fn run_loopback(in_house: bool, send_large_map: bool) {
         // --- PeerServer fake: roteia por dst entre convidado e host ---
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -4074,6 +4000,7 @@ mod tests {
         let mut host_call_dtls_verified = false;
         let mut screen_sharing_announced = false;
         let mut house_announced = false;
+        let mut house_requested = false;
         let mut saw_map_zones = !send_large_map;
         let mut saw_edited_zone = !send_large_map;
         let mut map_edit_sent = false;
@@ -4093,9 +4020,9 @@ mod tests {
             || !saw_map_zones
             || !saw_edited_zone
             || !host_call_dtls_verified
-            || (expect_audio && guest_audio_rms <= 0.01)
+            || guest_audio_rms <= 0.01
             || (!in_house && guest_video_frames == 0)
-            || (expect_audio && host_audio_rms <= 0.01)
+            || host_audio_rms <= 0.01
             || (!in_house && host_video_frames == 0)
         {
             assert!(
@@ -4340,6 +4267,7 @@ mod tests {
                         "PLAYER_UPDATE" => {
                             let player = &message["payload"]["player"];
                             if player["currentHouseId"] == "furn-a" {
+                                assert!(house_requested, "entrou na casa antes da seleção");
                                 assert_eq!(player["currentZoneId"], "house-zone-furn-a");
                                 house_announced = true;
                             }
@@ -4441,6 +4369,8 @@ mod tests {
                         }
                         "PLAYER_JOIN" => {
                             joined = true;
+                            assert!(message["payload"]["player"]["currentZoneId"].is_null());
+                            assert!(message["payload"]["player"]["currentHouseId"].is_null());
                             assert_eq!(message["payload"]["player"]["appVersion"], "1.1.218");
                             assert_eq!(message["payload"]["player"]["e2eeVersion"], 2);
                         }
@@ -4592,7 +4522,9 @@ mod tests {
                                         })
                                     {
                                         assert_eq!(area.occupants, ["Host"]);
-                                        if auto_voice_area {
+                                        if !house_requested {
+                                            assert!(areas.iter().any(|a| a.selected && a.zone_id.is_none() && a.house_id.is_none()));
+                                            house_requested = true;
                                             client
                                                 .handle()
                                                 .select_voice_area(

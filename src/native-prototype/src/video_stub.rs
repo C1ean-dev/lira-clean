@@ -15,6 +15,7 @@ use std::{
 
 use eframe::egui::ColorImage;
 use jpeg_decoder::{Decoder, PixelFormat};
+use lira_clean::media::video::{SHARE_MAX_HEIGHT, SHARE_MAX_WIDTH};
 
 use crate::link::Outgoing;
 
@@ -64,10 +65,15 @@ pub fn capture_thumbnail<T>(
 
 pub fn decode(jpeg: Vec<u8>) -> Option<ColorImage> {
     let mut decoder = Decoder::new(Cursor::new(jpeg));
-    decoder.set_max_decoding_buffer_size(640 * 480 * 3);
+    decoder.set_max_decoding_buffer_size(
+        usize::from(SHARE_MAX_WIDTH) * usize::from(SHARE_MAX_HEIGHT) * 3,
+    );
     let pixels = decoder.decode().ok()?;
     let info = decoder.info()?;
-    if info.pixel_format != PixelFormat::RGB24 || info.width > 640 || info.height > 480 {
+    if info.pixel_format != PixelFormat::RGB24
+        || info.width > SHARE_MAX_WIDTH
+        || info.height > SHARE_MAX_HEIGHT
+    {
         return None;
     }
     Some(ColorImage::from_rgb(

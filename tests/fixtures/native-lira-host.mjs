@@ -112,7 +112,7 @@ function attachWs(socket, peerId) {
 
 const hostHtml = `<!doctype html>
 <html>
-<head><meta charset="utf-8"><script src="/peerjs.min.js"></script></head>
+<head><meta charset="utf-8"><title>Lira host [--muted]</title><script src="/peerjs.min.js"></script></head>
 <body>
 <script>
 const post = (url, body) => fetch(url, {
@@ -201,6 +201,120 @@ const chainStep = async (chainKey, info) => {
     const hostNonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
     let mapSent = false;
     let liveEditSent = false;
+    let mediaKey, mediaSalt, unmutedAt;
+    let muted = true, sharing = false, liveSound = false;
+    const calls = new Map();
+    const mediaError = (err) => post("/event", { event: "MEDIA_ERROR", error: String(err) });
+
+    // Inverse SFrame transform before Chromium's jitter buffer/decoder.
+    async function decryptFrame(frame) {
+      const data = new Uint8Array(frame.data);
+      const prefix = data.slice(0, data.at(-3));
+      let tail = data.subarray(prefix.length, -2);
+      if (data.at(-1) === 0x48) {
+        const raw = new Uint8Array(tail.length);
+        let size = 0, zeros = 0;
+        for (const byte of tail) {
+          if (zeros === 2 && byte === 3) { zeros = 0; continue; }
+          raw[size++] = byte;
+          zeros = byte === 0 ? zeros + 1 : 0;
+        }
+        tail = raw.subarray(0, size);
+      }
+      const counter = tail.slice(-6, -2);
+      const iv = mediaSalt.slice();
+      for (let i = 0; i < 4; i++) iv[i + 8] ^= counter[i];
+      const additionalData = new Uint8Array([...prefix, tail.at(-2), ...counter, prefix.length]);
+      const body = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData }, mediaKey, tail.subarray(0, -6)
+      );
+      const plain = new Uint8Array(prefix.length + body.byteLength);
+      plain.set(prefix);
+      plain.set(new Uint8Array(body), prefix.length);
+      frame.data = plain.buffer;
+    }
+
+    async function answerMedia(p) {
+      const pc = new RTCPeerConnection({ iceServers: [], encodedInsertableStreams: true });
+      calls.set(p.connectionId, pc);
+      pc.onconnectionstatechange = () => post("/event", { event: "MEDIA_STATE", state: pc.connectionState });
+      pc.oniceconnectionstatechange = () => post("/event", { event: "ICE", state: pc.iceConnectionState });
+      const signal = (type, payload) => conn.send({ __liraSignal: 1, message: {
+        type, src: hostPeerId, dst: conn.peer,
+        payload: { type: "media", connectionId: p.connectionId, ...payload },
+      } });
+      pc.onicecandidate = ({ candidate }) => {
+        if (candidate) signal("CANDIDATE", { candidate: candidate.toJSON() });
+      };
+      pc.ontrack = ({ receiver, track }) => {
+        const { readable, writable } = receiver.createEncodedStreams();
+        let first = true;
+        let decoder;
+        if (track.kind === "audio" && p.metadata.kind === "main") {
+          decoder = new AudioDecoder({
+            error: mediaError,
+            output(pcm) {
+              const samples = new Float32Array(pcm.numberOfFrames);
+              pcm.copyTo(samples, { planeIndex: 0, format: "f32-planar" });
+              pcm.close();
+              const rms = Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
+              if (muted && sharing && !liveSound && rms > 0.03) {
+                liveSound = true;
+                post("/event", { event: "SCREEN_AUDIO", rms });
+              } else if (muted && !sharing && liveSound && rms < 0.01) {
+                liveSound = false;
+                post("/event", { event: "SILENCE", rms });
+              }
+              if (unmutedAt && rms > 0.03) {
+                post("/event", { event: "VOICE", rms, delayMs: performance.now() - unmutedAt });
+                unmutedAt = null;
+              }
+            },
+          });
+          decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1 });
+          track.onended = () => decoder.close();
+        }
+        readable.pipeThrough(new TransformStream({ transform: async (frame, output) => {
+          await decryptFrame(frame);
+          if (decoder) decoder.decode(new EncodedAudioChunk({
+            type: "key", timestamp: Math.round(performance.now() * 1000), data: frame.data,
+          }));
+          output.enqueue(frame);
+          if (first) {
+            first = false;
+            post("/event", { event: "TRACK", kind: track.kind, call: p.metadata.kind });
+          }
+        } }))
+          .pipeTo(writable).catch(mediaError);
+        if (track.kind === "video") {
+          const video = document.createElement("video");
+          video.muted = true;
+          video.onerror = () => mediaError(video.error.message);
+          video.srcObject = new MediaStream([track]);
+          document.body.append(video);
+          video.play().catch(mediaError);
+          // Headless Chromium can decode frames without a compositor callback.
+          const check = setInterval(async () => {
+            for (const stat of (await receiver.getStats()).values()) {
+              if (stat.type === "inbound-rtp" && stat.framesDecoded >= 3 && video.videoWidth) {
+                clearInterval(check);
+                post("/event", {
+                  event: "VIDEO", width: video.videoWidth, height: video.videoHeight,
+                  frames: stat.framesDecoded,
+                });
+              }
+            }
+          }, 200);
+          track.onended = () => clearInterval(check);
+        }
+      };
+      await pc.setRemoteDescription(p.sdp);
+      // Like Lira, negotiate bidirectional audio, with no physical input.
+      pc.getTransceivers().find(t => t.receiver.track.kind === "audio").direction = "sendrecv";
+      await pc.setLocalDescription(await pc.createAnswer());
+      signal("ANSWER", { sdp: pc.localDescription.toJSON() });
+      post("/event", { event: "ANSWER", codecs: pc.localDescription.sdp.split("\\r\\n").filter(l => l.startsWith("m=")) });
+    }
 
     const ensureEph = async () => {
       if (!ephPub) {
@@ -279,10 +393,16 @@ const chainStep = async (chainKey, info) => {
     };
 
     conn.on("data", async (msg) => {
-      post("/event", { event: "data", type: msg?.type || null, keys: msg && typeof msg === "object" ? Object.keys(msg) : [] });
+      if (msg?.type) post("/event", { event: "data", type: msg?.type || null, keys: msg && typeof msg === "object" ? Object.keys(msg) : [] });
       if (!msg || typeof msg !== "object") return;
+      if (msg.__liraSignal === 1 && msg.message?.type === "CANDIDATE") {
+        const { connectionId, candidate } = msg.message.payload;
+        calls.get(connectionId)?.addIceCandidate(candidate).catch(mediaError);
+        return;
+      }
       if (msg.__liraSignal === 1 && msg.message?.type === "OFFER") {
         const p = msg.message.payload || {};
+        answerMedia(p).catch(mediaError);
         const offerFp = dtlsFp(p.sdp?.sdp);
         if (p.connectionId && offerFp) offerDtlsByConn.set(p.connectionId, offerFp);
         post("/event", {
@@ -371,6 +491,10 @@ const chainStep = async (chainKey, info) => {
           );
           const transcript = new Uint8Array(transcriptBuf);
           const root = await hkdfBytes(shared, transcript, "lira-e2ee-v1-root", 32);
+          const media = await hkdfBytes(root, utf8("lira-sframe-v1|" + conn.peer + "|" + hostPeerId + "|0"),
+            "lira-sframe-key-salt", 44);
+          mediaKey = await crypto.subtle.importKey("raw", media.slice(0, 32), "AES-GCM", false, ["decrypt"]);
+          mediaSalt = media.slice(32);
           const l2h = await hkdfBytes(root, transcript, "lira-e2ee-v1-l2h", 32);
           const h2l = await hkdfBytes(root, transcript, "lira-e2ee-v1-h2l", 32);
           sendChain = hostIsLow ? l2h : h2l;
@@ -449,6 +573,11 @@ const chainStep = async (chainKey, info) => {
         }
       } else if (msg.type === "PLAYER_UPDATE") {
         const player = msg.payload?.player || {};
+        if (player.isMuted !== undefined) {
+          muted = player.isMuted;
+          unmutedAt = muted ? null : performance.now();
+        }
+        if (player.isScreenSharing !== undefined) sharing = player.isScreenSharing;
         post("/event", {
           event: "PLAYER_UPDATE",
           x: player.x ?? null,
@@ -502,7 +631,11 @@ const readBody = (req) =>
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", "http://127.0.0.1");
-  if (url.pathname === "/host.html") {
+  if (url.pathname === "/shutdown" && req.method === "POST") {
+    res.writeHead(204);
+    res.end();
+    shutdown();
+  } else if (url.pathname === "/host.html") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(hostHtml);
   } else if (url.pathname === "/peerjs.min.js") {
@@ -562,7 +695,7 @@ const browser = spawn(
   [
     "--headless=new",
     "--mute-audio",
-    "--disable-gpu",
+    "--autoplay-policy=no-user-gesture-required",
     "--no-first-run",
     "--no-default-browser-check",
     `--user-data-dir=${userDataDir}`,
