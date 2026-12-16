@@ -174,14 +174,45 @@ jobs:
         shell: bash
         env:
           PREVIEW_KEY: ${{ secrets.LIRA_ANDROID_DEBUG_KEYSTORE_BASE64 }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          if [[ -z "$PREVIEW_KEY" ]]; then
+          set -euo pipefail
+          cleaned=$(printf '%s' "${PREVIEW_KEY#$'\xef\xbb\xbf'}" | tr -d '[:space:]')
+          if [[ -z "$cleaned" ]]; then
+            if [[ -n "${RELEASE_TAG:-}" ]]; then
+              echo "::error::Missing LIRA_ANDROID_DEBUG_KEYSTORE_BASE64 for release $RELEASE_TAG. Refusing to sign with an ephemeral runner key." >&2
+              exit 1
+            fi
             echo "::warning::No persistent preview key. Android cannot upgrade an APK signed by another runner."
             exit 0
           fi
           umask 077
           mkdir -p "$HOME/.android"
-          printf '%s' "$PREVIEW_KEY" | base64 --decode > "$HOME/.android/debug.keystore"
+          tmp_keystore="$HOME/.android/debug.keystore.tmp"
+          trap 'rm -f "$tmp_keystore"' EXIT
+          if ! printf '%s' "$cleaned" | base64 --decode > "$tmp_keystore"; then
+            echo "::error::LIRA_ANDROID_DEBUG_KEYSTORE_BASE64 is not valid base64." >&2
+            exit 1
+          fi
+          if ! keytool_out=$(keytool -list -v -keystore "$tmp_keystore" -storepass android -alias androiddebugkey 2>/dev/null); then
+            echo "::error::Decoded LIRA_ANDROID_DEBUG_KEYSTORE_BASE64 is not a valid Android debug keystore (expected alias 'androiddebugkey' with password 'android')." >&2
+            exit 1
+          fi
+          keystore_sha256=$(printf '%s\n' "$keytool_out" \
+            | sed -nE 's/^[[:space:]]*SHA256:[[:space:]]*([0-9A-Fa-f:]+)[[:space:]]*$/\1/p' \
+            | head -n 1 | tr -d ':' | tr 'A-F' 'a-f')
+          if [[ ! "$keystore_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not read SHA-256 certificate fingerprint from decoded debug keystore." >&2
+            exit 1
+          fi
+          mv -f "$tmp_keystore" "$HOME/.android/debug.keystore"
+          trap - EXIT
+          {
+            printf 'ANDROID_USER_HOME=%s\n' "$HOME/.android"
+            printf 'LIRA_DEBUG_KEYSTORE=%s\n' "$HOME/.android/debug.keystore"
+            printf 'LIRA_DEBUG_KEYSTORE_SHA256=%s\n' "$keystore_sha256"
+          } >> "$GITHUB_ENV"
+          echo "Restored persistent Android preview signing key (SHA-256: $keystore_sha256)"
       - name: Build Android ARM64 preview APK
         shell: bash
         env:
@@ -189,17 +220,33 @@ jobs:
           LIRA_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           LIRA_ANDROID_VERSION_CODE: ${{ needs.prepare.outputs.code }}
         run: |
+          set -euo pipefail
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release --locked --manifest-path android/rust/Cargo.toml
           node scripts/android-notices.mjs
           chmod +x android/gradlew
+          keystore_args=()
+          if [[ -n "${LIRA_DEBUG_KEYSTORE:-}" ]]; then
+            keystore_args+=("-PliraDebugKeystore=$LIRA_DEBUG_KEYSTORE")
+          fi
           ./android/gradlew -p android --no-daemon \
             "-PliraVersionName=$LIRA_RELEASE_VERSION-preview" \
             "-PliraVersionCode=$LIRA_ANDROID_VERSION_CODE" \
+            ${keystore_args[@]+"${keystore_args[@]}"} \
             -PliraAbis=arm64-v8a assembleDebug
           mkdir -p dist/android
           cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/Lira-Clean-Android-ARM64-preview.apk
           unzip -t dist/android/Lira-Clean-Android-ARM64-preview.apk
+          if [[ -n "${LIRA_DEBUG_KEYSTORE_SHA256:-}" ]]; then
+            apk_sha256=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/android/Lira-Clean-Android-ARM64-preview.apk \
+              | sed -nE 's/^.*certificate SHA-256 digest:[[:space:]]*([0-9A-Fa-f]+)[[:space:]]*$/\1/p' \
+              | head -n 1 | tr 'A-F' 'a-f')
+            if [[ "$apk_sha256" != "$LIRA_DEBUG_KEYSTORE_SHA256" ]]; then
+              echo "::error::APK signing certificate ($apk_sha256) does not match restored debug keystore ($LIRA_DEBUG_KEYSTORE_SHA256)." >&2
+              exit 1
+            fi
+            echo "Verified APK signing certificate SHA-256: $apk_sha256"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: android-preview-apk-${{ needs.prepare.outputs.version }}
