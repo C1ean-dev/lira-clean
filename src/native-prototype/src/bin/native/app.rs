@@ -212,6 +212,7 @@ impl Drop for PreviewJob {
 
 struct Recording {
     _job: audio::Job,
+    mic_settings: Arc<audio::MicSettings>,
     result: Receiver<Result<(), String>>,
     active: bool,
 }
@@ -233,8 +234,10 @@ impl Recording {
         level: Arc<AtomicU32>,
     ) -> Self {
         let (result, rx) = mpsc::channel();
+        let mic = audio::Microphone::new(&profile, level);
         Self {
-            _job: audio::capture_with(source, outgoing, result, profile, level),
+            mic_settings: Arc::clone(&mic.settings),
+            _job: audio::capture_with(source, outgoing, result, profile, mic),
             result: rx,
             active: false,
         }
@@ -3286,7 +3289,13 @@ impl App {
     fn refresh_devices(&mut self) {
         (self.inputs, self.outputs) = if self.fixture {
             (
-                vec![("fixture-input".into(), "Microfone de teste".into())],
+                vec![
+                    ("fixture-input".into(), "Microfone de teste".into()),
+                    (
+                        audio::STEREO_FIXTURE.into(),
+                        "Microfone estéreo de teste".into(),
+                    ),
+                ],
                 vec![("fixture-output".into(), "Headset de teste".into())],
             )
         } else {
@@ -4283,6 +4292,13 @@ impl App {
             if self.quiet && voice_level > 0.02 {
                 ui.small(format!("Voz de {} recebida", peer.person.name));
             }
+            if self.quiet && self.fixture && joined && microphone {
+                ui.small(format!(
+                    "Pico de voz de {}: {:.0}%",
+                    peer.person.name,
+                    voice_level * 100.0
+                ));
+            }
             if !sharing {
                 continue;
             }
@@ -4758,7 +4774,7 @@ impl App {
                     ui.checkbox(&mut settings.attenuation, "Atenuar enquanto falo");
                     ui.checkbox(&mut settings.sounds, "Efeitos sonoros do Lira");
                     ui.small(
-                        "As preferências são aplicadas ao abrir a próxima chamada ou microfone.",
+                        "O ganho (até +18 dB) e o RNNoise são aplicados ao salvar. As demais preferências valem ao reabrir a chamada ou o microfone.",
                     );
                 } else {
                     ui.label("Seu avatar, nome e descrição aparecem para seus amigos.");
@@ -4890,6 +4906,11 @@ impl App {
                     .record("INFO", "profile-save-requested", "settings-form");
                 self.core
                     .action(|reply| Command::SaveProfile(profile.clone(), reply))
+                    .map(|()| {
+                        for recording in self.microphone.iter().chain(&self.compat_mic) {
+                            recording.mic_settings.update(&profile.audio);
+                        }
+                    })
             }
         };
         if matches!(form, Dialog::Profile { .. }) {
@@ -5970,16 +5991,41 @@ mod tests {
             "pill floats at the bottom of the stage: mic={mic:?}"
         );
 
-        // Ícone do microfone alterna o estado e o rótulo acessível.
+        // Dois ouvintes da sala recebem a mesma captura acionada pelo botão.
+        use lira_clean::lira_compat::media::{VOICE_FRAME_SAMPLES, VoiceDecoder, VoiceEncoder};
+        let source = app.compat.voice_source();
+        let mut listeners = [(); 2].map(|_| {
+            (
+                VoiceEncoder::with_pcm(None, Some(source.clone())).unwrap(),
+                VoiceDecoder::new(),
+            )
+        });
         let mic = accesskit_button(&output, "Ativar microfone").unwrap();
         let _ = run_app(&mut app, vec![accesskit_click(mic)]);
         let output = run_app(&mut app, vec![]);
         assert!(app.compat_mic.is_some());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while source.queued_samples() < 3 * VOICE_FRAME_SAMPLES {
+            assert!(
+                Instant::now() < deadline,
+                "sem captura do microfone de teste"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..3 {
+            for (encoder, decoder) in &mut listeners {
+                let packet = encoder.next_frame().unwrap();
+                let (rms, _) = decoder.decode_energy(&packet).unwrap();
+                assert!(rms > 0.05, "voz incompleta para um ouvinte: {rms}");
+            }
+        }
         let mic =
             accesskit_button(&output, "Desativar microfone").expect("Mic icon label flips when on");
         let _ = run_app(&mut app, vec![accesskit_click(mic)]);
         let output = run_app(&mut app, vec![]);
         assert!(app.compat_mic.is_none());
+        assert!(!source.microphone());
+        assert_eq!(source.queued_samples(), 0);
         assert!(accesskit_button(&output, "Ativar microfone").is_some());
 
         // Reabrir chat ao lado sem tirar a prévia nem o fullscreen.

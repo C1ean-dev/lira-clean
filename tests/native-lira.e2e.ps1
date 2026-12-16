@@ -1,4 +1,4 @@
-﻿param([string]$Executable, [switch]$CursorOnly, [switch]$UseMouse, [switch]$InternetOnly, [switch]$InternetAudioOnly, [switch]$ContextOnly, [switch]$ReportsOnly, [switch]$HardwareVideo, [switch]$ScalableVideo)
+﻿param([string]$Executable, [switch]$CursorOnly, [switch]$UseMouse, [switch]$InternetOnly, [switch]$InternetAudioOnly, [switch]$MicrophoneOnly, [switch]$ContextOnly, [switch]$ReportsOnly, [switch]$HardwareVideo, [switch]$ScalableVideo)
 
 $ErrorActionPreference = 'Stop'
 if ($InternetAudioOnly) { $InternetOnly = $true }
@@ -482,6 +482,75 @@ function Wait-InternetControl([string]$Window, [string]$Name) {
     throw "[--muted] '$Name' não apareceu na conexão de internet de '$Window'."
 }
 
+function Set-MicrophoneGain([int]$Percent, [switch]$ToggleNoise) {
+    Click-Control $mika 'Editar perfil'
+    Click-Control $mika 'Voz e áudio'
+    if ($ToggleNoise) { Click-Control $mika 'Supressão de ruído RNNoise' }
+    $null = Wait-Control $mika 'Ganho do microfone %' -Enabled
+    $window = Find-Named $desktop $children $mika
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Slider)
+    $slider = $window.FindAll($descendants, $condition) |
+        Where-Object { $_.Current.Name -eq 'Ganho do microfone %' } | Select-Object -First 1
+    if (!$slider) { throw '[--muted] Controle de ganho do microfone ausente.' }
+    $range = $slider.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+    $range.SetValue($Percent)
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ($range.Current.Value -ne $Percent) {
+        if ([DateTime]::UtcNow -ge $deadline) { throw "[--muted] O ganho não mudou para $Percent%." }
+        Start-Sleep -Milliseconds 80
+    }
+    Click-Control $mika 'Salvar configurações'
+    Wait-Absent $mika 'Salvar configurações'
+}
+
+function Assert-ReceivedMicPeak([int]$Minimum, [int]$Maximum) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+    $stable = 0
+    $last = 'ausente'
+    do {
+        $window = Find-Named $desktop $children $nara
+        $label = $window.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.Name -like 'Pico de voz de Mika:*' } | Select-Object -First 1
+        if ($label.Current.Name -match '^Pico de voz de Mika: (\d+)%$') {
+            $last = [int]$Matches[1]
+            if ($last -ge $Minimum -and $last -le $Maximum) {
+                if (++$stable -ge 3) {
+                    Write-Output "[--muted] Pico recebido por Nara: $last%"
+                    return
+                }
+            } else { $stable = 0 }
+        }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "[--muted] Pico da voz de Mika em Nara: $last. Esperado entre $Minimum% e $Maximum%."
+}
+
+function Test-MicrophoneSignal {
+    Click-Control $mika 'Selecionar microfone'
+    Click-Control $mika 'Microfone estéreo de teste'
+    Wait-Absent $mika 'Entrada de áudio'
+    Click-Control $mika 'Ativar microfone'
+    $null = Wait-Control $mika 'Microfone ativo com RNNoise'
+    # The steady 2 kHz probe is noise to RNNoise. Bypass it to check
+    # that out-of-phase microphone channels no longer cancel in transit.
+    Set-MicrophoneGain 100 -ToggleNoise
+    $null = Wait-InternetControl $nara 'Voz de Mika recebida'
+    # Measure decoded voice before playback, without reopening the microphone.
+    Assert-ReceivedMicPeak 3 6
+    Set-MicrophoneGain 200
+    Assert-ReceivedMicPeak 25 40
+    Set-MicrophoneGain 0
+    Assert-ReceivedMicPeak 0 0
+    Wait-Absent $nara 'Voz de Mika recebida'
+    Set-MicrophoneGain 100
+    Assert-ReceivedMicPeak 3 6
+    Set-MicrophoneGain 100 -ToggleNoise
+    Assert-ReceivedMicPeak 0 1
+    Click-Control $mika 'Silenciar microfone'
+    $null = Wait-InternetControl $nara 'Microfone de Mika silenciado'
+}
+
 function Start-TestRelay([string]$Name, [string]$Peer = '', [string]$Listen = '/ip4/127.0.0.1/tcp/0') {
     $relayExecutable = Join-Path (Split-Path -Parent $Executable) 'lira-p2p-node.exe'
     $log = Join-Path $data "$Name.log"
@@ -655,13 +724,13 @@ function Test-InternetSession {
         $invite = Copy-GroupInvite $mika
         Click-Control $nara 'Entrar com convite'
         Set-Field $nara 'Link de convite' 'grupo-local-antigo'
-        Click-Control $nara 'Confirmar grupo'
+        Click-Control $nara 'Entrar'
         $null = Wait-Control $nara 'Convite de internet inválido.'
         Set-Field $nara 'Link de convite' 'lira://join/v1/AAAA'
-        Click-Control $nara 'Confirmar grupo'
+        Click-Control $nara 'Entrar'
         $null = Wait-Control $nara 'Convite de internet inválido.'
         Set-Field $nara 'Link de convite' $invite
-        Click-Control $nara 'Confirmar grupo'
+        Click-Control $nara 'Entrar'
         Click-Control $mika 'Conexão P2P'
         Click-Control $nara 'Conexão P2P'
         $null = Wait-InternetControl $mika 'Conectado via relay'
@@ -687,10 +756,7 @@ function Test-InternetSession {
         $null = Wait-InternetControl $mika 'Chamada conectada · 1 pares'
         Wait-Absent $mika 'Ajudar a distribuir a live (usa upload)'
         Wait-Absent $nara 'Ajudar a distribuir a live (usa upload)'
-        Click-Control $mika 'Ativar microfone'
-        $null = Wait-InternetControl $nara 'Voz de Mika recebida'
-        Click-Control $mika 'Silenciar microfone'
-        $null = Wait-InternetControl $nara 'Microfone de Mika silenciado'
+        Test-MicrophoneSignal
         if (!$InternetAudioOnly) {
             foreach ($withAudio in @($false, $true)) {
                 Click-Control $mika 'Compartilhar tela'
@@ -824,6 +890,17 @@ try {
     if ($UseMouse -or $CursorOnly) {
         Write-Output '[--muted] Este modo move o ponteiro do Windows durante o teste.'
     }
+    if ($MicrophoneOnly) {
+        $app = Start-Process -FilePath $Executable -ArgumentList $appArguments -PassThru
+        $null = Wait-Control $mika 'Ainda sem mensagens'
+        $null = Wait-Control $nara 'Ainda sem mensagens'
+        Click-Control $mika 'Entrar na chamada'
+        Click-Control $nara 'Entrar na chamada'
+        $null = Wait-InternetControl $mika 'Chamada conectada · 1 pares'
+        Test-MicrophoneSignal
+        Write-Output '[--muted] Microfone estéreo, ganho, RNNoise e silêncio passaram.'
+        return
+    }
     if ($CursorOnly) {
         $app = Start-Process -FilePath $Executable -ArgumentList @(
             '--nome', 'Mika', '--mute-audio', '--fixture-audio', '--dados', ('"{0}"' -f $data)
@@ -940,10 +1017,10 @@ try {
     Click-Control $nara 'Entrar com convite'
     Wait-Absent $nara 'Nome do grupo'
     Set-Field $nara 'Link de convite' 'grupo-nativo'
-    Click-Control $nara 'Confirmar grupo'
+    Click-Control $nara 'Entrar'
     $null = Wait-Control $nara 'Convite de internet inválido.'
     Set-Field $nara 'Link de convite' $sharedInvite
-    Click-Control $nara 'Confirmar grupo'
+    Click-Control $nara 'Entrar'
     $null = Wait-Control $nara 'Grupo nativo'
     $null = Wait-Control $nara "Mika: $beforeJoin"
     Wait-Absent $mika 'Só neste nó'
