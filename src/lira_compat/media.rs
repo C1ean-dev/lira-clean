@@ -177,6 +177,20 @@ impl VoicePcmSource {
         self.inner.microphone.load(Ordering::Relaxed)
     }
 
+    /// Cursor posicionado no fim do anel: um consumidor novo (ex.: par que
+    /// acabou de entrar na sala) não recebe áudio anterior à entrada.
+    fn cursor_at_live_edge(&self) -> VoicePcmCursor {
+        VoicePcmCursor {
+            next_index: self
+                .inner
+                .queue
+                .lock()
+                .map(|ring| ring.total_written())
+                .ok(),
+            primed: false,
+        }
+    }
+
     /// Liga/desliga o microfone. Desligar limpa a fila para nenhum
     /// resto de áudio vazar depois do mute.
     pub fn set_microphone(&self, enabled: bool) {
@@ -783,8 +797,11 @@ impl VoiceEncoder {
             encoder,
             tone_hz,
             phase: 0.0,
+            // Um novo participante não deve ouvir áudio anterior à entrada.
+            cursor: pcm
+                .as_ref()
+                .map_or_else(VoicePcmCursor::default, VoicePcmSource::cursor_at_live_edge),
             pcm,
-            cursor: VoicePcmCursor::default(),
         })
     }
 
@@ -1291,6 +1308,41 @@ mod tests {
                 .iter()
                 .all(|sample| *sample == 0)
         );
+    }
+
+    #[test]
+    fn each_room_peer_receives_the_entire_microphone_stream() {
+        let source = VoicePcmSource::new();
+        source.set_microphone(true);
+        let encoder = || VoiceEncoder::with_pcm(None, Some(source.clone())).unwrap();
+        let mut a = encoder();
+        let mut b = encoder();
+        let mut decoder = VoiceDecoder::new();
+        let tone: Vec<_> = (0..VOICE_FRAME_SAMPLES)
+            .map(|i| ((i as f32 * std::f32::consts::TAU / 120.0).sin() * 8000.0) as i16)
+            .collect();
+        for i in 0..12 {
+            source.push(&tone[..480]);
+            source.push(&tone[480..]);
+            let (first, second) = if i % 2 == 0 {
+                (&mut a, &mut b)
+            } else {
+                (&mut b, &mut a)
+            };
+            let packet = first.next_frame().unwrap();
+            assert_eq!(packet, second.next_frame().unwrap());
+            assert!(decoder.decode_energy(&packet).unwrap().0 > 0.05);
+        }
+        // Nenhum trecho anterior à entrada ou ao mute pode reaparecer:
+        // quem entra agora começa no fim do anel, igual a outro recém-chegado.
+        source.push(&tone);
+        let mut late = encoder();
+        assert_eq!(late.next_frame().unwrap(), encoder().next_frame().unwrap());
+        source.set_microphone(false);
+        source.set_microphone(true);
+        source.push(&tone[..480]);
+        source.push(&tone[480..]);
+        assert_eq!(a.next_frame().unwrap(), b.next_frame().unwrap());
     }
 
     #[test]
