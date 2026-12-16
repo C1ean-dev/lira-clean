@@ -46,14 +46,19 @@ publicador local (a mesma das releases locais até a v0.1.7):
 1. Localize o `debug.keystore`: por padrão em `%USERPROFILE%\.android\debug.keystore`;
    se `release.local.json` define `AndroidUserHome`, procure em
    `<AndroidUserHome>\debug.keystore`.
-2. Gere o base64 em um arquivo temporário, sem imprimir no terminal:
+2. **Recomendado (via `gh`, sem arquivo temporário e sem `\r\n`):**
+   ```powershell
+   $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\.android\debug.keystore"))
+   gh secret set LIRA_ANDROID_DEBUG_KEYSTORE_BASE64 --body $b64
+   ```
+   (Evite usar pipe `| gh secret set` no PowerShell, pois o Windows PowerShell anexa `\r\n` na entrada padrão.)
+3. **Alternativa manual pela interface web:** gere o base64 em um arquivo temporário, sem imprimir no terminal:
    `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\.android\debug.keystore")) | Set-Content -NoNewline "$env:TEMP\lira-keystore.b64"`.
-3. No GitHub, abra o repositório → **Settings** → **Secrets and variables** →
+   No GitHub, abra o repositório → **Settings** → **Secrets and variables** →
    **Actions** → **New repository secret**. Nome:
    `LIRA_ANDROID_DEBUG_KEYSTORE_BASE64`. Valor: o conteúdo do arquivo
-   temporário (abra no Bloco de Notas, copie tudo e cole).
-4. Apague o arquivo temporário e guarde uma cópia de segurança do
-   `debug.keystore` fora do repositório: perder essa chave volta a exigir
+   temporário (abra no Bloco de Notas, copie tudo e cole) e apague o arquivo temporário em seguida.
+4. Guarde uma cópia de segurança do `debug.keystore` fora do repositório: perder essa chave volta a exigir
    desinstalar e reinstalar em todos os aparelhos.
 
 Se a chave local não existir mais, gere uma nova persistente com
