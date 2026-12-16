@@ -36,6 +36,8 @@ pub const SIGNER_PIN_MS: i64 = 40_000;
 pub const MAX_ROOMS: usize = 512;
 /// Teto de uma mensagem do relay.
 pub const MAX_HUB_MESSAGE_BYTES: usize = 256 * 1024;
+/// Teto do corpo JSON de `GET /published-rooms`.
+pub const MAX_PUBLISHED_ROOMS_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayStatus {
@@ -97,11 +99,13 @@ struct SignerPin {
     closed: bool,
 }
 
-/// Lista viva de salas públicas verificadas, com pin de assinante e
-/// prune. Pura (sem rede) para caber em teste unitário.
+/// Lista viva de salas públicas verificadas, com pin de assinante,
+/// prune e mesclagem com salas publicadas no servidor Lira
+/// (`/published-rooms`). Pura (sem rede) para caber em teste unitário.
 #[derive(Default)]
 pub struct RoomDirectory {
     rooms: BTreeMap<String, VerifiedRoomAnnouncement>,
+    published_rooms: BTreeMap<String, VerifiedRoomAnnouncement>,
     seen_at: BTreeMap<String, i64>,
     signers: BTreeMap<String, SignerPin>,
 }
@@ -193,13 +197,69 @@ impl RoomDirectory {
         self.rooms.len() != before
     }
 
-    /// Salas ordenadas por `createdAt` desc (ordem da UI do Lira),
+    /// Substitui a lista de salas publicadas no servidor Lira
+    /// (`GET /published-rooms`). Devolve `true` se o conjunto mudou.
+    pub fn set_published_rooms(&mut self, rooms: Vec<VerifiedRoomAnnouncement>) -> bool {
+        let mut next = BTreeMap::new();
+        for mut room in rooms.into_iter().take(MAX_ROOMS) {
+            let key = room.room_code.trim().to_ascii_uppercase();
+            if key.is_empty() {
+                continue;
+            }
+            room.room_code = key.clone();
+            room.is_server_published = true;
+            next.insert(key, room);
+        }
+        if self.published_rooms == next {
+            return false;
+        }
+        self.published_rooms = next;
+        true
+    }
+
+    pub fn has_published_room(&self, code: &str) -> bool {
+        self.published_rooms
+            .contains_key(&code.trim().to_ascii_uppercase())
+    }
+
+    fn merged_map(&self) -> BTreeMap<String, VerifiedRoomAnnouncement> {
+        let mut merged = self.published_rooms.clone();
+        for room in self.rooms.values() {
+            let key = room.room_code.trim().to_ascii_uppercase();
+            if let Some(server_entry) = merged.get_mut(&key) {
+                let use_live_host = (!server_entry.has_active_host() && room.has_active_host())
+                    || (server_entry.player_count == 0 && room.player_count > 0);
+                if use_live_host {
+                    server_entry.host_peer_id = room.host_peer_id.clone();
+                    server_entry.host_name = room.host_name.clone();
+                    if !room.host_color.is_empty() {
+                        server_entry.host_color = room.host_color.clone();
+                    }
+                    server_entry.host_key_fp = room.host_key_fp.clone();
+                    server_entry.player_count = room.player_count;
+                    server_entry.last_heartbeat = room.last_heartbeat;
+                } else if room.has_active_host()
+                    && room.last_heartbeat >= server_entry.last_heartbeat
+                {
+                    server_entry.player_count = server_entry.player_count.max(room.player_count);
+                    server_entry.last_heartbeat = room.last_heartbeat;
+                }
+                server_entry.is_server_published = true;
+            } else {
+                merged.insert(key, room.clone());
+            }
+        }
+        merged
+    }
+
+    /// Salas mescladas (relays + servidor Lira), ordenadas como no Lira
+    /// (`playerCount` desc, `isServerPublished` desc, `createdAt` desc) e
     /// filtradas pela busca (nome/host/código/descrição, sem caixa).
     pub fn list(&self, query: &str) -> Vec<VerifiedRoomAnnouncement> {
         let needle = query.trim().to_lowercase();
         let mut rooms: Vec<_> = self
-            .rooms
-            .values()
+            .merged_map()
+            .into_values()
             .filter(|room| {
                 needle.is_empty()
                     || room.name.to_lowercase().contains(&needle)
@@ -207,27 +267,60 @@ impl RoomDirectory {
                     || room.room_code.to_lowercase().contains(&needle)
                     || room.description.to_lowercase().contains(&needle)
             })
-            .cloned()
             .collect();
         rooms.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
+            b.player_count
+                .cmp(&a.player_count)
+                .then_with(|| b.is_server_published.cmp(&a.is_server_published))
+                .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| a.room_code.cmp(&b.room_code))
         });
         rooms
     }
 
     pub fn get(&self, code: &str) -> Option<&VerifiedRoomAnnouncement> {
-        self.rooms.get(code)
+        self.rooms
+            .get(code)
+            .or_else(|| self.published_rooms.get(&code.trim().to_ascii_uppercase()))
     }
 
     pub fn len(&self) -> usize {
-        self.rooms.len()
+        self.merged_map().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rooms.is_empty()
+        self.rooms.is_empty() && self.published_rooms.is_empty()
     }
+}
+
+/// Deriva a URL HTTP(S) de `GET /published-rooms` a partir do endpoint
+/// do Hub. Sem override, aponta para [`super::PUBLISHED_ROOMS_HTTPS`].
+/// Fora de loopback, só permite HTTPS para [`super::SIGNALING_HOST`].
+pub fn published_rooms_url_for_hub(hub_url: Option<&str>) -> Option<String> {
+    let Some(raw) = hub_url else {
+        return Some(super::PUBLISHED_ROOMS_HTTPS.to_string());
+    };
+    let mut parsed = url::Url::parse(raw).ok()?;
+    let secure = match parsed.scheme() {
+        "wss" | "https" => true,
+        "ws" | "http" => false,
+        _ => return None,
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    let official = host == super::SIGNALING_HOST;
+    if !loopback && (!secure || !official) {
+        return None;
+    }
+    let scheme = if secure { "https" } else { "http" };
+    parsed.set_scheme(scheme).ok()?;
+    parsed.set_path("/published-rooms");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
 }
 
 /// Convite compat para entrar numa sala do Hub: o host é o `hostId`
@@ -258,10 +351,12 @@ mod client {
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
     use super::{
-        MAX_HUB_MESSAGE_BYTES, MQTT_BROKERS, MQTT_TOPIC, RelayStatus, RoomDirectory,
-        query_rooms_message,
+        MAX_HUB_MESSAGE_BYTES, MAX_PUBLISHED_ROOMS_BYTES, MQTT_BROKERS, MQTT_TOPIC, RelayStatus,
+        RoomDirectory, published_rooms_url_for_hub, query_rooms_message,
     };
-    use crate::lira_compat::{ROOMS_WSS, SIGNALING_HOST, VerifiedRoomAnnouncement};
+    use crate::lira_compat::{
+        ROOMS_WSS, SIGNALING_HOST, VerifiedRoomAnnouncement, parse_published_rooms_response,
+    };
 
     fn now_ms() -> i64 {
         SystemTime::now()
@@ -598,16 +693,92 @@ mod client {
         }
     }
 
+    fn fetch_published_rooms(url: &str) -> Result<Vec<VerifiedRoomAnnouncement>, String> {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(6)))
+            .build()
+            .new_agent();
+        let mut response = agent
+            .get(url)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|error| format!("falha ao listar salas publicadas: {error}"))?;
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_PUBLISHED_ROOMS_BYTES as u64)
+            .read_to_string()
+            .map_err(|error| format!("resposta inválida de salas publicadas: {error}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| format!("JSON inválido de salas publicadas: {error}"))?;
+        Ok(parse_published_rooms_response(&value, now_ms()))
+    }
+
+    async fn published_rooms_sync(
+        url: String,
+        directory: Arc<Mutex<RoomDirectory>>,
+        events: mpsc::Sender<HubEvent>,
+        refresh: Arc<tokio::sync::Notify>,
+        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.tick().await;
+        let mut first_success = true;
+        loop {
+            if *stop_rx.borrow() {
+                return;
+            }
+            let fetch_url = url.clone();
+            if let Ok(Ok(published)) =
+                tokio::task::spawn_blocking(move || fetch_published_rooms(&fetch_url)).await
+            {
+                let rooms = {
+                    let mut dir = directory.lock().unwrap_or_else(|e| e.into_inner());
+                    let changed = dir.set_published_rooms(published);
+                    (changed || first_success).then(|| dir.list(""))
+                };
+                first_success = false;
+                if let Some(rooms) = rooms
+                    && events.send(HubEvent::Rooms(rooms)).await.is_err()
+                {
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = refresh.notified() => {}
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Sobe o cliente do Hub numa task: conecta, espera `READY`
     /// protocolVersion 1, manda `QUERY_ROOMS`, repete a cada ~3 s
     /// (refresh com a tela aberta), aplica anúncios verificados na
-    /// lista, poda salas velhas e reconecta com backoff. Para com
+    /// lista, sincroniza salas publicadas (`GET /published-rooms`),
+    /// poda salas velhas e reconecta com backoff. Para com
     /// [`HubHandle::stop`] ou quando o receptor de eventos cai.
     pub fn spawn_hub_client(url: Option<String>, events: mpsc::Sender<HubEvent>) -> HubHandle {
         let (commands, mut command_rx) = mpsc::channel::<HubCommand>(16);
         let fixture = url.is_some();
+        let published_url = published_rooms_url_for_hub(url.as_deref());
         let url = url.unwrap_or_else(|| ROOMS_WSS.to_string());
         let directory = Arc::new(Mutex::new(RoomDirectory::new()));
+        let refresh_published = Arc::new(tokio::sync::Notify::new());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        if let Some(published_url) = published_url {
+            tokio::spawn(published_rooms_sync(
+                published_url,
+                directory.clone(),
+                events.clone(),
+                refresh_published.clone(),
+                stop_rx,
+            ));
+        }
         if !fixture {
             for (name, broker) in MQTT_BROKERS {
                 tokio::spawn(mqtt_relay(
@@ -627,6 +798,7 @@ mod client {
                     .await
                     .is_err()
                 {
+                    let _ = stop_tx.send(true);
                     return;
                 }
                 let connected = connect(&url).await;
@@ -641,8 +813,13 @@ mod client {
                             _ = tokio::time::sleep(backoff) => {}
                             command = command_rx.recv() => {
                                 match command {
-                                    Some(HubCommand::Stop) | None => return,
-                                    Some(HubCommand::QueryNow) => {}
+                                    Some(HubCommand::Stop) | None => {
+                                        let _ = stop_tx.send(true);
+                                        return;
+                                    }
+                                    Some(HubCommand::QueryNow) => {
+                                        refresh_published.notify_one();
+                                    }
                                 }
                             }
                         }
@@ -690,8 +867,13 @@ mod client {
                         _ = tokio::time::sleep(backoff) => {}
                         command = command_rx.recv() => {
                             match command {
-                                Some(HubCommand::Stop) | None => return,
-                                Some(HubCommand::QueryNow) => {}
+                                Some(HubCommand::Stop) | None => {
+                                    let _ = stop_tx.send(true);
+                                    return;
+                                }
+                                Some(HubCommand::QueryNow) => {
+                                    refresh_published.notify_one();
+                                }
                             }
                         }
                     }
@@ -704,6 +886,7 @@ mod client {
                     .await
                     .is_err()
                 {
+                    let _ = stop_tx.send(true);
                     return;
                 }
                 if send(&mut sender, &query_rooms_message(now_ms()))
@@ -725,13 +908,24 @@ mod client {
                                 continue;
                             }
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                                let rooms = {
+                                let (rooms, refresh_pub) = {
                                     let mut directory = directory.lock().unwrap_or_else(|e| e.into_inner());
-                                    directory.apply(&value, now_ms()).then(|| directory.list(""))
+                                    let changed = directory.apply(&value, now_ms());
+                                    let refresh_pub = value.get("type").and_then(serde_json::Value::as_str)
+                                        == Some("UNREGISTER_ROOM")
+                                        && value
+                                            .get("roomId")
+                                            .and_then(serde_json::Value::as_str)
+                                            .is_some_and(|code| directory.has_published_room(code));
+                                    (changed.then(|| directory.list("")), refresh_pub)
                                 };
+                                if refresh_pub {
+                                    refresh_published.notify_one();
+                                }
                                 if let Some(rooms) = rooms
                                     && events.send(HubEvent::Rooms(rooms)).await.is_err()
                                 {
+                                    let _ = stop_tx.send(true);
                                     return;
                                 }
                             }
@@ -749,17 +943,22 @@ mod client {
                             if let Some(rooms) = rooms
                                 && events.send(HubEvent::Rooms(rooms)).await.is_err()
                             {
+                                let _ = stop_tx.send(true);
                                 return;
                             }
                         }
                         command = command_rx.recv() => {
                             match command {
                                 Some(HubCommand::QueryNow) => {
+                                    refresh_published.notify_one();
                                     if send(&mut sender, &query_rooms_message(now_ms())).await.is_err() {
                                         break;
                                     }
                                 }
-                                Some(HubCommand::Stop) | None => return,
+                                Some(HubCommand::Stop) | None => {
+                                    let _ = stop_tx.send(true);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -771,8 +970,13 @@ mod client {
                     _ = tokio::time::sleep(backoff) => {}
                     command = command_rx.recv() => {
                         match command {
-                            Some(HubCommand::Stop) | None => return,
-                            Some(HubCommand::QueryNow) => {}
+                            Some(HubCommand::Stop) | None => {
+                                let _ = stop_tx.send(true);
+                                return;
+                            }
+                            Some(HubCommand::QueryNow) => {
+                                refresh_published.notify_one();
+                            }
                         }
                     }
                 }
@@ -1123,5 +1327,137 @@ mod tests {
         });
         assert!(directory.apply(&close, now + 1_000));
         assert!(directory.is_empty());
+    }
+
+    #[test]
+    fn published_rooms_parse_merge_prune_and_url() {
+        let now = 1_765_000_000_000;
+        let owner_fp = identity().fingerprint();
+        let active_host_id =
+            "lira-ROOM-ACTIVE-1-s-0123456789abcdef0123456789abcdef-host".to_string();
+        let payload = serde_json::json!({
+            "rooms": [
+                {
+                    "id": "room-ROOM-0A06F583-E3AE-47F3-B274-78C6BDAF67C7",
+                    "code": "ROOM-0A06F583-E3AE-47F3-B274-78C6BDAF67C7",
+                    "name": "Espaço #1",
+                    "description": "Espaço virtual Lira",
+                    "color": "#3b82f6",
+                    "maxPlayers": 20,
+                    "zonesCount": 1,
+                    "createdAt": now - 5_000,
+                    "ownerKeyFp": owner_fp,
+                    "ownerName": "Player",
+                    "isServerPublished": true,
+                    "hostId": "",
+                    "hostName": "Player",
+                    "hostKeyFp": owner_fp,
+                    "playerCount": 0,
+                    "lastHeartbeat": now - 5_000
+                },
+                {
+                    "code": "ROOM-ACTIVE-1",
+                    "name": "Espaço Ativo",
+                    "description": "Com host",
+                    "color": "#22c55e",
+                    "maxPlayers": 25,
+                    "createdAt": now - 10_000,
+                    "ownerName": "Ana",
+                    "isServerPublished": true,
+                    "hostId": active_host_id,
+                    "hostName": "Ana",
+                    "hostKeyFp": other_identity().fingerprint(),
+                    "playerCount": 2,
+                    "lastHeartbeat": now
+                },
+                {
+                    "code": "codigo invalido com espaco",
+                    "name": "Ignorar"
+                }
+            ]
+        });
+
+        let parsed = crate::lira_compat::parse_published_rooms_response(&payload, now);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].is_server_published);
+        assert!(!parsed[0].has_active_host(), "0 online não tem host ativo");
+        assert!(parsed[0].host_peer_id.is_empty());
+        assert!(parsed[1].is_server_published);
+        assert!(parsed[1].has_active_host());
+        assert_eq!(parsed[1].host_peer_id, active_host_id);
+
+        let mut directory = RoomDirectory::new();
+        assert!(directory.set_published_rooms(parsed.clone()));
+        assert!(!directory.set_published_rooms(parsed), "idempotente");
+        assert_eq!(directory.len(), 2);
+
+        // Anúncio ao vivo de uma sala comum + anúncio ao vivo para Espaço #1.
+        let regular = serde_json::json!({
+            "type": "ANNOUNCE_ROOM",
+            "timestamp": now,
+            "roomInfo": {
+                "id": "room-VILA", "code": "VILA", "name": "Vila.Friends",
+                "hostId": "lira-VILA-host", "hostName": "hacidade",
+                "playerCount": 1, "maxPlayers": 20, "color": "#4c6ef5",
+                "createdAt": now - 1_000, "lastHeartbeat": now, "zonesCount": 1
+            }
+        });
+        assert!(directory.apply(&regular, now));
+        let rooms = directory.list("");
+        assert_eq!(rooms.len(), 3);
+        // Ordem: playerCount desc (2, 1, 0)
+        assert_eq!(rooms[0].name, "Espaço Ativo");
+        assert_eq!(rooms[1].name, "Vila.Friends");
+        assert_eq!(rooms[2].name, "Espaço #1");
+        assert!(rooms[2].is_server_published);
+
+        // Quando alguém entra em Espaço #1 e anuncia no relay, mescla o host ao vivo.
+        let live_published = serde_json::json!({
+            "type": "ANNOUNCE_ROOM",
+            "timestamp": now + 1_000,
+            "roomInfo": {
+                "id": "room-ROOM-0A06F583-E3AE-47F3-B274-78C6BDAF67C7",
+                "code": "ROOM-0A06F583-E3AE-47F3-B274-78C6BDAF67C7",
+                "name": "Espaço #1",
+                "hostId": "lira-ROOM-0A06F583-E3AE-47F3-B274-78C6BDAF67C7-s-abcdef0123456789abcdef0123456789-host",
+                "hostName": "Visitante",
+                "playerCount": 3, "maxPlayers": 20, "color": "#3b82f6",
+                "createdAt": now - 5_000, "lastHeartbeat": now + 1_000, "zonesCount": 1
+            }
+        });
+        assert!(directory.apply(&live_published, now + 1_000));
+        let merged = directory.list("Espaço #1");
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].is_server_published);
+        assert!(merged[0].has_active_host());
+        assert_eq!(merged[0].player_count, 3);
+        assert_eq!(merged[0].host_name, "Visitante");
+        assert_eq!(
+            merged[0].host_key_fp, None,
+            "relay unsigned não deve reaproveitar ownerKeyFp de outro host"
+        );
+
+        // Após prune de >20 s, salas ao vivo expiram, mas as publicadas no servidor permanecem.
+        assert!(directory.prune(now + 40_000));
+        let after_prune = directory.list("");
+        assert_eq!(after_prune.len(), 2);
+        let espaco1 = directory.list("Espaço #1");
+        assert_eq!(espaco1.len(), 1);
+        assert_eq!(espaco1[0].player_count, 0);
+        assert!(!espaco1[0].has_active_host());
+
+        // URL derivada do Hub (default, loopback e bloqueio fora de loopback).
+        assert_eq!(
+            published_rooms_url_for_hub(None).as_deref(),
+            Some(crate::lira_compat::PUBLISHED_ROOMS_HTTPS)
+        );
+        assert_eq!(
+            published_rooms_url_for_hub(Some("ws://127.0.0.1:45678/rooms")).as_deref(),
+            Some("http://127.0.0.1:45678/published-rooms")
+        );
+        assert_eq!(
+            published_rooms_url_for_hub(Some("wss://evil.example/rooms")),
+            None
+        );
     }
 }

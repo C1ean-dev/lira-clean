@@ -25,14 +25,76 @@ ligados ao Rust por uma pequena biblioteca JNI em `android/rust`.
 - Entrar numa sala do **Lira normal** colando o convite dele (`LIRA-ALL:`,
   `lira://join?invite=` ou link `/join#invite=`) no mesmo campo de convite:
   presença, chat cifrado de ponta a ponta, voz Opus com microfone/saída reais
-  do aparelho e indicador de tela recebida. O núcleo é o mesmo
+  do aparelho e tela recebida decodificada. O núcleo é o mesmo
   `src/lira_compat` validado no desktop (feature `lira-compat-transport`
   ligada em `android/rust/Cargo.toml`), com identidade P-256 própria
-  persistida no perfil. A mídia ainda não tem SFrame (`e2eeMedia: false`,
-  só DTLS-SRTP; a tela avisa). Compartilhar a tela do Android e hospedar
-  sala ficam fora. **Estado em 2026-12-08: pronto no código e testado no
-  host, APK ainda não compilado com essa integração** — compilar depois com
-  `scripts/Build-Android.ps1` ou o publicador local, como abaixo.
+  persistida no perfil. A mídia usa SFrame E2EE quando a sala negocia
+  (`e2ee_media` por par; a tela mostra “Mídia cifrada de ponta a ponta
+  (SFrame)” ou avisa quando algum par está sem). Na sala dá para escolher
+  o canal de voz (zonas/casas anunciadas) e o **canal de texto** (filtro e
+  envio no canal escolhido), ajustar o **volume por usuário** e o **volume
+  da live** (botão Volumes, 0–200%, mesmo roteamento de ganho do desktop),
+  **adicionar amigo** a partir do roster, **ir até um participante**
+  (teleporte) e conferir o **host verificado · SAS**. Na chamada do grupo
+  Clean também há volume por usuário e da live por participante, e a
+  descrição do perfil (bio) é editável em Configurações. Hospedar sala do
+  Lira fica fora.
+- **Salas disponíveis** (botão na tela inicial): mesma lista do desktop,
+  das mesmas três fontes — relay JSON `/rooms` do code.run, MQTT EMQX e
+  HiveMQ e `GET /published-rooms` do Servidor Lira — com badges de conexão
+  dos três relays, busca local e entrada pela lista (sala publicada sem
+  anfitrião ativo fica desabilitada com explicação). O Hub só conecta com a
+  tela aberta, para poupar bateria/dados.
+- **Amigos do Lira** (botão na tela inicial): código `u-…` próprio
+  (copiar/compartilhar), enviar pedido por código ou pelo roster da sala,
+  aceitar/recusar pedidos, presença online/na sala, DM cifrada com recibos
+  de entrega/leitura, entrar na sala do amigo (pelo anúncio do Hub ou via
+  `room-entry` cifrado) e remover amigo. O link de amigos é o mesmo do
+  desktop (PeerServer + WebRTC `json`, handshake E2EE com pin); pedidos/DMs
+  também chegam pela sala compat (`E2EE_DIRECT_ENVELOPE`) e pendências são
+  reenviadas quando o link autentica, como no desktop.
+- **Amigos Clean** (botão na tela inicial): amigos do grupo Clean
+  (libp2p, mesmo núcleo social do desktop) — adicionar pela lista de
+  Participantes de um grupo, aceitar pedidos, presença online/em chamada,
+  DM com histórico, **chamada privada 1:1** (iniciar pelo botão Ligar,
+  atender tocando no aviso de chamada privada, que abre a conversa do
+  amigo) e arquivos na DM. Na chamada privada valem os mesmos controles
+  da chamada do grupo (microfone, saída, volumes, live, tela e câmera).
+- **Arquivos** (botão + no compositor da sala e da DM Clean): enviar e
+  baixar anexos de até 100 MB pelo seletor do Android (SAF), com o mesmo
+  protocolo do desktop (`src/files.rs` no núcleo compartilhado,
+  `/lira-clean/chat-file/1` e `/2` com prova do convite e retomada).
+  Tocar em **Baixar** numa mensagem com anexo salva no destino escolhido.
+- **Compartilhar tela e câmera do aparelho**: na chamada do grupo/DM
+  Clean e na sala do Lira, **Compartilhar tela** (MediaProjection +
+  encoder AVC do aparelho, serviço de primeiro plano próprio) e
+  **Câmera** (frontal/traseira, permissão pedida na hora) publicam
+  H.264 até 640×480. Na sala do Lira a câmera é declarada como câmera
+  (`isCameraOff: false`, sem `isScreenSharing`); no grupo Clean tela e
+  câmera viajam na mesma trilha live do desktop, que não tem trilha de
+  câmera separada — quem recebe vê como transmissão ao vivo. Tela e
+  câmera são mutuamente exclusivas (uma trilha de vídeo).
+- **Assistir à tela na sala do Lira**: **Assistir à live** mostra a tela
+  compartilhada (H.264 decodificado no aparelho, tela cheia igual à live
+  do grupo). Tela em VP8/VP9 continua só no indicador textual, porque o
+  decodificador de vídeo do app é AVC.
+- **Avatar do perfil** (Configurações): escolher imagem (PNG/JPG/WebP
+  reduzida a 96×96 PNG; GIF até 512 KB como está, animado onde o
+  Android suporta), remover e ver o avatar próprio e dos amigos Clean
+  (rodapé, configurações e lista de amigos), nos mesmos limites do
+  desktop (`social::Avatar`, PNG/GIF até 512 KB).
+- **Voz e áudio** (Configurações): rota de áudio (automática,
+  alto-falante, ouvido, Bluetooth, fone com fio), volume da saída e
+  ganho do microfone (0–200%), supressão de ruído e cancelamento de eco
+  do aparelho e atenuação enquanto fala — mesmas preferências do perfil
+  do desktop (`social::Audio`), aplicadas na chamada atual e nas
+  próximas. Efeitos sonoros do desktop não têm equivalente no Android.
+- **Conta** (botão na tela inicial): entrar, criar conta com confirmação
+  por código de e-mail, recuperar senha (código + nova senha), sair e
+  sincronizar agora, pelo mesmo proxy `/account` do desktop. O sync toca só
+  `profile` e `friend:*`; outros itens da conta e chaves E2EE nunca são
+  lidos nem apagados. Nome e código de amigo restaurados da conta são
+  adotados no perfil local.
 
 O relay público começa desativado no celular para poupar bateria e dados. A
 O serviço de sinalização no code.run continua como catálogo inicial, sem ser um requisito quando há convites e
@@ -68,8 +130,12 @@ Parar a transmissão, trocar a fonte ou sair da chamada limpa a imagem e as
 estatísticas; quadros de uma decodificação anterior são descartados.
 A distribuição da live pela árvore P2P permanece ativa automaticamente fora de
 redes móveis (Wi-Fi/Ethernet) e é desativada automaticamente em dados móveis.
-Arquivos, câmera, iniciar uma transmissão de tela e chamadas privadas Android
-ficam fora desta versão. Ao entrar em um grupo, o Android recebe o histórico que os outros
+Ressalvas honestas: compartilhar tela/câmera, rota Bluetooth e o
+decodificador da tela compat dependem do aparelho (MediaProjection,
+MediaCodec, Camera2) e precisam de validação em aparelho real; o
+encoder prefere H.264 High (exigido pela trilha live do grupo Clean) e
+aparelhos sem esse perfil podem não publicar no grupo, embora a sala do
+Lira aceite o H.264 codificado. Ao entrar em um grupo, o Android recebe o histórico que os outros
 participantes atualizados ainda têm em memória, com até 100 mensagens por sala
 em cada nó.
 

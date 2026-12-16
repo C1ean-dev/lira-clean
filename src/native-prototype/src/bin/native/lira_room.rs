@@ -7,11 +7,13 @@
 //! enfileirados para a UI decodificar (H.264 Annex-B via FFmpeg, ver
 //! `avc::Decoder::new_annex_b`) e mostrar a tela compartilhada.
 //!
-//! A mídia continua sem SFrame (`e2eeMedia: false`): a UI avisa. O chat
-//! de grupo é cifrado de ponta a ponta (Sender Keys), como no Android.
+//! A mídia usa SFrame (AES-256-GCM por frame) e prova DTLS assinada
+//! (`E2EE_CALL_SIGNAL`) quando a sessão E2EE com o par está estabelecida,
+//! espelhando o Lira normal; o chat de grupo é cifrado de ponta a ponta
+//! (Sender Keys).
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
@@ -42,9 +44,21 @@ const MAX_MEDIA_PEERS: usize = 64;
 /// Frames de vídeo aguardando decodificação na UI (tempo real: o excesso
 /// descarta os mais antigos, mantendo o último keyframe quando possível).
 const MAX_PENDING_FRAMES: usize = 24;
-/// 200 ms a 48 kHz por par; excesso descarta o mais antigo.
-const MAX_PLAYBACK_SAMPLES_PER_PEER: usize = 9_600;
-const MAX_PLAYBACK_PEERS: usize = 32;
+/// Teto do buffer de jitter de áudio por trilha: 240 ms a 48 kHz.
+const MAX_PLAYBACK_SAMPLES_PER_PEER: usize = 11_520;
+/// Pré-buffer inicial antes de iniciar reprodução (60 ms a 48 kHz).
+const PLAYBACK_PRIME_SAMPLES: usize = 2_880;
+/// Pré-buffer após underrun (40 ms a 48 kHz) para retomar sem novo clique.
+const PLAYBACK_REPRIME_SAMPLES: usize = 1_920;
+/// Alvo de latência ao descartar excesso acumulado (80 ms a 48 kHz).
+const PLAYBACK_TARGET_TRIM_SAMPLES: usize = 3_840;
+/// Rampa suave de 2 ms (96 amostras a 48 kHz) para evitar estalos em
+/// início, underrun ou descarte de excesso.
+const PLAYBACK_FADE_SAMPLES: usize = 96;
+/// Mantém o estado da trilha de áudio por 5 s sem pacotes antes de limpar.
+const PLAYBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PLAYBACK_PEERS: usize = 64;
+const VOICE_LEVEL_UPDATE_INTERVAL: Duration = Duration::from_millis(40);
 const IDENTITY_FILE: &str = "lira-compat-identity.bin";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -162,6 +176,8 @@ pub struct RosterEntry {
     /// Onde a pessoa está no mapa do Lira: "em uma casa", "numa zona"
     /// ou `None` no corredor. A seleção da chamada usa `State::voice_areas`.
     pub place: Option<&'static str>,
+    pub zone_id: Option<String>,
+    pub house_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -186,6 +202,19 @@ pub struct PendingFrame {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone)]
+pub struct IncomingDirectMessage {
+    pub peer_id: String,
+    pub game_id: Option<String>,
+    pub message: Value,
+}
+
+#[derive(Clone)]
+pub struct IncomingDirectReceipt {
+    pub game_id: Option<String>,
+    pub receipt: Value,
+}
+
 #[derive(Default)]
 pub struct State {
     pub active: bool,
@@ -200,8 +229,7 @@ pub struct State {
     pub voice_areas: Vec<VoiceArea>,
     pub channels: Vec<ChannelEntry>,
     pub messages: Vec<MessageEntry>,
-    /// Pares de mídia conectados (peer, tipo) e se a mídia é E2EE
-    /// (hoje sempre `false`: sem SFrame).
+    /// Pares de mídia conectados (peer, tipo) e se a mídia é E2EE (SFrame).
     pub media_peers: Vec<(String, String, bool)>,
     /// Nível de voz recebido por par (RMS + instante da última amostra).
     pub voice_levels: BTreeMap<String, (f64, Instant)>,
@@ -209,6 +237,8 @@ pub struct State {
     pub screen_peer: Option<String>,
     pub screen_codec: Option<String>,
     pub pending_frames: VecDeque<PendingFrame>,
+    pub pending_dms: VecDeque<IncomingDirectMessage>,
+    pub pending_receipts: VecDeque<IncomingDirectReceipt>,
     pub sharing: bool,
     pub error: Option<String>,
 }
@@ -237,52 +267,233 @@ impl State {
     }
 }
 
-/// Buffer de reprodução da voz recebida: uma fila por par, somadas na
-/// mixagem (mesma regra do Android).
-#[derive(Default)]
-struct Playback {
-    peers: BTreeMap<String, VecDeque<i16>>,
+fn base_peer_id(stream_key: &str) -> &str {
+    stream_key
+        .split_once("::")
+        .map_or(stream_key, |(base, _)| base)
 }
 
-impl Playback {
-    fn push(&mut self, peer_id: &str, samples: &[i16]) {
-        if peer_id.is_empty() || peer_id.len() > 512 || samples.is_empty() {
-            return;
+fn pcm_rms(samples: &[i16]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let energy = samples
+        .iter()
+        .map(|sample| {
+            let value = f64::from(*sample) / 32_768.0;
+            value * value
+        })
+        .sum::<f64>()
+        / samples.len() as f64;
+    energy.sqrt()
+}
+
+struct PeerJitterStream {
+    queue: VecDeque<i16>,
+    primed: bool,
+    prime_target: usize,
+    fade_in_remaining: usize,
+    last_sample: f32,
+    fade_out_start: f32,
+    fade_out_remaining: usize,
+    last_push: Instant,
+}
+
+impl PeerJitterStream {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(MAX_PLAYBACK_SAMPLES_PER_PEER),
+            primed: false,
+            prime_target: PLAYBACK_PRIME_SAMPLES,
+            fade_in_remaining: 0,
+            last_sample: 0.0,
+            fade_out_start: 0.0,
+            fade_out_remaining: 0,
+            last_push: Instant::now(),
         }
-        if !self.peers.contains_key(peer_id) && self.peers.len() >= MAX_PLAYBACK_PEERS {
-            return;
-        }
-        let queue = self.peers.entry(peer_id.to_string()).or_default();
-        let accepted = samples.len().min(MAX_PLAYBACK_SAMPLES_PER_PEER);
-        let samples = &samples[samples.len() - accepted..];
-        let overflow = (queue.len() + accepted).saturating_sub(MAX_PLAYBACK_SAMPLES_PER_PEER);
-        if overflow > 0 {
-            let drain = overflow.min(queue.len());
-            queue.drain(..drain);
-        }
-        queue.extend(samples.iter().copied());
     }
 
-    fn mix_into(&mut self, output: &mut [f32], muted: bool) {
-        for queue in self.peers.values_mut() {
-            let count = queue.len().min(output.len());
-            for slot in &mut output[..count] {
-                if let Some(sample) = queue.pop_front()
-                    && !muted
-                {
-                    *slot += f32::from(sample) / 32_768.0;
+    fn push(&mut self, samples: &[i16]) {
+        self.last_push = Instant::now();
+        let accepted = samples.len().min(MAX_PLAYBACK_SAMPLES_PER_PEER);
+        let samples = &samples[samples.len() - accepted..];
+        if self.queue.len() + accepted > MAX_PLAYBACK_SAMPLES_PER_PEER {
+            let keep = PLAYBACK_TARGET_TRIM_SAMPLES.saturating_sub(accepted);
+            let drain = self.queue.len().saturating_sub(keep);
+            if drain > 0 {
+                self.queue.drain(..drain);
+                if self.primed {
+                    self.fade_in_remaining = PLAYBACK_FADE_SAMPLES;
                 }
             }
         }
-        self.peers.retain(|_, queue| !queue.is_empty());
+        self.queue.extend(samples.iter().copied());
     }
 
-    fn remove_peer(&mut self, peer_id: &str) {
-        self.peers.remove(peer_id);
+    fn mix_into(&mut self, output: &mut [f32], muted: bool, gain: f32) {
+        if !self.primed {
+            if self.queue.len() >= self.prime_target {
+                self.primed = true;
+                self.fade_in_remaining = PLAYBACK_FADE_SAMPLES;
+                self.fade_out_remaining = 0;
+            } else {
+                self.apply_fade_out(output, muted);
+                return;
+            }
+        }
+        let gain = gain.clamp(0.0, 2.0);
+        for (index, slot) in output.iter_mut().enumerate() {
+            if let Some(sample) = self.queue.pop_front() {
+                let mut value = (f32::from(sample) / 32_768.0) * gain;
+                if self.fade_in_remaining > 0 {
+                    let step = PLAYBACK_FADE_SAMPLES - self.fade_in_remaining;
+                    value *= step as f32 / PLAYBACK_FADE_SAMPLES as f32;
+                    self.fade_in_remaining -= 1;
+                }
+                self.last_sample = value;
+                if !muted {
+                    *slot += value;
+                }
+            } else {
+                // Underrun: faz rampa suave até zero em vez de cortar seco
+                // (evita estalo/craquelado) e exige novo pré-buffer de 40 ms.
+                self.primed = false;
+                self.prime_target = PLAYBACK_REPRIME_SAMPLES;
+                self.fade_out_start = self.last_sample;
+                self.fade_out_remaining = PLAYBACK_FADE_SAMPLES;
+                self.last_sample = 0.0;
+                self.apply_fade_out(&mut output[index..], muted);
+                break;
+            }
+        }
+    }
+
+    fn apply_fade_out(&mut self, output: &mut [f32], muted: bool) {
+        for slot in output {
+            if self.fade_out_remaining == 0 {
+                break;
+            }
+            let ratio = self.fade_out_remaining as f32 / PLAYBACK_FADE_SAMPLES as f32;
+            let value = self.fade_out_start * ratio;
+            self.fade_out_remaining -= 1;
+            if !muted {
+                *slot += value;
+            }
+        }
+    }
+}
+
+/// Buffer de reprodução da voz e áudio de live recebidos: uma trilha com
+/// jitter buffer por `(peer, tipo)` (`main` e `live-voice` separados), com
+/// controle de volume individual por usuário e volume separado para a live.
+struct Playback {
+    peers: BTreeMap<String, PeerJitterStream>,
+    peer_volumes: BTreeMap<String, f32>,
+    live_volume: f32,
+    screen_peer: Option<String>,
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        Self {
+            peers: BTreeMap::new(),
+            peer_volumes: BTreeMap::new(),
+            live_volume: 1.0,
+            screen_peer: None,
+        }
+    }
+}
+
+impl Playback {
+    fn peer_volume(&self, peer_id: &str) -> f32 {
+        self.peer_volumes.get(peer_id).copied().unwrap_or(1.0)
+    }
+
+    fn set_peer_volume(&mut self, peer_id: &str, gain: f32) {
+        if peer_id.is_empty() || peer_id.len() > 512 {
+            return;
+        }
+        let gain = gain.clamp(0.0, 2.0);
+        if (gain - 1.0).abs() < 0.005 {
+            self.peer_volumes.remove(peer_id);
+        } else {
+            self.peer_volumes.insert(peer_id.to_string(), gain);
+        }
+    }
+
+    fn live_volume(&self) -> f32 {
+        self.live_volume
+    }
+
+    fn set_live_volume(&mut self, gain: f32) {
+        self.live_volume = gain.clamp(0.0, 2.0);
+    }
+
+    fn set_screen_peer(&mut self, peer_id: Option<String>) {
+        self.screen_peer = peer_id;
+    }
+
+    fn push(&mut self, stream_key: &str, samples: &[i16]) {
+        if stream_key.is_empty() || stream_key.len() > 512 || samples.is_empty() {
+            return;
+        }
+        if !self.peers.contains_key(stream_key) && self.peers.len() >= MAX_PLAYBACK_PEERS {
+            return;
+        }
+        self.peers
+            .entry(stream_key.to_string())
+            .or_insert_with(PeerJitterStream::new)
+            .push(samples);
+    }
+
+    fn mix_into(&mut self, output: &mut [f32], muted: bool) {
+        let live_voice_bases: BTreeSet<String> = self
+            .peers
+            .keys()
+            .filter_map(|key| key.strip_suffix("::live-voice").map(str::to_string))
+            .collect();
+        let peer_volumes = self.peer_volumes.clone();
+        let live_volume = self.live_volume;
+        let screen_peer = self.screen_peer.clone();
+        for (stream_key, stream) in &mut self.peers {
+            let gain = if let Some(base) = stream_key.strip_suffix("::live-voice") {
+                peer_volumes.get(base).copied().unwrap_or(1.0)
+            } else if screen_peer.as_deref() == Some(stream_key.as_str())
+                || live_voice_bases.contains(stream_key)
+            {
+                live_volume
+            } else {
+                peer_volumes.get(stream_key).copied().unwrap_or(1.0)
+            };
+            stream.mix_into(output, muted, gain);
+        }
+        if !muted {
+            for slot in output {
+                *slot = slot.clamp(-1.0, 1.0);
+            }
+        }
+        let now = Instant::now();
+        self.peers.retain(|_, stream| {
+            !stream.queue.is_empty()
+                || stream.fade_out_remaining > 0
+                || now.saturating_duration_since(stream.last_push) < PLAYBACK_IDLE_TIMEOUT
+        });
+    }
+
+    fn remove_stream(&mut self, peer_id: &str, kind: &str) {
+        if kind == "main" {
+            self.peers.remove(peer_id);
+            if self.screen_peer.as_deref() == Some(peer_id) {
+                self.screen_peer = None;
+            }
+        } else {
+            self.peers.remove(&format!("{peer_id}::{kind}"));
+        }
     }
 
     fn clear(&mut self) {
         self.peers.clear();
+        self.screen_peer = None;
     }
 }
 
@@ -313,8 +524,18 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                     } else {
                         None
                     },
+                    zone_id: player.position.zone_id.map(|id| capped(&id, 512)),
+                    house_id: player.position.house_id.map(|id| capped(&id, 512)),
                 })
                 .collect();
+            let sharing_peer = state
+                .roster
+                .iter()
+                .find(|player| player.is_screen_sharing)
+                .map(|player| player.id.clone());
+            if state.screen_peer.is_none() || sharing_peer.is_none() {
+                playback.set_screen_peer(state.screen_peer.clone().or(sharing_peer));
+            }
         }
         GuestEvent::VoiceAreas(areas) => state.voice_areas = areas,
         GuestEvent::Channels(channels) => {
@@ -379,7 +600,9 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
             keyframe,
             data,
         } => {
-            state.screen_peer = Some(capped(&peer_id, 512));
+            let capped_peer = capped(&peer_id, 512);
+            state.screen_peer = Some(capped_peer.clone());
+            playback.set_screen_peer(Some(capped_peer));
             state.screen_codec = Some(capped(&codec, 64));
             if state.pending_frames.len() >= MAX_PENDING_FRAMES {
                 // Tempo real: descarta até o próximo keyframe (ou tudo,
@@ -399,17 +622,10 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
         }
         GuestEvent::MediaVoicePcm { peer_id, samples } => {
             if !samples.is_empty() {
-                let energy = samples
-                    .iter()
-                    .map(|sample| {
-                        let value = f64::from(*sample) / 32_768.0;
-                        value * value
-                    })
-                    .sum::<f64>()
-                    / samples.len() as f64;
-                state
-                    .voice_levels
-                    .insert(capped(&peer_id, 512), (energy.sqrt(), Instant::now()));
+                state.voice_levels.insert(
+                    capped(base_peer_id(&peer_id), 512),
+                    (pcm_rms(&samples), Instant::now()),
+                );
             }
             playback.push(&peer_id, &samples);
         }
@@ -417,13 +633,42 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
             state
                 .media_peers
                 .retain(|peer| !(peer.0 == peer_id && peer.1 == kind));
-            if state.screen_peer.as_deref() == Some(peer_id.as_str()) {
+            if kind == "main" && state.screen_peer.as_deref() == Some(peer_id.as_str()) {
                 state.screen_peer = None;
                 state.screen_codec = None;
                 state.pending_frames.clear();
             }
-            state.voice_levels.remove(&peer_id);
-            playback.remove_peer(&peer_id);
+            if !state.media_peers.iter().any(|peer| peer.0 == peer_id) {
+                state.voice_levels.remove(&peer_id);
+            }
+            playback.remove_stream(&peer_id, &kind);
+        }
+        GuestEvent::DirectMessage {
+            peer_id,
+            game_id,
+            message,
+        } => {
+            if state.pending_dms.len() >= 256 {
+                state.pending_dms.pop_front();
+            }
+            state.pending_dms.push_back(IncomingDirectMessage {
+                peer_id: capped(&peer_id, 512),
+                game_id: game_id.as_deref().map(|id| capped(id, 64)),
+                message,
+            });
+        }
+        GuestEvent::DirectReceipt {
+            peer_id: _,
+            game_id,
+            receipt,
+        } => {
+            if state.pending_receipts.len() >= 256 {
+                state.pending_receipts.pop_front();
+            }
+            state.pending_receipts.push_back(IncomingDirectReceipt {
+                game_id: game_id.as_deref().map(|id| capped(id, 64)),
+                receipt,
+            });
         }
         GuestEvent::System(text) => {
             let content = capped(text.trim(), 512);
@@ -599,9 +844,31 @@ impl Session {
                         }
                         return;
                     }
+                    let mut last_voice_level_ui: BTreeMap<String, Instant> = BTreeMap::new();
                     while let Some(event) = events.recv().await {
                         if !current(generation) {
                             break;
+                        }
+                        // Caminho rápido de áudio: empurra no jitter buffer sem
+                        // esperar a trava da UI (`state`), evitando engasgos/estalos
+                        // enquanto um frame de vídeo ou a interface redesenha.
+                        if let GuestEvent::MediaVoicePcm { peer_id, samples } = event {
+                            lock(&playback).push(&peer_id, &samples);
+                            if !samples.is_empty() {
+                                let key = capped(base_peer_id(&peer_id), 512);
+                                let now = Instant::now();
+                                let due = last_voice_level_ui.get(&key).is_none_or(|at| {
+                                    now.saturating_duration_since(*at)
+                                        >= VOICE_LEVEL_UPDATE_INTERVAL
+                                });
+                                if due && let Ok(mut guard) = state.try_lock() {
+                                    guard
+                                        .voice_levels
+                                        .insert(key.clone(), (pcm_rms(&samples), now));
+                                    last_voice_level_ui.insert(key, now);
+                                }
+                            }
+                            continue;
                         }
                         let closed = matches!(event, GuestEvent::Closed(_));
                         apply_event(&mut lock(&state), &mut lock(&playback), event);
@@ -708,6 +975,80 @@ impl Session {
         }
     }
 
+    pub fn teleport_to_peer(&self, peer_id: &str) {
+        if let Some(handle) = lock(&self.handle).clone()
+            && let Err(error) = handle.teleport_to_peer(peer_id.to_string())
+        {
+            lock(&self.state).error = Some(error.to_string());
+        }
+    }
+
+    pub fn peer_volume(&self, peer_id: &str) -> u16 {
+        (lock(&self.playback).peer_volume(peer_id) * 100.0).round() as u16
+    }
+
+    pub fn set_peer_volume(&self, peer_id: &str, percent: u16) {
+        let clamped = percent.min(200);
+        lock(&self.playback).set_peer_volume(peer_id, f32::from(clamped) / 100.0);
+    }
+
+    pub fn live_volume(&self) -> u16 {
+        (lock(&self.playback).live_volume() * 100.0).round() as u16
+    }
+
+    pub fn set_live_volume(&self, percent: u16) {
+        let clamped = percent.min(200);
+        lock(&self.playback).set_live_volume(f32::from(clamped) / 100.0);
+    }
+
+    pub fn drain_direct_messages(
+        &self,
+    ) -> (Vec<IncomingDirectMessage>, Vec<IncomingDirectReceipt>) {
+        let mut state = lock(&self.state);
+        (
+            state.pending_dms.drain(..).collect(),
+            state.pending_receipts.drain(..).collect(),
+        )
+    }
+
+    pub fn room_user_ids(&self) -> BTreeMap<String, String> {
+        let state = lock(&self.state);
+        if !state.active {
+            return BTreeMap::new();
+        }
+        state
+            .roster
+            .iter()
+            .filter_map(|player| {
+                player
+                    .game_id
+                    .as_ref()
+                    .map(|game_id| (game_id.clone(), player.id.clone()))
+            })
+            .collect()
+    }
+
+    pub fn send_direct_message(&self, runtime: &Handle, peer_id: &str, message: Value) -> bool {
+        let Some(handle) = lock(&self.handle).clone() else {
+            return false;
+        };
+        let peer_id = peer_id.to_string();
+        runtime.spawn(async move {
+            let _ = handle.send_direct_message(&peer_id, message).await;
+        });
+        true
+    }
+
+    pub fn send_direct_receipt(&self, runtime: &Handle, peer_id: &str, receipt: Value) {
+        let Some(handle) = lock(&self.handle).clone() else {
+            return;
+        };
+        let peer_id = peer_id.to_string();
+        runtime.spawn(async move {
+            let _ = handle.send_direct_receipt(&peer_id, receipt).await;
+        });
+    }
+
     /// Liga/desliga o microfone real (a captura é da UI; aqui só o
     /// estado republicado via `PLAYER_UPDATE`).
     pub fn set_microphone(&self, runtime: &Handle, enabled: bool) {
@@ -755,7 +1096,11 @@ impl Session {
                 codec: VideoCodec::H264,
                 data: frame.annex_b.to_vec(),
                 keyframe: frame.keyframe,
-                duration: Duration::from_millis(80),
+                // Mesmo ritmo da captura (`SHARE_FRAME_INTERVAL` em
+                // video.rs). O valor antigo, 80 ms, marcava o RTP como
+                // 12,5 fps e o Lira normal usava isso para dimensionar
+                // o buffer de jitter e o ritmo de exibição.
+                duration: Duration::from_millis(33),
             };
             let handle = handle.clone();
             runtime.spawn(async move {
@@ -854,6 +1199,78 @@ mod tests {
                 .pending_frames
                 .back()
                 .is_some_and(|frame| frame.keyframe)
+        );
+    }
+
+    #[test]
+    fn playback_separates_main_and_live_voice_and_fades_underrun() {
+        let mut playback = Playback::default();
+        // Empurra 60 ms em `peer` (main) e 60 ms em `peer::live-voice` em paralelo.
+        let main_pcm = vec![8_192_i16; PLAYBACK_PRIME_SAMPLES];
+        let live_pcm = vec![8_192_i16; PLAYBACK_PRIME_SAMPLES];
+        playback.push("peer-a", &main_pcm);
+        playback.push("peer-a::live-voice", &live_pcm);
+
+        // Após a rampa de fade-in (96 amostras), ambas as trilhas somam ~0.5
+        // em vez de intercalar sequencialmente na mesma fila.
+        let mut out = vec![0.0_f32; 480];
+        playback.mix_into(&mut out, false);
+        assert!(out[0].abs() < 0.01, "deve iniciar com rampa suave");
+        assert!(
+            (out[200] - 0.5).abs() < 0.02,
+            "main + live-voice devem mixar em paralelo (esperado ~0.5, veio {})",
+            out[200]
+        );
+
+        // Drena o restante até causar underrun e confirma rampa suave (sem queda brusca).
+        let mut tail = vec![0.0_f32; PLAYBACK_PRIME_SAMPLES];
+        playback.mix_into(&mut tail, false);
+        let underrun_idx = PLAYBACK_PRIME_SAMPLES - 480;
+        assert!(
+            tail[underrun_idx] > 0.4,
+            "início do fade-out deve partir do nível anterior"
+        );
+        assert!(
+            tail[underrun_idx + PLAYBACK_FADE_SAMPLES / 2] > 0.1
+                && tail[underrun_idx + PLAYBACK_FADE_SAMPLES / 2] < 0.4,
+            "meio do fade-out deve decair suavemente"
+        );
+        assert_eq!(tail[underrun_idx + PLAYBACK_FADE_SAMPLES + 1], 0.0);
+
+        // Remover apenas live-voice mantém main intacta.
+        playback.push("peer-a", &main_pcm);
+        playback.push("peer-a::live-voice", &live_pcm);
+        playback.remove_stream("peer-a", "live-voice");
+        assert!(playback.peers.contains_key("peer-a"));
+        assert!(!playback.peers.contains_key("peer-a::live-voice"));
+    }
+
+    #[test]
+    fn playback_applies_independent_user_voice_and_live_volumes() {
+        let mut playback = Playback::default();
+        let pcm = vec![8_192_i16; PLAYBACK_PRIME_SAMPLES]; // 0.25 amplitude
+        playback.set_screen_peer(Some("sharer".into()));
+        playback.set_live_volume(0.2); // 20% live -> 0.05
+        playback.set_peer_volume("sharer", 1.6); // 160% voice -> 0.40
+        playback.push("sharer", &pcm); // live audio (main while screen sharing)
+        playback.push("sharer::live-voice", &pcm); // sharer's mic
+
+        let mut out = vec![0.0_f32; 480];
+        playback.mix_into(&mut out, false);
+        assert!(
+            (out[200] - 0.45).abs() < 0.02,
+            "live (0.05) + voz (0.40) devem somar ~0.45, veio {}",
+            out[200]
+        );
+
+        // Silenciar a live mantém apenas a voz do apresentador.
+        playback.set_live_volume(0.0);
+        let mut out2 = vec![0.0_f32; 480];
+        playback.mix_into(&mut out2, false);
+        assert!(
+            (out2[200] - 0.40).abs() < 0.02,
+            "com live silenciada deve tocar só a voz (~0.40), veio {}",
+            out2[200]
         );
     }
 }

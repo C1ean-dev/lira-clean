@@ -36,6 +36,20 @@ só em variáveis de ambiente do servidor, que devolve credenciais efêmeras.
   `PLAYER_JOIN`, roster/canais, heartbeat/ack, chat de grupo cifrado
   (handshake pairwise via relay do host com cada participante) e mídia
   mesh (abaixo).
+
+  A entrada tenta os mesmos tiers de sinalização do Lira
+  (`SIGNALING_TIERS = ['render', 'public']`): o host registra o peer id
+  num único servidor ao criar a sala e pode ter caído do `render`
+  (`p01--lira--…code.run`) para o `public` (`0.peerjs.com`) em
+  `tryNextTier` (`PeerManager.ts:1497-1532`). Se o host não está no
+  `render`, o OFFER fica numa fila de destino inexistente e o PeerServer
+  devolve `EXPIRE` em ~5 s — sem fallback a entrada morria com "host não
+  respondeu (EXPIRE do PeerServer)" mesmo com a sala viva no outro
+  servidor. Só erros de "host ausente neste servidor" (EXPIRE, LEAVE,
+  timeout de ANSWER) caem para o próximo tier; `ID-TAKEN`/TLS/SDP são
+  definitivos. O `Host` do handshake leva a porta, mas o nome do
+  certificado TLS vai sem ela: o SNI rejeita `host:porta` com "nome TLS
+  inválido" antes de qualquer OFFER.
 - `src/lira_compat/media.rs` — peças de mídia testáveis: SDP de voz
   Opus (FEC/DTX, porta do `opusVoiceSdp.ts`), preferência de vídeo
   H264 > VP9 > VP8, sinalização PeerJS `media` + embutida
@@ -67,46 +81,67 @@ chat de grupo cifrado de ponta a ponta (Sender Keys), heartbeat e saída
 limpa. Do mapa sincronizado pelo host, o cliente nativo guarda apenas
 os identificadores e nomes das áreas de voz. Não renderiza mapa nem assets.
 
-### Entrar numa chamada em uma casa
+### Entrar numa chamada em uma zona ou casa
 
-No Windows, selecione a casa em **Canais de voz**. No Android, toque em
-**Voz** e escolha a casa. Os nomes dos ocupantes aparecem junto ao local.
-Se a pessoa estiver num cômodo, escolha **Casa · Cômodo**. Para voltar,
-selecione **Corredor Geral**. A escolha da voz é independente do chat.
-Na interface web, escolha a casa na lista de canais e use **Entrar na chamada**.
+No Windows, selecione a zona ou casa em **Canais de voz**. No Android,
+toque em **Voz** e escolha o local. Os nomes dos ocupantes aparecem junto
+ao local. Se a pessoa estiver num cômodo, escolha **Casa · Cômodo**. Para
+voltar, selecione **Corredor Geral**. A escolha da voz é independente do
+chat. Na interface web, escolha a zona ou casa na lista de canais e use
+**Entrar na chamada**.
 
-O Lira identifica a casa por `currentHouseId` e sua área principal por
-`currentZoneId = house-zone-<id>`. Um cômodo usa o próprio ID de zona.
-Se o mapa ultrapassar o limite do canal JSON, o cliente nativo usa a
-presença para mostrar as casas ocupadas pelo ID, junto aos nomes das
-pessoas. Nesse caso, uma casa vazia pode não aparecer até alguém entrar.
+O canal de dados da sala usa `serialization: "binary"` (BinaryPack do
+PeerJS com remontagem de chunks acima de 16.300 bytes), recebendo o
+`MAP_SYNC` completo e edições ao vivo (`MAP_EDIT` e `ROOM_LOCK_TOGGLE`).
+Para manter baixo consumo, apenas os metadados de voz (`zones`, casas em
+`furniture` e `houseInteriors.{name, zones}`) são materializados; grades
+de pisos/paredes e `CUSTOM_ASSETS_SYNC` são pulados no decoder. O Lira
+identifica a casa por `currentHouseId` e sua área principal por
+`currentZoneId = house-zone-<id>`, enquanto zonas comuns usam apenas
+`currentZoneId`. Se a presença chegar antes do mapa, o cliente mostra as
+zonas e casas ocupadas até o `MAP_SYNC` completar.
 
 Voz/tela mesh: aceita e inicia chamadas PeerJS `media` com participantes
 elegíveis (mesma casa e zona ou corredor a ≤10 tiles), negociação
 OFFER/ANSWER/CANDIDATE embutida no data
 channel do host (`__liraSignal`, com hello de registro do link; o host
 encaminha entre convidados) e/ou pelo PeerServer, glare pela comparação
-de ids do Lira e chamada auxiliar `live-voice` aceita. Voz Opus 48 kHz
-FEC/DTX: envia tom sintético (`--voice-tone`) ou silêncio, recebe
+de ids do Lira e chamada auxiliar `live-voice` — aceita e também
+discada ao compartilhar tela, porque o Lira move o microfone para ela
+enquanto a tela viaja no `main` (`PeerManager.ts:3732-3750`). Voz Opus
+48 kHz FEC/DTX: envia tom sintético (`--voice-tone`) ou silêncio, recebe
 decodificando e medindo RMS/pico. Tela: recebe vídeo (pacotes/frames/
 keyframes, frames codificados H264 Annex-B/VP8 via
 `GuestEvent::MediaVideoFrame` com `emit_video_frames`) e envia tela
 sintética H264 (`--screen-test`, ffmpeg externo) ou frames codificados
 da API (`send_screen_frame`; captura/encode de produção no
 native-prototype), declarando `isScreenSharing` via `PLAYER_UPDATE`.
+O `fmtp` H.264 anunciado é High (`profile-level-id=64001f`), que é o
+perfil que o codificador do Clean realmente produz e o que o
+`getH264ProfileScore` do Lira prefere.
 Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
+
+Ao entrar na sala, o convidado se posiciona junto ao host — corredor
+quando o host está no corredor, ou a mesma zona **e casa** quando o host
+está dentro de uma zona ou casa. Sem isso o convidado ficava sem zona,
+logo inelegível no `arePlayersCallEligible` do Lira, e o host com
+`enforceAuthorization` descartava a chamada: era a assimetria "o Lira
+escuta o Clean, o Clean não escuta o Lira".
 
 ## O que falta
 
 - Hospedar sala (host estrela, MAP_SYNC, moderação) — hoje só convidado.
-- **SFrame/mídia E2EE**: não implementado. O cliente anuncia
-  honestamente `e2eeMedia: false` nas chamadas que disca (o Lira aceita
-  com alerta; só DTLS-SRTP protege a mídia) e recusa chamada recebida
-  com `e2eeMedia: true`, rediscando com `false`. Nunca anunciar `true`
-  sem transformar os frames. Pendência de segurança explícita.
-- Áudio de tela separado + chamada `live-voice` de saída ao compartilhar
-  (hoje a voz vai na chamada principal junto do vídeo), VP9 só conta
-  frames (sem reconstruir bitstream), tela enviada só H264.
+- **SFrame/mídia E2EE**: implementado em `src/lira_compat/sframe.rs` e
+  integrado ao transporte (`e2eeMedia: true` com AES-256-GCM por frame —
+  Opus, H.264 Annex-B com escape RBSP 0x03 e VP8/VP9 — + prova DTLS
+  assinada `E2EE_CALL_SIGNAL` compatível com `mediaE2ee.ts` do Lira).
+  Se algum par remoto negociar sem SFrame, o cliente sinaliza isso na UI.
+- Áudio de tela separado (o áudio do sistema da tela ainda não é
+  capturado/enviado; só a voz), VP9 só conta frames (sem reconstruir
+  bitstream), tela enviada só H264.
+- Bitrate da tela é fixo (2,5 Mbps, `-b:v` em `avc.rs`); o REMB/TWCC do
+  Lira normal não realimenta o encoder — o `webrtc` 0.14 não expõe limite
+  de bitrate em runtime, então adaptar exige um interceptor próprio.
 - Zonas (`zone:<id>`) para chat; mídia já respeita zona/proximidade.
 - Amigos/DM, conta/sync (`/account`), histórico persistente da sala.
 - Convite LAN/IPv6 e rota direta por SDP embutido (o parser já valida o
@@ -121,8 +156,6 @@ Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
   publicador) e validar no aparelho/rede real; deps nativas novas
   (`opus`, `webrtc`, `aws-lc-rs`) ainda não foram cross-compiladas para
   `aarch64-linux-android`.
-- BinaryPack: se um dia o host exigir, implementar codec; hoje o offer
-  declara `json`, que o PeerJS do host aceita.
 
 ## Decisões de segurança e limites
 
@@ -134,15 +167,13 @@ Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
   plano de participante é descartado (só sistema via host).
 - Limites duros de payload de peer (tamanho, ids, nomes, conteúdo,
   skip de ratchet, filas) antes de trabalho cripto — PC fraco e anti-DoS.
-- Armadilha PeerJS: o default do Lira é BinaryPack, mas quem oferece
-  escolhe a serialização; o JSON do PeerJS viaja como frame **binário**
-  SCTP e mensagens ≥ 16300 bytes são recusadas pelo serializer (sem
-  chunking no modo json). Mapa/assets grandes do host não chegam — o que
-  para o cliente leve é aceitável — e nosso envio respeita o teto
-  (`send_dc` recusa acima de 16299 bytes; sinal de mídia embutido grande
-  demais cai para o PeerServer). O erro `Message too big for JSON
-  channel` no host ao conectar é o MAP_SYNC/assets dele sendo recusado
-  pelo serializer json, não mensagem nossa.
+- Armadilha PeerJS: o canal da sala usa `serialization: "binary"`
+  (BinaryPack + chunks `{ __peerData, n, total, data }` em
+  `src/lira_compat/binarypack.rs`) para receber `MAP_SYNC` completo sem o
+  teto de 16.300 bytes do modo `json` (que permanece no transporte de
+  amigos em `friends_transport.rs`). O decoder impõe limites rígidos de
+  memória (16 MiB / 1024 chunks), pula grades `floors`/`walls` e ignora
+  `CUSTOM_ASSETS_SYNC`/`INDIVIDUAL_LIBRARY` sem alocar árvore JSON.
 - Armadilha webrtc-rs: `set_local_description` recusa SDP transformado
   (`ErrSDPDoesNotMatchOffer`). O transform de voz/vídeo do Lira vai só
   no SDP enviado ao par (como o `sdpTransform` do PeerJS); localmente
@@ -162,6 +193,7 @@ Estatísticas por trilha em `GuestEvent::MediaStats` / linhas `MEDIA`.
 cargo test --lib lira_compat
 cargo test --lib --features lira-compat-transport lira_compat
 cargo test --lib --features lira-compat-transport guest_joins_occupied_house -- --ignored
+cargo test --lib --features lira-compat-transport -- --include-ignored --test-threads=1
 ```
 
 Os testes do núcleo usam vetores cruzados gerados com Node WebCrypto
@@ -172,7 +204,18 @@ do tom Opus e depacketização H264/VP8/Annex-B. O transporte tem E2E em
 loopback (`--ignored`): PeerServer WS local + host fake webrtc-rs
 respondendo handshake/roster/canais, recebendo o chat cifrado e
 atendendo a chamada de mídia (tom + tela sintética nos dois sentidos,
-sinalização embutida). Sem UDP, roda relay-only contra TURN/TCP local:
+sinalização embutida). Três cenários de sala: corredor
+(`guest_talks_to_fake_lira_host_over_loopback`), host dentro de casa com
+a área escolhida na interface
+(`guest_joins_occupied_house_without_map_over_loopback`) e host dentro de
+casa **sem** escolher nada
+(`guest_positions_itself_in_host_house_over_loopback`), que é o caminho
+automático que o usuário realmente percorre — este último falha por
+timeout se o convidado não se posicionar na casa do host. Há também um
+teste de fallback de sinalização sem UDP
+(`guest_falls_back_to_next_signaling_tier_on_expire`): dois PeerServers
+locais, o primeiro devolve `EXPIRE` e o segundo tem de receber o mesmo
+OFFER. Sem UDP, roda relay-only contra TURN/TCP local:
 
 ```sh
 node ~/workspace/lira-local-e2e/turn/turn-server.mjs --port 3479 &

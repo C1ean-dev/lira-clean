@@ -2,6 +2,8 @@
 
 pub mod account;
 pub mod call;
+#[cfg(feature = "native-media")]
+pub mod files;
 pub mod internet;
 pub mod lira_compat;
 #[cfg(feature = "native-media")]

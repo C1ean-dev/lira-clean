@@ -219,6 +219,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             message.get("content").and_then(|v| v.as_str()).unwrap_or_default(),
                         );
                     }
+                    GuestEvent::DirectMessage { peer_id, message, .. } => {
+                        println!(
+                            "[dm:{}] {}: {}",
+                            peer_id,
+                            message.get("senderName").and_then(|v| v.as_str()).unwrap_or("?"),
+                            message.get("content").and_then(|v| v.as_str()).unwrap_or_default(),
+                        );
+                    }
+                    GuestEvent::DirectReceipt { .. } => {}
                     GuestEvent::MediaConnected { peer_id, kind, direction, e2ee_media } => {
                         println!(
                             "MEDIA_CONNECTED {}",

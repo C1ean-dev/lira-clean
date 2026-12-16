@@ -1,4 +1,6 @@
-//! Só metadados de voz. Mapas grandes podem não caber no canal JSON do PeerJS.
+//! Catálogo leve de áreas de voz (zonas, casas e cômodos) extraído do mapa.
+use std::collections::BTreeMap;
+
 use super::{GuestEvent, GuestState, PlayerPosition, network_message, now_ms};
 use serde_json::{Value, json};
 
@@ -30,6 +32,259 @@ impl VoiceArea {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ZoneEntry {
+    id: String,
+    name: String,
+    is_locked: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HouseEntry {
+    name: Option<String>,
+    zones: Vec<ZoneEntry>,
+}
+
+/// Estado enxuto das zonas e casas sincronizadas via `MAP_SYNC`, `MAP_EDIT` e
+/// `ROOM_LOCK_TOGGLE`, sem manter grades de pisos/paredes nem assets.
+#[derive(Debug, Clone, Default)]
+pub(super) struct MapVoiceCatalog {
+    zones: Vec<ZoneEntry>,
+    houses: BTreeMap<String, HouseEntry>,
+}
+
+fn upsert_zone(list: &mut Vec<ZoneEntry>, id: &str, name: &str, is_locked: bool) {
+    if let Some(existing) = list.iter_mut().find(|z| z.id == id) {
+        existing.name = name.to_owned();
+        existing.is_locked = is_locked;
+    } else if list.len() < MAX_AREAS * 2 {
+        list.push(ZoneEntry {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            is_locked,
+        });
+    }
+}
+
+impl MapVoiceCatalog {
+    pub(super) fn from_map(map: &Value) -> Self {
+        let mut catalog = Self::default();
+        let furniture = map["furniture"].as_array().into_iter().flatten();
+        for item in furniture {
+            if let Some(id) = text(&item["id"])
+                && (text(&item["houseName"]).is_some() || text(&item["houseOwnerId"]).is_some())
+            {
+                catalog.houses.entry(id.to_owned()).or_default().name =
+                    text(&item["houseName"]).map(str::to_owned);
+            }
+        }
+        if let Some(interiors) = map["houseInteriors"].as_object() {
+            for (id, interior) in interiors {
+                if id.is_empty() || id.len() > 512 {
+                    continue;
+                }
+                let entry = catalog.houses.entry(id.clone()).or_default();
+                if entry.name.is_none() {
+                    entry.name = Some(text(&interior["name"]).unwrap_or("Casa").to_owned());
+                }
+                let base = format!("{HOUSE}{id}");
+                for zone in interior["zones"].as_array().into_iter().flatten() {
+                    if let Some(room) = text(&zone["id"])
+                        && room != base
+                    {
+                        upsert_zone(
+                            &mut entry.zones,
+                            room,
+                            text(&zone["name"]).unwrap_or("Sala"),
+                            zone["isLocked"] == true,
+                        );
+                    }
+                }
+            }
+        }
+        for zone in map["zones"].as_array().into_iter().flatten() {
+            let Some(id) = text(&zone["id"]) else {
+                continue;
+            };
+            if let Some(house) = id.strip_prefix(HOUSE) {
+                let entry = catalog.houses.entry(house.to_owned()).or_default();
+                if entry.name.is_none() {
+                    entry.name = text(&zone["name"]).map(str::to_owned);
+                }
+            } else {
+                upsert_zone(
+                    &mut catalog.zones,
+                    id,
+                    text(&zone["name"]).unwrap_or("Sala"),
+                    zone["isLocked"] == true,
+                );
+            }
+        }
+        catalog
+    }
+
+    pub(super) fn to_areas(&self) -> Vec<VoiceArea> {
+        let mut areas = Vec::new();
+        for zone in &self.zones {
+            if !zone.is_locked && areas.len() < MAX_AREAS {
+                areas.push(VoiceArea::new(Some(&zone.id), None, &zone.name));
+            }
+        }
+        for (id, house) in &self.houses {
+            if areas.len() >= MAX_AREAS {
+                break;
+            }
+            let base = format!("{HOUSE}{id}");
+            let name = house.name.as_deref().unwrap_or("Casa");
+            areas.push(VoiceArea::new(Some(&base), Some(id), name));
+            for zone in &house.zones {
+                if !zone.is_locked && areas.len() < MAX_AREAS {
+                    areas.push(VoiceArea::new(
+                        Some(&zone.id),
+                        Some(id),
+                        &format!("{name} · {}", zone.name),
+                    ));
+                }
+            }
+        }
+        areas
+    }
+
+    pub(super) fn has_house(&self, house_id: &str) -> bool {
+        self.houses.contains_key(house_id)
+    }
+
+    pub(super) fn has_zone(&self, zone_id: &str) -> bool {
+        self.zones.iter().any(|z| z.id == zone_id)
+    }
+
+    /// Aplica edições incrementais (`MAP_EDIT`) enviadas pelo host em tempo real.
+    pub(super) fn apply_map_edit(&mut self, payload: &Value) -> bool {
+        let Some(action) = payload.get("action").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(data) = payload.get("data").filter(|d| d.is_object()) else {
+            return false;
+        };
+        let house_id = data.get("houseId").and_then(text);
+        match action {
+            "add_zone" => {
+                let zone = &data["zone"];
+                let Some(id) = text(&zone["id"]) else {
+                    return false;
+                };
+                let name = text(&zone["name"]).unwrap_or("Sala");
+                let is_locked = zone["isLocked"] == true;
+                if let Some(hid) = house_id {
+                    if id == format!("{HOUSE}{hid}") {
+                        return false;
+                    }
+                    let entry = self.houses.entry(hid.to_owned()).or_default();
+                    upsert_zone(&mut entry.zones, id, name, is_locked);
+                } else if let Some(hid) = id.strip_prefix(HOUSE) {
+                    let entry = self.houses.entry(hid.to_owned()).or_default();
+                    if entry.name.is_none() {
+                        entry.name = Some(name.to_owned());
+                    }
+                } else {
+                    upsert_zone(&mut self.zones, id, name, is_locked);
+                }
+                true
+            }
+            "update_zone" => {
+                let Some(id) = text(&data["id"]) else {
+                    return false;
+                };
+                let patch = data
+                    .get("partial")
+                    .or_else(|| data.get("zone"))
+                    .filter(|v| v.is_object());
+                let Some(patch) = patch else {
+                    return false;
+                };
+                let list = match house_id {
+                    Some(hid) => match self.houses.get_mut(hid) {
+                        Some(house) => &mut house.zones,
+                        None => return false,
+                    },
+                    None => &mut self.zones,
+                };
+                let Some(zone) = list.iter_mut().find(|z| z.id == id) else {
+                    return false;
+                };
+                if let Some(name) = text(&patch["name"]) {
+                    zone.name = name.to_owned();
+                }
+                if let Some(locked) = patch.get("isLocked").and_then(Value::as_bool) {
+                    zone.is_locked = locked;
+                }
+                true
+            }
+            "remove_zone" => {
+                let Some(id) = text(&data["id"]) else {
+                    return false;
+                };
+                let list = match house_id {
+                    Some(hid) => match self.houses.get_mut(hid) {
+                        Some(house) => &mut house.zones,
+                        None => return false,
+                    },
+                    None => &mut self.zones,
+                };
+                let before = list.len();
+                list.retain(|z| z.id != id);
+                list.len() != before
+            }
+            "add_furniture" if house_id.is_none() => {
+                let furn = &data["furniture"];
+                let Some(id) = text(&furn["id"]) else {
+                    return false;
+                };
+                if text(&furn["houseName"]).is_some() || text(&furn["houseOwnerId"]).is_some() {
+                    let entry = self.houses.entry(id.to_owned()).or_default();
+                    if let Some(name) = text(&furn["houseName"]) {
+                        entry.name = Some(name.to_owned());
+                    }
+                    return true;
+                }
+                false
+            }
+            "remove_furniture" if house_id.is_none() => {
+                let Some(id) = text(&data["id"]) else {
+                    return false;
+                };
+                self.houses.remove(id).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn apply_room_lock_toggle(&mut self, payload: &Value) -> bool {
+        let Some(zone_id) = text(&payload["zoneId"]) else {
+            return false;
+        };
+        let Some(is_locked) = payload.get("isLocked").and_then(Value::as_bool) else {
+            return false;
+        };
+        let house_id = payload.get("houseId").and_then(text);
+        let list = match house_id {
+            Some(hid) => match self.houses.get_mut(hid) {
+                Some(house) => &mut house.zones,
+                None => return false,
+            },
+            None => &mut self.zones,
+        };
+        let Some(zone) = list.iter_mut().find(|z| z.id == zone_id) else {
+            return false;
+        };
+        if zone.is_locked == is_locked {
+            return false;
+        }
+        zone.is_locked = is_locked;
+        true
+    }
+}
+
 fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.is_empty() && s.len() <= 512)
 }
@@ -58,75 +313,11 @@ pub(super) fn player_position(player: &Value, previous: Option<&PlayerPosition>)
     pos
 }
 
-pub(super) fn from_map(map: &Value) -> Vec<VoiceArea> {
-    let mut areas = Vec::new();
-    let furniture = map["furniture"].as_array().into_iter().flatten();
-    let mut houses = std::collections::BTreeMap::new();
-    for item in furniture {
-        if let Some(id) = text(&item["id"])
-            && (text(&item["houseName"]).is_some() || text(&item["houseOwnerId"]).is_some())
-        {
-            houses.insert(id, text(&item["houseName"]));
-        }
-    }
-    if let Some(interiors) = map["houseInteriors"].as_object() {
-        for (id, interior) in interiors {
-            if !id.is_empty() && id.len() <= 512 {
-                houses
-                    .entry(id.as_str())
-                    .or_insert(None)
-                    .get_or_insert(text(&interior["name"]).unwrap_or("Casa"));
-            }
-        }
-    }
-    for zone in map["zones"].as_array().into_iter().flatten() {
-        let Some(id) = text(&zone["id"]) else {
-            continue;
-        };
-        if let Some(house) = id.strip_prefix(HOUSE) {
-            houses.entry(house).or_insert(text(&zone["name"]));
-        } else if zone["isLocked"] != true && areas.len() < MAX_AREAS {
-            areas.push(VoiceArea::new(
-                Some(id),
-                None,
-                text(&zone["name"]).unwrap_or("Sala"),
-            ));
-        }
-    }
-    for (id, name) in houses {
-        if areas.len() >= MAX_AREAS {
-            break;
-        }
-        let base = format!("{HOUSE}{id}");
-        let name = name.unwrap_or("Casa");
-        areas.push(VoiceArea::new(Some(&base), Some(id), name));
-        for zone in map["houseInteriors"][id]["zones"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if let Some(room) = text(&zone["id"])
-                && room != base
-                && zone["isLocked"] != true
-                && areas.len() < MAX_AREAS
-            {
-                let room_name = text(&zone["name"]).unwrap_or("Sala");
-                areas.push(VoiceArea::new(
-                    Some(room),
-                    Some(id),
-                    &format!("{name} · {room_name}"),
-                ));
-            }
-        }
-    }
-    areas
-}
-
 impl GuestState {
     fn voice_areas(&self) -> Vec<VoiceArea> {
         let mut areas = vec![VoiceArea::new(None, None, "Corredor Geral")];
-        areas.extend(self.map_areas.iter().cloned());
-        // Sem o mapa, mantenha a seleção mesmo se o último visitante sair.
+        areas.extend(self.map_catalog.to_areas());
+        // Sem o mapa (ou antes do MAP_SYNC), mantenha a seleção e áreas ocupadas.
         for pos in
             std::iter::once(&self.local_position).chain(self.roster.values().map(|p| &p.position))
         {
@@ -134,11 +325,7 @@ impl GuestState {
                 continue;
             }
             if let (Some(house), Some(zone)) = (&pos.house_id, &pos.zone_id) {
-                if self
-                    .map_areas
-                    .iter()
-                    .any(|a| a.house_id.as_ref() == Some(house))
-                {
+                if self.map_catalog.has_house(house) {
                     continue;
                 }
                 let label = if zone == &format!("{HOUSE}{house}") {
@@ -147,6 +334,13 @@ impl GuestState {
                     format!("Casa {house} · {zone}")
                 };
                 areas.push(VoiceArea::new(Some(zone), Some(house), &label));
+            } else if pos.house_id.is_none()
+                && let Some(zone) = &pos.zone_id
+            {
+                if self.map_catalog.has_zone(zone) {
+                    continue;
+                }
+                areas.push(VoiceArea::new(Some(zone), None, &format!("Zona {zone}")));
             }
         }
         for area in &mut areas {
@@ -212,6 +406,38 @@ impl GuestState {
         self.reconcile_media().await;
         self.publish_voice_areas().await;
     }
+
+    /// Teleporta o convidado para a posição exata (`x`, `y`, zona e casa) de
+    /// outro participante no roster, permitindo entrar na mesma chamada de voz
+    /// mesmo quando ambos estão no corredor geral.
+    pub(super) async fn teleport_to_peer(&mut self, peer_id: &str) {
+        let Some(target) = self.roster.get(peer_id) else {
+            return;
+        };
+        let position = target.position.clone();
+        let update = network_message(
+            "PLAYER_UPDATE",
+            &self.peer_id,
+            json!({"player": {
+                "id": self.peer_id, "x": position.x, "y": position.y, "isMoving": false,
+                "currentZoneId": position.zone_id, "currentHouseId": position.house_id,
+            }}),
+            now_ms(),
+        );
+        if self.send_dc(&update).await.is_err() {
+            let _ = self
+                .events
+                .send(GuestEvent::System(
+                    "Não foi possível teleportar até o participante.".into(),
+                ))
+                .await;
+            return;
+        }
+        self.local_position = position;
+        self.media_attempts.clear();
+        self.reconcile_media().await;
+        self.publish_voice_areas().await;
+    }
 }
 
 #[cfg(test)]
@@ -221,7 +447,7 @@ mod tests {
 
     #[test]
     fn house_uses_furniture_id_and_keeps_rooms_separate() {
-        let areas = from_map(&json!({
+        let catalog = MapVoiceCatalog::from_map(&json!({
             "zones": [{"id":"kitchen","name":"Cozinha"}, {"id":"house-zone-a","name":"Casa"}],
             "furniture": [{"id":"a","houseName":"Azul"}, {"id":"chair"}],
             "houseInteriors": {
@@ -229,6 +455,7 @@ mod tests {
                 "b":{"name":"Verde","zones":[{"id":"studio","name":"Estúdio"}]}
             }
         }));
+        let areas = catalog.to_areas();
         assert_eq!(areas.len(), 5);
         let house = player_position(
             &json!({"currentHouseId":"a","currentZoneId":"house-zone-a"}),
@@ -253,5 +480,48 @@ mod tests {
             Some(&studio),
         );
         assert_eq!((left.zone_id, left.house_id), (None, None));
+    }
+
+    #[test]
+    fn map_edit_and_lock_toggle_update_voice_catalog_live() {
+        let mut catalog = MapVoiceCatalog::from_map(&json!({
+            "zones": [{"id":"z1","name":"Nova Sala Privada","isLocked":false}],
+            "furniture": [],
+            "houseInteriors": {}
+        }));
+        assert_eq!(catalog.to_areas().len(), 1);
+        assert_eq!(catalog.to_areas()[0].name, "Nova Sala Privada");
+
+        // Adiciona nova zona e renomeia
+        assert!(catalog.apply_map_edit(&json!({
+            "action": "add_zone",
+            "data": { "zone": { "id": "z2", "name": "Reunião", "isLocked": false } }
+        })));
+        assert_eq!(catalog.to_areas().len(), 2);
+
+        assert!(catalog.apply_map_edit(&json!({
+            "action": "update_zone",
+            "data": { "id": "z2", "partial": { "name": "Daily" } }
+        })));
+        assert!(catalog.to_areas().iter().any(|a| a.name == "Daily"));
+
+        // Tranca e destranca via ROOM_LOCK_TOGGLE preservando o nome
+        assert!(catalog.apply_room_lock_toggle(&json!({
+            "zoneId": "z2", "isLocked": true
+        })));
+        assert_eq!(catalog.to_areas().len(), 1);
+        assert!(catalog.has_zone("z2"));
+
+        assert!(catalog.apply_room_lock_toggle(&json!({
+            "zoneId": "z2", "isLocked": false
+        })));
+        assert!(catalog.to_areas().iter().any(|a| a.name == "Daily"));
+
+        // Remove zona
+        assert!(catalog.apply_map_edit(&json!({
+            "action": "remove_zone",
+            "data": { "id": "z2" }
+        })));
+        assert_eq!(catalog.to_areas().len(), 1);
     }
 }

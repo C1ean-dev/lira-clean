@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const KEY: &str = "placement";
-pub const MIN_SIZE: Vec2 = egui::vec2(640.0, 530.0);
+pub const MIN_SIZE: Vec2 = egui::vec2(390.0, 480.0);
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct Placement {
@@ -162,20 +162,24 @@ impl Layout {
             })
         });
         if let Some(restoring) = &mut self.restoring {
-            let now = ctx.input(|input| input.time);
-            if let Some(commands) = restoring.step(current, scale, now) {
-                for command in commands {
-                    ctx.send_viewport_cmd(command);
+            if ctx.input(|input| input.pointer.any_down()) {
+                self.restoring = None;
+            } else {
+                let now = ctx.input(|input| input.time);
+                if let Some(commands) = restoring.step(current, scale, now) {
+                    for command in commands {
+                        ctx.send_viewport_cmd(command);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(20));
+                    return;
                 }
-                ctx.request_repaint_after(Duration::from_millis(20));
-                return;
-            }
-            let maximize = restoring.target.maximized_at.is_some();
-            self.restoring = None;
-            if maximize {
-                self.last = current;
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
-                return;
+                let maximize = restoring.target.maximized_at.is_some();
+                self.restoring = None;
+                if maximize {
+                    self.last = current;
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                    return;
+                }
             }
         }
         if let Some(current) = current {

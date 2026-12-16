@@ -1,18 +1,23 @@
 //! Android's small UI bridge; all room and transport logic stays in lira-clean.
 use futures::{FutureExt as _, StreamExt as _};
 use lira_clean::{
+    files::{Destination, Files},
     internet::{Invite, directory, routing::Settings},
     media::{Media, link::Kind},
     room::{Command, Conversation, Handle, Node},
+    social::{self as core_social, Avatar},
     wire,
 };
+#[cfg(target_os = "android")]
+use lira_clean::media::video::AvcPicture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -21,6 +26,7 @@ use tokio::{runtime::Runtime, sync::oneshot};
 mod compat;
 #[cfg(target_os = "android")]
 mod jni_bridge;
+mod social;
 mod updates;
 
 type Result<T> = std::result::Result<T, String>;
@@ -57,8 +63,16 @@ pub struct MobileCore {
     /// Sessão convidada do Lira normal (compat); antes do runtime
     /// para o `Drop` fechar o cliente antes de o runtime cair.
     compat: compat::CompatSession,
+    /// Salas do Hub, amigos e conta do Lira normal.
+    social: social::SocialSession,
     /// Nome do perfil em cache (nome padrão do compat).
     profile_name: Arc<Mutex<Option<String>>>,
+    files: Files,
+    file_jobs: Arc<Mutex<BTreeMap<u64, FileJob>>>,
+    next_file_job: AtomicU64,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    video_sequence: AtomicU64,
+    profile_dir: PathBuf,
     runtime: Runtime,
     handle: Handle,
     wake: std::sync::Arc<tokio::sync::Notify>,
@@ -70,6 +84,7 @@ impl Drop for MobileCore {
     fn drop(&mut self) {
         // Stop do JNI = drop do core: fecha a sessão compat limpo.
         self.compat.shutdown();
+        self.social.shutdown();
     }
 }
 
@@ -78,9 +93,96 @@ struct ActiveCall {
     group: String,
     session: String,
     microphone: bool,
+    /// Fonte de vídeo local na trilha live: "screen" ou "camera".
+    sharing: Option<String>,
+}
+
+#[derive(Clone)]
+struct FileJob {
+    done: bool,
+    error: Option<String>,
+    path: Option<String>,
+}
+
+/// Base64 padrão (avatar PNG/GIF até 512 KiB) sem dependência nova.
+fn b64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let value = chunk.iter().fold(0_u32, |acc, byte| acc << 8 | u32::from(*byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            out.push(if index <= chunk.len() {
+                TABLE[(value >> (18 - 6 * index) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = text.bytes().filter(|byte| !byte.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) || bytes.len() > core_social::MAX_AVATAR_DATA {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let padding = chunk.iter().filter(|byte| **byte == b'=').count();
+        if padding > 2 {
+            return None;
+        }
+        let mut acc = 0_u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            acc = acc << 6
+                | if *byte == b'=' {
+                    if index < 2 {
+                        return None;
+                    }
+                    0
+                } else {
+                    value(*byte)?
+                };
+        }
+        out.extend_from_slice(&acc.to_be_bytes()[1..4 - padding]);
+    }
+    Some(out)
+}
+
+fn profile_json(profile: &core_social::Profile) -> Value {
+    json!({
+        "name": profile.card.name,
+        "bio": profile.card.bio,
+        "name_selected": profile.name_selected,
+        "has_avatar": profile.avatar.is_some(),
+        "audio": {
+            "input": profile.audio.input,
+            "input_label": profile.audio.input_label,
+            "output": profile.audio.output,
+            "output_label": profile.audio.output_label,
+            "volume": profile.audio.volume,
+            "microphone": profile.audio.microphone,
+            "noise": profile.audio.noise,
+            "echo": profile.audio.echo,
+            "attenuation": profile.audio.attenuation,
+            "sounds": profile.audio.sounds,
+        },
+    })
 }
 
 #[derive(Deserialize)]
+#[allow(clippy::enum_variant_names)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Snapshot {
@@ -172,6 +274,124 @@ enum Request {
     CompatMicrophone {
         enabled: bool,
     },
+    CompatVolume {
+        peer_id: String,
+        percent: u16,
+    },
+    CompatLiveVolume {
+        percent: u16,
+    },
+    CompatTeleport {
+        peer_id: String,
+    },
+    CallVolume {
+        peer: String,
+        percent: u16,
+    },
+    CallLiveVolume {
+        peer: String,
+        percent: u16,
+    },
+    SaveBio {
+        bio: String,
+    },
+    SocialSnapshot {
+        #[serde(default)]
+        hub: bool,
+        #[serde(default)]
+        thread: Option<String>,
+    },
+    SocialJoinRoom {
+        code: String,
+    },
+    SocialAddFriend {
+        user_id: String,
+        #[serde(default)]
+        name: String,
+    },
+    SocialRespondRequest {
+        request_id: String,
+        accept: bool,
+    },
+    SocialRemoveFriend {
+        user_id: String,
+    },
+    SocialSendDm {
+        user_id: String,
+        text: String,
+    },
+    SocialMarkRead {
+        user_id: String,
+    },
+    SocialJoinFriend {
+        user_id: String,
+    },
+    AccountSubmit {
+        mode: String,
+        #[serde(default)]
+        email: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        token: String,
+    },
+    AccountLogout,
+    AccountSync,
+    CleanSnapshot {
+        #[serde(default)]
+        peer: Option<String>,
+    },
+    CleanInvite {
+        peer: String,
+    },
+    CleanAccept {
+        peer: String,
+    },
+    CleanSendDm {
+        peer: String,
+        text: String,
+    },
+    SaveAvatar {
+        #[serde(default)]
+        data: Option<String>,
+    },
+    AvatarData {
+        #[serde(default)]
+        peer: Option<String>,
+    },
+    SaveAudio {
+        audio: Value,
+    },
+    SendFile {
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        peer: Option<String>,
+        path: String,
+    },
+    DownloadFile {
+        #[serde(default)]
+        author: Option<String>,
+        attachment: Value,
+        #[serde(default)]
+        group: Option<String>,
+    },
+    FileStatus {
+        job: u64,
+    },
+    ShareScreen {
+        sharing: bool,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    CompatSharing {
+        sharing: bool,
+    },
+    CompatCamera {
+        camera: bool,
+    },
 }
 
 impl Request {
@@ -185,7 +405,23 @@ impl Request {
             | Request::CompatSend { .. }
             | Request::CompatSnapshot
             | Request::CompatVoiceArea { .. }
-            | Request::CompatMicrophone { .. } => true,
+            | Request::CompatMicrophone { .. }
+            | Request::CompatVolume { .. }
+            | Request::CompatLiveVolume { .. }
+            | Request::CompatTeleport { .. }
+            | Request::SocialSnapshot { .. }
+            | Request::SocialJoinRoom { .. }
+            | Request::SocialAddFriend { .. }
+            | Request::SocialRespondRequest { .. }
+            | Request::SocialRemoveFriend { .. }
+            | Request::SocialSendDm { .. }
+            | Request::SocialMarkRead { .. }
+            | Request::SocialJoinFriend { .. }
+            | Request::AccountSubmit { .. }
+            | Request::AccountLogout
+            | Request::AccountSync
+            | Request::CompatSharing { .. }
+            | Request::CompatCamera { .. } => true,
             Request::Join { invite } => compat::is_lira_invite(invite),
             _ => false,
         }
@@ -253,6 +489,15 @@ impl MobileCore {
             )
             .map_err(|error| format!("Não foi possível iniciar o áudio: {error}"))?,
         );
+        let files = Files::new(
+            runtime.handle(),
+            path.join("attachments"),
+            node.native_streams(),
+            handle.clone(),
+            node.native_identity().public().to_peer_id(),
+            None,
+        )
+        .map_err(|error| format!("Não foi possível iniciar os arquivos: {error}"))?;
         let active_call = Arc::new(Mutex::new(None::<ActiveCall>));
         let output_muted = Arc::new(AtomicBool::new(test.loopback));
         let mixer =
@@ -285,7 +530,7 @@ impl MobileCore {
                                     session: call.session.clone(),
                                     channel: None,
                                     action: lira_clean::call::Action::Sync {
-                                        sharing: false,
+                                        sharing: call.sharing.is_some(),
                                         screen_audio: false,
                                         after: 0,
                                     },
@@ -356,12 +601,18 @@ impl MobileCore {
             output_muted,
             mixer,
             compat: compat::CompatSession::new(path.to_path_buf()),
+            social: social::SocialSession::new(path.to_path_buf()),
             profile_name: Arc::new(Mutex::new(None)),
             runtime,
             handle,
             wake,
             failure,
             updater,
+            files,
+            file_jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            next_file_job: AtomicU64::new(1),
+            video_sequence: AtomicU64::new(1),
+            profile_dir: path.to_path_buf(),
         })
     }
 
@@ -427,6 +678,8 @@ impl MobileCore {
                     "waiting_keyframe": incoming.waiting_for_keyframe(),
                     "fps": fps,
                     "kbps": bytes * 8 / 1000,
+                    "volume": (incoming.voice_gain() * 100.0).round() as u16,
+                    "live_volume": (incoming.live_gain() * 100.0).round() as u16,
                 }))
             })
             .collect();
@@ -434,6 +687,7 @@ impl MobileCore {
             "active": active.is_some(),
             "group": active.as_ref().map(|value| &value.group),
             "microphone": active.as_ref().is_some_and(|value| value.microphone),
+            "sharing": active.as_ref().and_then(|value| value.sharing.clone()),
             "output_muted": self.output_muted.load(Relaxed),
             "live_forwarding": self.media.forwarding(),
             "connected": connected,
@@ -472,6 +726,39 @@ impl MobileCore {
         }
     }
 
+    /// Próximo frame de tela da sala compat para o decodificador
+    /// Java (cabeçalho de 5 bytes + H.264 Annex-B).
+    #[cfg(target_os = "android")]
+    fn take_compat_frame(&self) -> Option<Vec<u8>> {
+        self.compat.take_video_frame()
+    }
+
+    /// Frame H.264 Annex-B codificado no aparelho. Fonte: 0 = tela
+    /// na chamada Clean, 1 = tela na sala compat, 2 = câmera na
+    /// sala compat, 3 = câmera na chamada Clean (mesma trilha live
+    /// do desktop, que não tem trilha de câmera separada).
+    #[cfg(target_os = "android")]
+    fn push_video_frame(
+        &self,
+        annex_b: Vec<u8>,
+        keyframe: bool,
+        width: u16,
+        height: u16,
+        source: i32,
+    ) {
+        match source {
+            1 | 2 => self.compat.send_video_frame(&self.runtime, annex_b, keyframe),
+            _ => {
+                let sequence = self.video_sequence.fetch_add(1, Relaxed);
+                if let Some(packet) =
+                    AvcPicture::wrap_interframe(width, height, &annex_b, sequence, keyframe)
+                {
+                    self.media.outgoing().media(Kind::Picture, packet);
+                }
+            }
+        }
+    }
+
     /// Host-only helper used by the Android instrumentation peer.
     #[cfg(not(target_os = "android"))]
     pub fn fixture_output(&self) -> Option<lira_clean::media::link::Outgoing> {
@@ -502,9 +789,9 @@ impl MobileCore {
     }
 
     pub fn request(&self, input: &str) -> Value {
-        // 192 KiB: convite do Lira pode ter até 160 mil caracteres
-        // (teto do parse_invite) mais o envelope JSON.
-        if input.len() > 192 * 1024 {
+        // 1 MiB: convite do Lira (até 160 mil caracteres) ou avatar
+        // em base64 (até ~683 mil) mais o envelope JSON.
+        if input.len() > 1024 * 1024 {
             return json!({"ok":false,"error":"Solicitação muito grande."});
         }
         let result = self.runtime.block_on(async {
@@ -552,6 +839,56 @@ impl MobileCore {
         }
     }
 
+    /// Poll do social com o contexto atual: nome do perfil, sala
+    /// compat (presença/room-entry), DMs diretas da sala e nome
+    /// restaurado da conta aplicado ao perfil.
+    async fn social_poll(&self, start_link: bool) -> String {
+        let name = self
+            .compat_name(None)
+            .await
+            .unwrap_or_else(|_| "Visitante".to_string());
+        let (direct, receipts) = self.compat.take_direct();
+        self.social.poll(
+            self.runtime.handle(),
+            &name,
+            self.compat.room_context(),
+            self.compat.room_user_ids(),
+            direct,
+            receipts,
+            start_link,
+        );
+        let (dms, receipts) = self.social.take_room_outbound();
+        for (peer_id, message) in dms {
+            self.compat
+                .send_direct(self.runtime.handle(), &peer_id, message, false);
+        }
+        for (peer_id, receipt) in receipts {
+            self.compat
+                .send_direct(self.runtime.handle(), &peer_id, receipt, true);
+        }
+        if let Some(restored) = self.social.take_profile_name()
+            && let Ok(name) = wire::nickname(&restored)
+        {
+            if let Ok(mut profile) = self
+                .ask(|reply| Command::SocialView(None, reply))
+                .await
+                .map(|view| view.profile)
+            {
+                profile.card.name = name.clone();
+                if self
+                    .ask(|reply| Command::SaveProfile(profile, reply))
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+                    && let Ok(mut cached) = self.profile_name.lock()
+                {
+                    *cached = Some(name.clone());
+                }
+            }
+            return name;
+        }
+        name
+    }
+
     async fn execute(&self, request: Request) -> Result<Value> {
         match request {
             Request::Snapshot { group, channel } => serde_json::to_value(
@@ -572,7 +909,12 @@ impl MobileCore {
                 // Clean v1/v2/v3 e código puro seguem o fluxo antigo.
                 if compat::is_lira_invite(&invite) {
                     let name = self.compat_name(None).await?;
-                    let mut snapshot = self.compat.join(&self.runtime, &invite, &name)?;
+                    let mut snapshot = self.compat.join(
+                        &self.runtime,
+                        &invite,
+                        &name,
+                        Some(self.social.user_id()),
+                    )?;
                     if let Some(object) = snapshot.as_object_mut() {
                         object.insert("compat".to_string(), json!(true));
                     }
@@ -641,7 +983,7 @@ impl MobileCore {
                 if let Ok(mut cached) = self.profile_name.lock() {
                     *cached = Some(profile.card.name.clone());
                 }
-                serde_json::to_value(profile).map_err(|_| "Resposta inválida.".into())
+                Ok(profile_json(&profile))
             }
             Request::SaveName { name } => {
                 let name = wire::nickname(&name).map_err(str::to_owned)?;
@@ -713,6 +1055,7 @@ impl MobileCore {
                     group,
                     session,
                     microphone: false,
+                    sharing: None,
                 });
                 Ok(self.call_state())
             }
@@ -812,17 +1155,403 @@ impl MobileCore {
             Request::MarkUpdateInstalled { uri } => self.updater.mark_test_installed(uri),
             Request::CompatJoin { invite, name } => {
                 let name = self.compat_name(name).await?;
-                self.compat.join(&self.runtime, &invite, &name)
+                self.compat
+                    .join(&self.runtime, &invite, &name, Some(self.social.user_id()))
             }
             Request::CompatLeave => Ok(self.compat.leave().await),
             Request::CompatSend { text, channel } => {
                 self.compat.send(&self.runtime, &text, channel.as_deref())
             }
-            Request::CompatSnapshot => Ok(self.compat.snapshot()),
+            Request::CompatSnapshot => {
+                let in_room = self.compat.room_context().is_some();
+                self.social_poll(in_room).await;
+                Ok(self.compat.snapshot())
+            }
             Request::CompatVoiceArea { zone_id, house_id } => {
                 self.compat.select_voice_area(zone_id, house_id)
             }
             Request::CompatMicrophone { enabled } => Ok(self.compat.set_microphone(enabled).await),
+            Request::CompatVolume { peer_id, percent } => {
+                Ok(self.compat.set_peer_volume(&peer_id, percent))
+            }
+            Request::CompatLiveVolume { percent } => Ok(self.compat.set_live_volume(percent)),
+            Request::CompatTeleport { peer_id } => self.compat.teleport(&peer_id),
+            Request::CallVolume { peer, percent } => {
+                self.media.set_peer_volume(&peer, percent);
+                Ok(self.call_state())
+            }
+            Request::CallLiveVolume { peer, percent } => {
+                self.media.set_live_volume(&peer, percent);
+                Ok(self.call_state())
+            }
+            Request::SaveBio { bio } => {
+                let mut profile = self
+                    .ask(|reply| Command::SocialView(None, reply))
+                    .await?
+                    .profile;
+                profile.card.bio = bio;
+                self.ask(|reply| Command::SaveProfile(profile, reply))
+                    .await?
+                    .map_err(room_error)?;
+                Ok(Value::Null)
+            }
+            Request::SocialSnapshot { hub, thread } => {
+                self.social_poll(true).await;
+                self.social.set_hub_open(hub);
+                Ok(self.social.snapshot(thread.as_deref()))
+            }
+            Request::SocialJoinRoom { code } => {
+                let name = self.social_poll(true).await;
+                let invite = self.social.room_invite(&code)?;
+                let mut snapshot = self.compat.join_parsed(
+                    &self.runtime,
+                    invite,
+                    &name,
+                    Some(self.social.user_id()),
+                )?;
+                if let Some(object) = snapshot.as_object_mut() {
+                    object.insert("compat".to_string(), json!(true));
+                }
+                Ok(snapshot)
+            }
+            Request::SocialAddFriend { user_id, name } => {
+                let my_name = self.social_poll(true).await;
+                self.social
+                    .add_friend(self.runtime.handle(), &user_id, &name, &my_name)?;
+                Ok(self.social.snapshot(None))
+            }
+            Request::SocialRespondRequest { request_id, accept } => {
+                let my_name = self.social_poll(true).await;
+                self.social.respond_request(
+                    self.runtime.handle(),
+                    &request_id,
+                    accept,
+                    &my_name,
+                )?;
+                Ok(self.social.snapshot(None))
+            }
+            Request::SocialRemoveFriend { user_id } => {
+                self.social_poll(true).await;
+                self.social.remove_friend(&user_id);
+                Ok(self.social.snapshot(None))
+            }
+            Request::SocialSendDm { user_id, text } => {
+                let my_name = self.social_poll(true).await;
+                self.social
+                    .send_dm(self.runtime.handle(), &user_id, &text, &my_name)?;
+                Ok(self.social.snapshot(Some(&user_id)))
+            }
+            Request::SocialMarkRead { user_id } => {
+                self.social_poll(true).await;
+                self.social.mark_read(self.runtime.handle(), &user_id);
+                Ok(self.social.snapshot(Some(&user_id)))
+            }
+            Request::SocialJoinFriend { user_id } => {
+                let name = self.social_poll(true).await;
+                match self
+                    .social
+                    .join_friend_room(self.runtime.handle(), &user_id)?
+                {
+                    Some(invite) => {
+                        let mut snapshot = self.compat.join_parsed(
+                            &self.runtime,
+                            invite,
+                            &name,
+                            Some(self.social.user_id()),
+                        )?;
+                        if let Some(object) = snapshot.as_object_mut() {
+                            object.insert("compat".to_string(), json!(true));
+                        }
+                        Ok(snapshot)
+                    }
+                    None => Ok(self.social.snapshot(None)),
+                }
+            }
+            Request::AccountSubmit {
+                mode,
+                email,
+                password,
+                token,
+            } => {
+                self.social_poll(true).await;
+                let mode = social::AccountMode::parse(&mode).ok_or("Modo de conta inválido.")?;
+                self.social
+                    .account_submit(mode, &email, &password, &token)?;
+                Ok(self.social.snapshot(None))
+            }
+            Request::AccountLogout => {
+                self.social_poll(true).await;
+                self.social.account_logout();
+                Ok(self.social.snapshot(None))
+            }
+            Request::AccountSync => {
+                self.social_poll(true).await;
+                self.social.account_sync_now();
+                self.social_poll(true).await;
+                Ok(self.social.snapshot(None))
+            }
+            Request::CleanSnapshot { peer } => {
+                let view = self
+                    .ask(|reply| Command::SocialView(peer.clone(), reply))
+                    .await?;
+                Ok(json!({
+                    "local": view.local,
+                    "profile": profile_json(&view.profile),
+                    "contacts": view.contacts.iter().map(|contact| json!({
+                        "id": contact.id,
+                        "name": contact.card.name,
+                        "bio": contact.card.bio,
+                        "relationship": contact.relationship,
+                        "online": contact.online,
+                        "in_call": contact.in_call,
+                        "has_avatar": contact.avatar.is_some(),
+                    })).collect::<Vec<_>>(),
+                    "messages": view.messages.iter().map(|message| json!({
+                        "sequence": message.sequence,
+                        "mine": message.mine,
+                        "text": message.content.text,
+                        "attachment": message.content.attachment,
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            Request::CleanInvite { peer } => {
+                self.ask(|reply| {
+                    Command::SocialAction(core_social::Action::Invite { peer }, reply)
+                })
+                .await?
+                .map_err(room_error)?;
+                Box::pin(self.execute(Request::CleanSnapshot { peer: None })).await
+            }
+            Request::CleanAccept { peer } => {
+                self.ask(|reply| {
+                    Command::SocialAction(core_social::Action::Accept { peer }, reply)
+                })
+                .await?
+                .map_err(room_error)?;
+                Box::pin(self.execute(Request::CleanSnapshot { peer: None })).await
+            }
+            Request::CleanSendDm { peer, text } => {
+                let text = wire::chat_text(&text).map_err(str::to_owned)?;
+                use ring::rand::{SecureRandom as _, SystemRandom};
+                let mut bytes = [0_u8; 16];
+                SystemRandom::new()
+                    .fill(&mut bytes)
+                    .map_err(|_| "Não foi possível criar a mensagem.")?;
+                let id = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                self.ask(|reply| {
+                    Command::SocialAction(
+                        core_social::Action::Message {
+                            peer: peer.clone(),
+                            id,
+                            content: wire::Content::text(text),
+                        },
+                        reply,
+                    )
+                })
+                .await?
+                .map_err(room_error)?;
+                Box::pin(self.execute(Request::CleanSnapshot { peer: Some(peer) })).await
+            }
+            Request::SaveAvatar { data } => {
+                let avatar = match data {
+                    Some(data) => {
+                        let bytes = b64_decode(&data)
+                            .ok_or("Imagem de perfil inválida.")?;
+                        Some(Avatar::from_bytes(&bytes).ok_or(
+                            "Use uma imagem PNG ou GIF de até 512 KB.",
+                        )?)
+                    }
+                    None => None,
+                };
+                let mut profile = self
+                    .ask(|reply| Command::SocialView(None, reply))
+                    .await?
+                    .profile;
+                profile.avatar = avatar;
+                self.ask(|reply| Command::SaveProfile(profile.clone(), reply))
+                    .await?
+                    .map_err(room_error)?;
+                Ok(profile_json(&profile))
+            }
+            Request::AvatarData { peer } => {
+                let view = self.ask(|reply| Command::SocialView(None, reply)).await?;
+                let avatar = match &peer {
+                    Some(peer) => view
+                        .contacts
+                        .iter()
+                        .find(|contact| &contact.id == peer)
+                        .and_then(|contact| contact.avatar.clone()),
+                    None => view.profile.avatar.clone(),
+                };
+                Ok(json!({
+                    "data": avatar.and_then(|avatar| avatar.bytes()).map(|bytes| b64_encode(&bytes)),
+                }))
+            }
+            Request::SaveAudio { audio } => {
+                let mut profile = self
+                    .ask(|reply| Command::SocialView(None, reply))
+                    .await?
+                    .profile;
+                let text = |key: &str, current: &String| {
+                    audio
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(|value| value.chars().take(256).collect::<String>())
+                        .unwrap_or_else(|| current.clone())
+                };
+                let percent = |key: &str, current: u16| {
+                    audio
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .map(|value| value.min(200) as u16)
+                        .unwrap_or(current)
+                };
+                let flag = |key: &str, current: bool| {
+                    audio.get(key).and_then(Value::as_bool).unwrap_or(current)
+                };
+                profile.audio.input = text("input", &profile.audio.input);
+                profile.audio.input_label = text("input_label", &profile.audio.input_label);
+                profile.audio.output = text("output", &profile.audio.output);
+                profile.audio.output_label = text("output_label", &profile.audio.output_label);
+                profile.audio.volume = percent("volume", profile.audio.volume);
+                profile.audio.microphone = percent("microphone", profile.audio.microphone);
+                profile.audio.noise = flag("noise", profile.audio.noise);
+                profile.audio.echo = flag("echo", profile.audio.echo);
+                profile.audio.attenuation = flag("attenuation", profile.audio.attenuation);
+                profile.audio.sounds = flag("sounds", profile.audio.sounds);
+                self.ask(|reply| Command::SaveProfile(profile.clone(), reply))
+                    .await?
+                    .map_err(room_error)?;
+                Ok(profile_json(&profile))
+            }
+            Request::SendFile {
+                group,
+                channel,
+                peer,
+                path,
+            } => {
+                let destination = match peer {
+                    Some(peer) => Destination::Friend(peer),
+                    None => Destination::Channel(Conversation {
+                        group: Some(group.ok_or("Sala não encontrada.")?),
+                        channel,
+                    }),
+                };
+                let job = self.next_file_job.fetch_add(1, Relaxed);
+                if let Ok(mut jobs) = self.file_jobs.lock() {
+                    jobs.retain(|_, state| !state.done);
+                    jobs.insert(
+                        job,
+                        FileJob { done: false, error: None, path: None },
+                    );
+                }
+                let files = self.files.clone();
+                let handle = self.handle.clone();
+                let jobs = self.file_jobs.clone();
+                self.runtime.spawn(async move {
+                    let result = files
+                        .send(&handle, &destination, Path::new(&path))
+                        .await;
+                    if let Ok(mut jobs) = jobs.lock()
+                        && let Some(state) = jobs.get_mut(&job)
+                    {
+                        state.done = true;
+                        state.error = result.err();
+                    }
+                });
+                Ok(json!({"job": job}))
+            }
+            Request::DownloadFile {
+                author,
+                attachment,
+                group,
+            } => {
+                let attachment: wire::Attachment = serde_json::from_value(attachment)
+                    .map_err(|_| "Anexo inválido.".to_string())?;
+                attachment.validate().map_err(str::to_owned)?;
+                let author = match author {
+                    Some(author) => Some(
+                        author
+                            .parse::<libp2p::PeerId>()
+                            .map_err(|_| "Autor do arquivo inválido.".to_string())?,
+                    ),
+                    None => None,
+                };
+                let invite = match &group {
+                    Some(group) if group.starts_with("internet/") => {
+                        self.ask(|reply| Command::GroupInvite(group.clone(), reply))
+                            .await?
+                    }
+                    _ => None,
+                };
+                let job = self.next_file_job.fetch_add(1, Relaxed);
+                let directory = self.profile_dir.join("downloads");
+                std::fs::create_dir_all(&directory)
+                    .map_err(|_| "Não foi possível preparar o download.".to_string())?;
+                let destination = directory.join(format!("{job}-{}", attachment.name));
+                if let Ok(mut jobs) = self.file_jobs.lock() {
+                    jobs.retain(|_, state| !state.done);
+                    jobs.insert(
+                        job,
+                        FileJob { done: false, error: None, path: None },
+                    );
+                }
+                let files = self.files.clone();
+                let jobs = self.file_jobs.clone();
+                let path = destination.to_string_lossy().into_owned();
+                self.runtime.spawn(async move {
+                    let result = files
+                        .download(author, attachment, destination, invite)
+                        .await
+                        .map_err(|error| error.to_string());
+                    if let Ok(mut jobs) = jobs.lock()
+                        && let Some(state) = jobs.get_mut(&job)
+                    {
+                        state.done = true;
+                        match result {
+                            Ok(()) => state.path = Some(path),
+                            Err(error) => state.error = Some(error),
+                        }
+                    }
+                });
+                Ok(json!({"job": job}))
+            }
+            Request::FileStatus { job } => {
+                let jobs = self
+                    .file_jobs
+                    .lock()
+                    .map_err(|_| "Transferência indisponível.".to_string())?;
+                let state = jobs.get(&job).ok_or("Transferência não encontrada.")?;
+                Ok(json!({
+                    "done": state.done,
+                    "error": state.error,
+                    "path": state.path,
+                }))
+            }
+            Request::ShareScreen { sharing, source } => {
+                let mut active = self
+                    .active_call
+                    .lock()
+                    .map_err(|_| "Chamada indisponível.")?;
+                let call = active.as_mut().ok_or("Entre na chamada primeiro.")?;
+                self.media
+                    .outgoing()
+                    .control(if sharing { Kind::Share } else { Kind::StopShare })
+                    .map_err(|error| error.to_string())?;
+                call.sharing = sharing.then(|| {
+                    source
+                        .filter(|value| value == "camera")
+                        .unwrap_or_else(|| "screen".to_string())
+                });
+                drop(active);
+                Ok(self.call_state())
+            }
+            Request::CompatSharing { sharing } => {
+                self.compat.set_sharing(&self.runtime, sharing)
+            }
+            Request::CompatCamera { camera } => {
+                self.compat.set_camera(&self.runtime, camera)
+            }
         }
     }
 }
@@ -1181,5 +1910,218 @@ mod tests {
         assert_eq!(preserved["data"]["ready_path"], ready_path);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn social_actions_snapshot_friends_account_and_volume() {
+        let profile = tempfile::tempdir().unwrap();
+        let core = MobileCore::start(
+            profile.path(),
+            TestNetwork {
+                loopback: true,
+                catalog: Some("http://127.0.0.1:1/catalog".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            core.request(r#"{"action":"save_name","name":"Mika Android"}"#)["ok"],
+            true
+        );
+        let snapshot = core.request(r#"{"action":"social_snapshot","hub":false}"#);
+        assert_eq!(snapshot["ok"], true, "{snapshot}");
+        assert!(
+            snapshot["data"]["user_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("u-"))
+        );
+        assert_eq!(
+            snapshot["data"]["hub"]["badges"].as_array().unwrap().len(),
+            3
+        );
+        assert_eq!(snapshot["data"]["account"]["signed_in"], false);
+
+        // Pedido de amizade por código + DM ficam no snapshot/thread.
+        let added = core.request(
+            r#"{"action":"social_add_friend","user_id":"u-abcdefghijklmnopqrst","name":"Nara"}"#,
+        );
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["data"]["requests_out"].as_array().unwrap().len(), 1);
+        let sent = core.request(
+            r#"{"action":"social_send_dm","user_id":"u-abcdefghijklmnopqrst","text":"oi Nara"}"#,
+        );
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sent["data"]["thread"]["messages"][0]["content"], "oi Nara");
+        assert_eq!(
+            core.request(r#"{"action":"social_add_friend","user_id":"invalido"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"social_join_room","code":"NAOEXISTE"}"#)["ok"],
+            false
+        );
+
+        // Conta: modo inválido e e-mail inválido não sobem rede.
+        assert_eq!(
+            core.request(r#"{"action":"account_submit","mode":"outro"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(
+                r#"{"action":"account_submit","mode":"sign_in","email":"sem-arroba","password":"x"}"#
+            )["ok"],
+            false
+        );
+
+        // Volume por usuário/live aparece no snapshot compat.
+        let volume = core.request(r#"{"action":"compat_volume","peer_id":"peer-a","percent":150}"#);
+        assert_eq!(volume["ok"], true, "{volume}");
+        let live = core.request(r#"{"action":"compat_live_volume","percent":40}"#);
+        assert_eq!(live["data"]["live_volume"], 40);
+        assert_eq!(live["data"]["sas_code"], Value::Null);
+        assert_eq!(
+            core.request(r#"{"action":"compat_teleport","peer_id":"peer-a"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"call_volume","peer":"peer-a","percent":50}"#)["ok"],
+            true
+        );
+        assert_eq!(
+            core.request(r#"{"action":"save_bio","bio":"Olá do Android"}"#)["ok"],
+            true
+        );
+        assert_eq!(
+            core.request(r#"{"action":"profile"}"#)["data"]["bio"],
+            "Olá do Android"
+        );
+    }
+
+    #[test]
+    fn clean_friends_avatar_audio_files_and_sharing_actions() {
+        let profile = tempfile::tempdir().unwrap();
+        let core = MobileCore::start(
+            profile.path(),
+            TestNetwork {
+                loopback: true,
+                catalog: Some("http://127.0.0.1:1/catalog".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            core.request(r#"{"action":"save_name","name":"Mika Android"}"#)["ok"],
+            true
+        );
+
+        // Amigos do grupo Clean: snapshot vazio, convite inválido recusado.
+        let clean = core.request(r#"{"action":"clean_snapshot"}"#);
+        assert_eq!(clean["ok"], true, "{clean}");
+        assert_eq!(clean["data"]["contacts"], json!([]));
+        assert_eq!(clean["data"]["profile"]["has_avatar"], false);
+        assert_eq!(
+            core.request(r#"{"action":"clean_invite","peer":"invalido"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"clean_send_dm","peer":"invalido","text":"oi"}"#)["ok"],
+            false
+        );
+
+        // Avatar: inválido recusado, PNG aceito e devolvido em base64.
+        assert_eq!(
+            core.request(r#"{"action":"save_avatar","data":"aGVsbG8="}"#)["ok"],
+            false
+        );
+        let saved =
+            core.request(r#"{"action":"save_avatar","data":"iVBORw0KGgoxMjM0"}"#);
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["data"]["has_avatar"], true);
+        assert_eq!(
+            core.request(r#"{"action":"avatar_data"}"#)["data"]["data"],
+            "iVBORw0KGgoxMjM0"
+        );
+        assert_eq!(
+            core.request(r#"{"action":"profile"}"#)["data"]["has_avatar"],
+            true
+        );
+
+        // Áudio: ganhos limitados a 200%, rota e flags persistidos.
+        let audio = core.request(
+            r#"{"action":"save_audio","audio":{"output":"speaker","output_label":"Alto-falante","volume":250,"microphone":80,"noise":false,"echo":true,"attenuation":true}}"#,
+        );
+        assert_eq!(audio["ok"], true, "{audio}");
+        assert_eq!(audio["data"]["audio"]["volume"], 200);
+        assert_eq!(audio["data"]["audio"]["microphone"], 80);
+        assert_eq!(audio["data"]["audio"]["output"], "speaker");
+        assert_eq!(audio["data"]["audio"]["noise"], false);
+
+        // Arquivos: enviar para a sala e baixar o próprio anexo.
+        let created = core.request(r#"{"action":"create","name":"Sala Arquivos"}"#);
+        let group = created["data"]["group"].as_str().unwrap().to_owned();
+        let source = profile.path().join("relatorio.txt");
+        std::fs::write(&source, b"conteudo do arquivo").unwrap();
+        let sent = core.request(
+            &json!({
+                "action": "send_file",
+                "group": group,
+                "channel": "geral",
+                "path": source.to_string_lossy(),
+            })
+            .to_string(),
+        );
+        assert_eq!(sent["ok"], true, "{sent}");
+        let job = sent["data"]["job"].as_u64().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = core.request(&json!({"action":"file_status","job":job}).to_string());
+            if status["data"]["done"] == true {
+                assert_eq!(status["data"]["error"], Value::Null, "{status}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "send_file travou");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let snapshot = core.request(&json!({"action":"snapshot","group":group}).to_string());
+        let attachment = snapshot["data"]["messages"][0]["attachment"].clone();
+        assert_eq!(attachment["name"], "relatorio.txt", "{snapshot}");
+        let download = core.request(
+            &json!({
+                "action": "download_file",
+                "attachment": attachment,
+                "group": group,
+            })
+            .to_string(),
+        );
+        assert_eq!(download["ok"], true, "{download}");
+        let job = download["data"]["job"].as_u64().unwrap();
+        let path = loop {
+            let status = core.request(&json!({"action":"file_status","job":job}).to_string());
+            if status["data"]["done"] == true {
+                assert_eq!(status["data"]["error"], Value::Null, "{status}");
+                break status["data"]["path"].as_str().unwrap().to_owned();
+            }
+            assert!(std::time::Instant::now() < deadline, "download_file travou");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            b"conteudo do arquivo".to_vec()
+        );
+
+        // Compartilhar/câmera sem chamada/sala: erro claro, sem travar.
+        assert_eq!(
+            core.request(r#"{"action":"share_screen","sharing":true,"source":"screen"}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"compat_sharing","sharing":true}"#)["ok"],
+            false
+        );
+        assert_eq!(
+            core.request(r#"{"action":"compat_camera","camera":true}"#)["ok"],
+            false
+        );
+        let compat = core.request(r#"{"action":"compat_snapshot"}"#);
+        assert_eq!(compat["data"]["sharing"], false);
+        assert_eq!(compat["data"]["camera"], false);
     }
 }
