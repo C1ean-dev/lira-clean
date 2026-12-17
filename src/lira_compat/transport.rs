@@ -17,6 +17,7 @@
 //!   `floors`/`walls` do `MAP_SYNC`) são puladas no decoder BinaryPack.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -59,16 +60,25 @@ use super::sframe::{
     sign_call_dtls_signal, verify_call_dtls_signal,
 };
 use super::{
-    CompatError, GroupEnvelope, HandshakePayload, IceServer, Identity, PairwiseRatchets,
-    ParsedInvite, PeerSignal, SIGNALING_HOST, SenderKeyDistribution, SenderKeys, SessionManager,
-    TURN_CREDENTIALS_URL, TURN_METERED_URL, build_candidate_signal, build_group_chat_payload,
-    build_heartbeat_signal, build_leave_signal, build_offer_signal_with_serialization,
-    build_player_join_at_muted, default_stun_servers, dtls_fingerprint_from_sdp,
-    fingerprint_of_public_key_b64, guest_peer_id, network_message, parse_peer_signal,
-    parse_turn_response, random_uuid_v4, validate_chat_message,
+    CHAT_FILE_CHUNK_BYTES, ChatFileOffer, CompatError, EncryptedAttachmentDescriptor,
+    GroupEnvelope, HandshakePayload, IceServer, Identity, MAX_CHAT_FILE_BYTES,
+    MAX_INLINE_ATTACHMENT_BYTES, PairwiseRatchets, ParsedInvite, PeerSignal, SIGNALING_HOST,
+    SenderKeyDistribution, SenderKeys, SessionManager, TURN_CREDENTIALS_URL, TURN_METERED_URL,
+    build_candidate_signal, build_group_chat_payload_with_options, build_heartbeat_signal,
+    build_leave_signal, build_offer_signal_with_serialization, build_player_join_at_muted,
+    create_chat_file_id, decrypt_attachment, default_stun_servers, dtls_fingerprint_from_sdp,
+    encrypt_attachment, fingerprint_of_public_key_b64, guest_peer_id, network_message,
+    parse_peer_signal, parse_turn_response, random_uuid_v4, standard_b64_decode,
+    standard_b64_encode, validate_chat_message,
 };
 
 pub use super::media::{EncodedVideoFrame, MediaConfig, MediaStats, VideoCodec, VoicePcmSource};
+pub use super::{
+    ChatAttachment as CompatChatAttachment, ChatFileOffer as CompatChatFileOffer,
+    MAX_CHAT_FILE_BYTES as COMPAT_MAX_CHAT_FILE_BYTES,
+    MAX_INLINE_ATTACHMENT_BYTES as COMPAT_MAX_INLINE_ATTACHMENT_BYTES, decode_data_url,
+    guess_mime_type, is_previewable_image_mime,
+};
 
 /// Teto do serializer JSON do PeerJS (chunkedMTU); acima disso o host
 /// recusa a mensagem.
@@ -209,6 +219,16 @@ pub struct GuestConfig {
     pub media: MediaConfig,
 }
 
+#[derive(Debug, Clone)]
+pub struct OutgoingChatFile {
+    pub file_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub path: PathBuf,
+    pub message_id: Option<String>,
+}
+
 enum Command {
     SelectVoiceArea {
         zone_id: Option<String>,
@@ -218,7 +238,16 @@ enum Command {
     SendChat {
         channel_id: String,
         content: String,
+        file: Option<OutgoingChatFile>,
         reply: oneshot::Sender<Result<()>>,
+    },
+    RequestChatFileChunk {
+        sender_peer_id: String,
+        file_id: String,
+        request_id: String,
+        offset: u64,
+        expected_len: usize,
+        reply: oneshot::Sender<Result<Vec<u8>>>,
     },
     SendDirectMessage {
         peer_id: String,
@@ -286,6 +315,7 @@ impl GuestHandle {
             .send(Command::SendChat {
                 channel_id: channel_id.to_string(),
                 content: content.to_string(),
+                file: None,
                 reply,
             })
             .await
@@ -293,6 +323,116 @@ impl GuestHandle {
         result
             .await
             .map_err(|_| TransportError("cliente encerrado".to_string()))?
+    }
+
+    pub async fn send_group_chat_file(
+        &self,
+        channel_id: &str,
+        content: &str,
+        file: OutgoingChatFile,
+    ) -> Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Command::SendChat {
+                channel_id: channel_id.to_string(),
+                content: content.to_string(),
+                file: Some(file),
+                reply,
+            })
+            .await
+            .map_err(|_| TransportError("cliente encerrado".to_string()))?;
+        result
+            .await
+            .map_err(|_| TransportError("cliente encerrado".to_string()))?
+    }
+
+    /// Baixa um arquivo anunciado por `fileOffer` via `E2EE_DIRECT_ENVELOPE`
+    /// (`fileTransfer`), em lotes de 4 pedaços de 128 KiB, compatível com
+    /// `Lira/src/p2p/chatFileTransfer.ts`.
+    pub async fn download_chat_file(
+        &self,
+        sender_peer_id: &str,
+        offer: ChatFileOffer,
+        destination: PathBuf,
+    ) -> Result<()> {
+        if offer.size == 0 || offer.size > MAX_CHAT_FILE_BYTES {
+            return terr("tamanho de arquivo inválido");
+        }
+        let request_id = create_chat_file_id()?;
+        let temp_path = destination.with_extension(format!(
+            "{}part",
+            destination
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!("{e}."))
+                .unwrap_or_default()
+        ));
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| TransportError(format!("pasta de destino: {error}")))?;
+        }
+        let mut out = tokio::fs::File::create(&temp_path)
+            .await
+            .map_err(|error| TransportError(format!("arquivo de destino: {error}")))?;
+        let chunk_size = CHAT_FILE_CHUNK_BYTES as u64;
+        let batch_bytes = 4 * chunk_size;
+        let transfer: Result<()> = async {
+            use tokio::io::AsyncWriteExt as _;
+            let mut start = 0_u64;
+            while start < offer.size {
+                let batch_end = (start + batch_bytes).min(offer.size);
+                let mut receivers = Vec::new();
+                let mut offset = start;
+                while offset < batch_end {
+                    let expected_len = (offer.size - offset).min(chunk_size) as usize;
+                    let (reply, rx) = oneshot::channel();
+                    self.commands
+                        .send(Command::RequestChatFileChunk {
+                            sender_peer_id: sender_peer_id.to_string(),
+                            file_id: offer.id.clone(),
+                            request_id: request_id.clone(),
+                            offset,
+                            expected_len,
+                            reply,
+                        })
+                        .await
+                        .map_err(|_| TransportError("cliente encerrado".to_string()))?;
+                    receivers.push(rx);
+                    offset += chunk_size;
+                }
+                for rx in receivers {
+                    let bytes = tokio::time::timeout(Duration::from_secs(30), rx)
+                        .await
+                        .map_err(|_| {
+                            TransportError("Tempo esgotado durante o download do arquivo.".into())
+                        })?
+                        .map_err(|_| {
+                            TransportError("Conexão interrompida durante o download.".into())
+                        })??;
+                    out.write_all(&bytes).await.map_err(|error| {
+                        TransportError(format!("erro ao gravar arquivo: {error}"))
+                    })?;
+                }
+                start = batch_end;
+            }
+            out.flush()
+                .await
+                .map_err(|error| TransportError(format!("erro ao finalizar arquivo: {error}")))?;
+            Ok(())
+        }
+        .await;
+        drop(out);
+        if let Err(error) = transfer {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(error);
+        }
+        if tokio::fs::try_exists(&destination).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_file(&destination).await;
+        }
+        tokio::fs::rename(&temp_path, &destination)
+            .await
+            .map_err(|error| TransportError(format!("não foi possível salvar o arquivo: {error}")))
     }
 
     /// Envia uma DM (ou pedido/resposta de amizade) cifrada via
@@ -1062,6 +1202,8 @@ async fn connect_guest_at_tier(
         joined: false,
         pending_group: Vec::new(),
         pending_chats: Vec::new(),
+        shared_files: BTreeMap::new(),
+        pending_file_chunks: BTreeMap::new(),
         events: events_tx,
         ready: Some(ready_tx),
     };
@@ -1255,7 +1397,17 @@ async fn send_binary_dc(
 ) -> Result<()> {
     let frames = binarypack::encode_frames(message, || next_chunk_id(next_data_id))
         .map_err(|error| TransportError(format!("serialização BinaryPack: {error}")))?;
+    let paced = frames.len() > 8;
     for frame in frames {
+        if paced {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while channel.buffered_amount().await > 256 * 1024 {
+                if tokio::time::Instant::now() >= deadline {
+                    return terr("canal de dados congestionado ao enviar arquivo");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
         channel
             .send(&Bytes::from(frame))
             .await
@@ -1630,8 +1782,22 @@ fn spawn_media_receiver(
 struct PendingChat {
     channel_id: String,
     content: String,
+    file: Option<OutgoingChatFile>,
     reply: oneshot::Sender<Result<()>>,
     deadline: tokio::time::Instant,
+}
+
+struct SharedChatFile {
+    path: PathBuf,
+    size: u64,
+    zone_id: Option<String>,
+}
+
+struct PendingFileChunk {
+    sender_peer_id: String,
+    file_id: String,
+    expected_len: usize,
+    reply: oneshot::Sender<Result<Vec<u8>>>,
 }
 
 struct GuestState {
@@ -1664,6 +1830,8 @@ struct GuestState {
     joined: bool,
     pending_group: Vec<GroupEnvelope>,
     pending_chats: Vec<PendingChat>,
+    shared_files: BTreeMap<String, SharedChatFile>,
+    pending_file_chunks: BTreeMap<(String, u64), PendingFileChunk>,
     events: mpsc::Sender<GuestEvent>,
     ready: Option<oneshot::Sender<Result<()>>>,
 }
@@ -1869,6 +2037,13 @@ impl GuestState {
     }
 
     async fn deliver_group_envelope(&mut self, envelope: GroupEnvelope) -> bool {
+        if let Some(zone_id) = envelope.scope.strip_prefix("zone:") {
+            if self.local_position.zone_id.as_deref() != Some(zone_id) {
+                return true;
+            }
+        } else if envelope.scope != "room" {
+            return true;
+        }
         let Some(session) = self.sessions.session(&envelope.sender_id) else {
             return false;
         };
@@ -1881,12 +2056,52 @@ impl GuestState {
         }
         match self.sender_keys.decrypt_group_json(&envelope, &pinned) {
             Ok(plain) => {
-                if let Some(message) = plain.get("message") {
-                    if validate_chat_message(message).is_ok()
-                        && message.get("senderId").and_then(Value::as_str)
-                            == Some(envelope.sender_id.as_str())
+                if let Some(mut message) = plain.get("message").cloned() {
+                    let remote_game_id = self
+                        .roster
+                        .get(&envelope.sender_id)
+                        .and_then(|player| player.game_id.as_deref());
+                    let msg_sender = message.get("senderId").and_then(Value::as_str);
+                    let valid_author = msg_sender == Some(envelope.sender_id.as_str())
+                        || (remote_game_id.is_some() && msg_sender == remote_game_id);
+                    if !valid_author {
+                        return true;
+                    }
+                    if let Some(enc_value) = message.get("encryptedAttachment").cloned() {
+                        let Ok(desc) =
+                            serde_json::from_value::<EncryptedAttachmentDescriptor>(enc_value)
+                        else {
+                            return true;
+                        };
+                        if envelope
+                            .attachment_digest
+                            .as_deref()
+                            .is_some_and(|digest| digest != desc.digest_b64)
+                        {
+                            return true;
+                        }
+                        let Ok((attachment, _)) = decrypt_attachment(&desc) else {
+                            return true;
+                        };
+                        let Ok(att_value) = serde_json::to_value(&attachment) else {
+                            return true;
+                        };
+                        if let Some(obj) = message.as_object_mut() {
+                            obj.remove("encryptedAttachment");
+                            obj.insert("attachment".to_string(), att_value);
+                        }
+                    }
+                    if let Some(zone_id) = envelope.scope.strip_prefix("zone:")
+                        && let Some(obj) = message.as_object_mut()
                     {
-                        let _ = self.events.send(GuestEvent::Chat(message.clone())).await;
+                        obj.insert(
+                            "channelId".to_string(),
+                            Value::String("current-zone".to_string()),
+                        );
+                        obj.insert("zoneId".to_string(), Value::String(zone_id.to_string()));
+                    }
+                    if validate_chat_message(&message).is_ok() {
+                        let _ = self.events.send(GuestEvent::Chat(message)).await;
                     }
                 }
                 true
@@ -2020,7 +2235,11 @@ impl GuestState {
             }
             "E2EE_GROUP_ENVELOPE" => {
                 if let Ok(envelope) = serde_json::from_value::<GroupEnvelope>(payload) {
-                    if envelope.sender_id == sender_id && envelope.scope == "room" {
+                    let allowed_scope = envelope.scope == "room"
+                        || envelope.scope.strip_prefix("zone:").is_some_and(|zone_id| {
+                            self.local_position.zone_id.as_deref() == Some(zone_id)
+                        });
+                    if envelope.sender_id == sender_id && allowed_scope {
                         if !self.deliver_group_envelope(envelope.clone()).await {
                             let _ = self.start_handshake_with(&envelope.sender_id).await;
                             if self.pending_group.len() < 64 {
@@ -2105,10 +2324,22 @@ impl GuestState {
                                 }),
                             peer_id: peer_id.clone(),
                         };
+                        let prev_zone = existing
+                            .as_ref()
+                            .and_then(|player| player.position.zone_id.clone());
+                        let next_zone = info.position.zone_id.clone();
                         let was_sharing = existing.as_ref().is_some_and(|p| p.is_screen_sharing);
                         let started_sharing = !was_sharing && info.is_screen_sharing;
                         let is_new = existing.is_none();
                         self.roster.insert(peer_id.clone(), info);
+                        if prev_zone != next_zone
+                            && let Some(old_zone) = prev_zone
+                        {
+                            let scope = format!("zone:{old_zone}");
+                            self.sender_keys.unmark_peer(&peer_id);
+                            self.sender_keys.clear_remote_peer_scope(&peer_id, &scope);
+                            let _ = self.sender_keys.rotate_scope(&scope);
+                        }
                         let roster: Vec<PlayerInfo> = self.roster.values().cloned().collect();
                         let _ = self.events.send(GuestEvent::Roster(roster)).await;
                         self.publish_voice_areas().await;
@@ -2301,13 +2532,27 @@ impl GuestState {
             .and_then(|player| player.game_id.clone());
         match kind {
             "dm" => {
-                if let Some(message) = decoded.get("message") {
+                if let Some(ft) = decoded.get("fileTransfer") {
+                    self.handle_file_transfer(sender_id, ft).await;
+                    return;
+                }
+                if let Some(mut message) = decoded.get("message").cloned() {
+                    if let Some(enc_value) = message.get("encryptedAttachment").cloned()
+                        && let Ok(desc) =
+                            serde_json::from_value::<EncryptedAttachmentDescriptor>(enc_value)
+                        && let Ok((attachment, _)) = decrypt_attachment(&desc)
+                        && let Ok(att_value) = serde_json::to_value(&attachment)
+                        && let Some(obj) = message.as_object_mut()
+                    {
+                        obj.remove("encryptedAttachment");
+                        obj.insert("attachment".to_string(), att_value);
+                    }
                     let _ = self
                         .events
                         .send(GuestEvent::DirectMessage {
                             peer_id: sender_id.to_string(),
                             game_id,
-                            message: message.clone(),
+                            message,
                         })
                         .await;
                 }
@@ -2355,10 +2600,133 @@ impl GuestState {
         .await
     }
 
+    async fn handle_file_transfer(&mut self, sender_id: &str, packet: &Value) {
+        let Some(kind) = packet.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(file_id) = packet
+            .get("fileId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+        else {
+            return;
+        };
+        let Some(request_id) = packet
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+        else {
+            return;
+        };
+        let Some(offset) = packet.get("offset").and_then(Value::as_u64) else {
+            return;
+        };
+        if offset >= MAX_CHAT_FILE_BYTES || !offset.is_multiple_of(CHAT_FILE_CHUNK_BYTES as u64) {
+            return;
+        }
+        match kind {
+            "request" => {
+                let mut chunk_b64 = None;
+                if let Some(shared) = self.shared_files.get(file_id) {
+                    let zone_ok = match &shared.zone_id {
+                        None => true,
+                        Some(zone_id) => {
+                            self.local_position.zone_id.as_deref() == Some(zone_id.as_str())
+                                && self.roster.get(sender_id).is_some_and(|player| {
+                                    player.position.zone_id.as_deref() == Some(zone_id.as_str())
+                                })
+                        }
+                    };
+                    if zone_ok && offset < shared.size {
+                        let to_read =
+                            (shared.size - offset).min(CHAT_FILE_CHUNK_BYTES as u64) as usize;
+                        let path = shared.path.clone();
+                        if let Ok(bytes) = async {
+                            use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+                            let mut file = tokio::fs::File::open(&path).await?;
+                            file.seek(std::io::SeekFrom::Start(offset)).await?;
+                            let mut buf = vec![0u8; to_read];
+                            file.read_exact(&mut buf).await?;
+                            Ok::<Vec<u8>, std::io::Error>(buf)
+                        }
+                        .await
+                        {
+                            chunk_b64 = Some(standard_b64_encode(&bytes));
+                        }
+                    }
+                }
+                let reply = match chunk_b64 {
+                    Some(data) => serde_json::json!({
+                        "fileTransfer": {
+                            "type": "chunk",
+                            "fileId": file_id,
+                            "requestId": request_id,
+                            "offset": offset,
+                            "data": data,
+                        }
+                    }),
+                    None => serde_json::json!({
+                        "fileTransfer": {
+                            "type": "missing",
+                            "fileId": file_id,
+                            "requestId": request_id,
+                            "offset": offset,
+                        }
+                    }),
+                };
+                let _ = self.send_direct_envelope(sender_id, "dm", reply).await;
+            }
+            "missing" => {
+                let key = (request_id.to_string(), offset);
+                if let Some(pending) = self.pending_file_chunks.get(&key)
+                    && pending.sender_peer_id == sender_id
+                    && pending.file_id == file_id
+                    && let Some(pending) = self.pending_file_chunks.remove(&key)
+                {
+                    let _ = pending.reply.send(terr(
+                        "Arquivo indisponível. O remetente precisa estar conectado.",
+                    ));
+                }
+            }
+            "chunk" => {
+                let key = (request_id.to_string(), offset);
+                if let Some(pending) = self.pending_file_chunks.get(&key)
+                    && pending.sender_peer_id == sender_id
+                    && pending.file_id == file_id
+                    && let Some(pending) = self.pending_file_chunks.remove(&key)
+                {
+                    let res = packet
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| TransportError("chunk sem dados".into()))
+                        .and_then(|data| {
+                            standard_b64_decode(data, CHAT_FILE_CHUNK_BYTES).map_err(|_| {
+                                TransportError(
+                                    "O arquivo recebido está incompleto ou inválido.".into(),
+                                )
+                            })
+                        })
+                        .and_then(|bytes| {
+                            if bytes.len() != pending.expected_len {
+                                terr("O arquivo recebido está incompleto ou inválido.")
+                            } else {
+                                Ok(bytes)
+                            }
+                        });
+                    let _ = pending.reply.send(res);
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn flush_pending_chats(&mut self) {
         let mut still_pending = Vec::new();
         for chat in std::mem::take(&mut self.pending_chats) {
-            match self.try_send_chat(&chat.channel_id, &chat.content).await {
+            match self
+                .try_send_chat(&chat.channel_id, &chat.content, chat.file.as_ref())
+                .await
+            {
                 Ok(true) => {
                     let _ = chat.reply.send(Ok(()));
                 }
@@ -2380,12 +2748,92 @@ impl GuestState {
     }
 
     /// Retorna `false` se ainda faltam sessões (chat fica pendente).
-    async fn try_send_chat(&mut self, channel_id: &str, content: &str) -> Result<bool> {
-        let mut recipients: Vec<String> = vec![self.host_peer_id().to_string()];
-        for player in self.roster.values() {
-            if player.peer_id != self.host_peer_id() && player.e2ee_version >= 1 {
-                recipients.push(player.peer_id.clone());
+    async fn try_send_chat(
+        &mut self,
+        channel_id: &str,
+        content: &str,
+        file: Option<&OutgoingChatFile>,
+    ) -> Result<bool> {
+        let zone_id: Option<String> = if channel_id == "current-zone" {
+            let Some(current) = self.local_position.zone_id.clone() else {
+                return terr("entre em uma sala para enviar mensagens nela");
+            };
+            Some(current)
+        } else if let Some(target_zone) = channel_id.strip_prefix("zone:") {
+            if self.local_position.zone_id.as_deref() != Some(target_zone) {
+                return terr("entre nessa sala para enviar mensagens nela");
             }
+            Some(target_zone.to_string())
+        } else {
+            None
+        };
+        let scope = match &zone_id {
+            Some(zid) => format!("zone:{zid}"),
+            None => "room".to_string(),
+        };
+        let recipients: Vec<String> = if let Some(zid) = &zone_id {
+            self.roster
+                .values()
+                .filter(|player| {
+                    player.position.zone_id.as_deref() == Some(zid.as_str())
+                        && (player.peer_id == self.host_peer_id() || player.e2ee_version >= 1)
+                })
+                .map(|player| player.peer_id.clone())
+                .collect()
+        } else {
+            let mut list = vec![self.host_peer_id().to_string()];
+            for player in self.roster.values() {
+                if player.peer_id != self.host_peer_id() && player.e2ee_version >= 1 {
+                    list.push(player.peer_id.clone());
+                }
+            }
+            list
+        };
+        // Se for um arquivo grande (`fileOffer`), registra já como compartilhável
+        // mesmo antes de alguém entrar ou responder.
+        let mut encrypted_attachment: Option<EncryptedAttachmentDescriptor> = None;
+        let mut file_offer: Option<ChatFileOffer> = None;
+        if let Some(outgoing) = file {
+            if outgoing.size == 0 || outgoing.size > MAX_CHAT_FILE_BYTES {
+                return terr("arquivo vazio ou acima do limite de 1 GB");
+            }
+            if outgoing.size <= MAX_INLINE_ATTACHMENT_BYTES as u64 {
+                let raw_bytes = tokio::fs::read(&outgoing.path)
+                    .await
+                    .map_err(|error| TransportError(format!("leitura do arquivo: {error}")))?;
+                if raw_bytes.len() > MAX_INLINE_ATTACHMENT_BYTES {
+                    return terr("arquivo acima do limite inline");
+                }
+                encrypted_attachment = Some(encrypt_attachment(
+                    &outgoing.file_id,
+                    &outgoing.name,
+                    &outgoing.mime_type,
+                    &raw_bytes,
+                )?);
+            } else {
+                if self.shared_files.len() >= 64
+                    && let Some(oldest) = self.shared_files.keys().next().cloned()
+                {
+                    self.shared_files.remove(&oldest);
+                }
+                self.shared_files.insert(
+                    outgoing.file_id.clone(),
+                    SharedChatFile {
+                        path: outgoing.path.clone(),
+                        size: outgoing.size,
+                        zone_id: zone_id.clone(),
+                    },
+                );
+                file_offer = Some(ChatFileOffer {
+                    id: outgoing.file_id.clone(),
+                    name: outgoing.name.clone(),
+                    size: outgoing.size,
+                    mime_type: outgoing.mime_type.clone(),
+                });
+            }
+        }
+        if recipients.is_empty() {
+            return Ok(true);
         }
         let mut missing = false;
         for recipient in &recipients {
@@ -2398,9 +2846,9 @@ impl GuestState {
             return Ok(false);
         }
         for recipient in &recipients {
-            if self.sender_keys.needs_distribution("room", recipient) {
+            if self.sender_keys.needs_distribution(&scope, recipient) {
                 let distribution = self.sender_keys.export_distribution(
-                    "room",
+                    &scope,
                     &self.peer_id,
                     &self.config.identity,
                 )?;
@@ -2417,28 +2865,36 @@ impl GuestState {
                     &self.peer_id,
                     serde_json::json!({
                         "to": recipient,
-                        "scope": "room",
+                        "scope": scope,
                         "epoch": epoch,
                         "envelope": envelope,
                     }),
                     now_ms(),
                 ))
                 .await?;
-                self.sender_keys.mark_distributed("room", recipient);
+                self.sender_keys.mark_distributed(&scope, recipient);
             }
         }
-        let payload = build_group_chat_payload(
+        let attachment_digest = encrypted_attachment
+            .as_ref()
+            .map(|att| att.digest_b64.clone());
+        let payload = build_group_chat_payload_with_options(
             &self.peer_id,
             &self.config.name,
             channel_id,
+            zone_id.as_deref(),
             content,
             now_ms(),
+            file.and_then(|f| f.message_id.as_deref()),
+            encrypted_attachment.as_ref(),
+            file_offer.as_ref(),
         )?;
-        let envelope = self.sender_keys.encrypt_group_json(
-            "room",
+        let envelope = self.sender_keys.encrypt_group_json_with_digest(
+            &scope,
             &self.peer_id,
             &self.config.identity,
             &payload,
+            attachment_digest.as_deref(),
         )?;
         self.send_dc(&network_message(
             "E2EE_GROUP_ENVELOPE",
@@ -3255,14 +3711,55 @@ impl GuestState {
                         Command::TeleportToPeer(peer_id) => {
                             self.teleport_to_peer(&peer_id).await;
                         }
-                        Command::SendChat { channel_id, content, reply } => {
+                        Command::SendChat { channel_id, content, file, reply } => {
                             self.pending_chats.push(PendingChat {
                                 channel_id,
                                 content,
+                                file,
                                 reply,
                                 deadline: tokio::time::Instant::now() + Duration::from_secs(10),
                             });
                             self.flush_pending_chats().await;
+                        }
+                        Command::RequestChatFileChunk {
+                            sender_peer_id,
+                            file_id,
+                            request_id,
+                            offset,
+                            expected_len,
+                            reply,
+                        } => {
+                            if !self.ratchets.has_session(&sender_peer_id) {
+                                let _ = self.start_handshake_with(&sender_peer_id).await;
+                                let _ = reply.send(terr(
+                                    "Sessão E2EE com o remetente não está pronta para baixar o arquivo.",
+                                ));
+                                continue;
+                            }
+                            let key = (request_id.clone(), offset);
+                            self.pending_file_chunks.insert(
+                                key.clone(),
+                                PendingFileChunk {
+                                    sender_peer_id: sender_peer_id.clone(),
+                                    file_id: file_id.clone(),
+                                    expected_len,
+                                    reply,
+                                },
+                            );
+                            let packet = serde_json::json!({
+                                "fileTransfer": {
+                                    "type": "request",
+                                    "fileId": file_id,
+                                    "requestId": request_id,
+                                    "offset": offset,
+                                }
+                            });
+                            if let Err(error) =
+                                self.send_direct_envelope(&sender_peer_id, "dm", packet).await
+                                && let Some(pending) = self.pending_file_chunks.remove(&key)
+                            {
+                                let _ = pending.reply.send(Err(error));
+                            }
                         }
                         Command::SendDirectMessage { peer_id, message, reply } => {
                             let res = self

@@ -1097,13 +1097,16 @@ public final class MainActivity extends Activity {
 
     private String compatMediaLabel(JSONObject data, boolean activeRoom, boolean connecting) {
         boolean voice = false, screenShared = false, plainMedia = false;
+        String screenPeer = optText(data, "screen_peer");
         JSONArray stats = data.optJSONArray("media_stats");
         for (int index = 0; stats != null && index < stats.length(); index++) {
             JSONObject stat = stats.optJSONObject(index);
             if (stat == null || stat.optLong("packets") <= 0) continue;
             String kind = (optText(stat, "kind") + " " + optText(stat, "codec")).toLowerCase(java.util.Locale.ROOT);
             if (isCompatVoiceKind(kind)) voice = true;
-            if (isCompatScreenKind(kind)) screenShared = true;
+            if (isCompatScreenKind(kind) && !screenPeer.isEmpty() && screenPeer.equals(optText(stat, "peer_id"))) {
+                screenShared = true;
+            }
         }
         JSONArray peers = data.optJSONArray("media_peers");
         for (int index = 0; peers != null && index < peers.length(); index++) {

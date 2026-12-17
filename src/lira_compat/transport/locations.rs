@@ -401,10 +401,19 @@ impl GuestState {
                 .await;
             return;
         }
+        let old_zone = self.local_position.zone_id.clone();
         self.local_position = position;
+        if let Some(prev_zone) =
+            old_zone.filter(|prev| Some(prev.as_str()) != self.local_position.zone_id.as_deref())
+        {
+            let scope = format!("zone:{prev_zone}");
+            let _ = self.sender_keys.rotate_scope(&scope);
+            self.sender_keys.clear_scope_inbound(&scope);
+        }
         self.media_attempts.clear();
         self.reconcile_media().await;
         self.publish_voice_areas().await;
+        self.flush_pending_group().await;
     }
 
     /// Teleporta o convidado para a posição exata (`x`, `y`, zona e casa) de
@@ -433,10 +442,19 @@ impl GuestState {
                 .await;
             return;
         }
+        let old_zone = self.local_position.zone_id.clone();
         self.local_position = position;
+        if let Some(prev_zone) =
+            old_zone.filter(|prev| Some(prev.as_str()) != self.local_position.zone_id.as_deref())
+        {
+            let scope = format!("zone:{prev_zone}");
+            let _ = self.sender_keys.rotate_scope(&scope);
+            self.sender_keys.clear_scope_inbound(&scope);
+        }
         self.media_attempts.clear();
         self.reconcile_media().await;
         self.publish_voice_areas().await;
+        self.flush_pending_group().await;
     }
 }
 

@@ -121,7 +121,21 @@ const post = (url, body) => fetch(url, {
   body: JSON.stringify(body),
 }).catch(() => {});
 
-const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+const stdB64 = (buf) => {
+  const bytes = new Uint8Array(buf);
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.length))));
+  }
+  return btoa(parts.join(""));
+};
+const fromStdB64 = (str) => {
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+};
+const b64u = (buf) => stdB64(buf)
   .replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
 const fromB64u = (str) => {
   const pad = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
@@ -201,10 +215,308 @@ const chainStep = async (chainKey, info) => {
     const hostNonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
     let mapSent = false;
     let liveEditSent = false;
-    let mediaKey, mediaSalt, unmutedAt;
+    let mediaKey, mediaSalt, sendMediaKey, sendMediaSalt, unmutedAt;
+    let sendMediaCounter = 0;
     let muted = true, sharing = false, liveSound = false;
+    let hostSharing = false;
     const calls = new Map();
     const mediaError = (err) => post("/event", { event: "MEDIA_ERROR", error: String(err) });
+    const dummyCanvas = document.createElement("canvas");
+    dummyCanvas.width = 160;
+    dummyCanvas.height = 90;
+    const dummyCtx = dummyCanvas.getContext("2d");
+    let dummyTick = 0;
+    const paintDummy = () => {
+      dummyTick = (dummyTick + 1) & 0xff;
+      dummyCtx.fillStyle = hostSharing ? "#2d5a9e" : "#0c0e14";
+      dummyCtx.fillRect(0, 0, dummyCanvas.width, dummyCanvas.height);
+      dummyCtx.fillStyle = hostSharing ? "#f5c542" : "#12151f";
+      dummyCtx.fillRect((dummyTick * 3) % 140, 20, 20, 50);
+    };
+    paintDummy();
+    setInterval(paintDummy, 150);
+    const dummyVideoStream = dummyCanvas.captureStream(10);
+    const dummyVideoTrack = dummyVideoStream.getVideoTracks()[0];
+
+    const annexBStartCodeLen = (data, offset) => {
+      if (offset + 4 <= data.length && data[offset] === 0 && data[offset + 1] === 0 && data[offset + 2] === 0 && data[offset + 3] === 1) return 4;
+      if (offset + 3 <= data.length && data[offset] === 0 && data[offset + 1] === 0 && data[offset + 2] === 1) return 3;
+      return 0;
+    };
+    const videoPrefixLen = (data, isKeyframe) => {
+      const firstSc = annexBStartCodeLen(data, 0);
+      if (firstSc > 0 && data.length > firstSc) {
+        const fallback = Math.min(firstSc + 1, data.length, 255);
+        let pos = 0, sc = firstSc;
+        while (sc > 0) {
+          const nalPos = pos + sc;
+          if (nalPos >= data.length) break;
+          const nalType = data[nalPos] & 0x1f;
+          if (nalType >= 1 && nalType <= 5) {
+            return nalPos + 1 <= 255 ? nalPos + 1 : fallback;
+          }
+          let nextPos = -1, nextSc = 0;
+          for (let i = nalPos + 1; i + 2 < data.length; i++) {
+            if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
+              if (i > nalPos + 1 && data[i - 1] === 0) { nextPos = i - 1; nextSc = 4; }
+              else { nextPos = i; nextSc = 3; }
+              break;
+            }
+          }
+          if (nextPos < 0) break;
+          pos = nextPos;
+          sc = nextSc;
+        }
+        return fallback;
+      }
+      return Math.min(isKeyframe ? 10 : 3, data.length, 255);
+    };
+    const escapeRbsp = (input, initialZeros) => {
+      const out = [];
+      let zeros = Math.min(initialZeros, 2);
+      for (const byte of input) {
+        if (zeros >= 2 && byte <= 0x03) { out.push(0x03); zeros = 0; }
+        out.push(byte);
+        zeros = byte === 0 ? Math.min(zeros + 1, 2) : 0;
+      }
+      return new Uint8Array(out);
+    };
+    async function encryptVideoFrame(frame) {
+      if (!sendMediaKey || !sendMediaSalt) return;
+      const data = new Uint8Array(frame.data);
+      if (data.length === 0) return;
+      const isKeyframe = frame.type === "key";
+      const h264 = annexBStartCodeLen(data, 0) > 0 && data.length > annexBStartCodeLen(data, 0);
+      const prefixLen = videoPrefixLen(data, isKeyframe);
+      const prefix = data.subarray(0, prefixLen);
+      const body = data.subarray(prefixLen);
+      const counter = sendMediaCounter++;
+      const counterBytes = new Uint8Array([
+        (counter >>> 24) & 0xff, (counter >>> 16) & 0xff,
+        (counter >>> 8) & 0xff, counter & 0xff,
+      ]);
+      const iv = sendMediaSalt.slice();
+      for (let i = 0; i < 4; i++) iv[i + 8] ^= counterBytes[i];
+      const kid = 0;
+      const additionalData = new Uint8Array([...prefix, kid, ...counterBytes, prefixLen]);
+      const cipher = new Uint8Array(await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData }, sendMediaKey, body
+      ));
+      if (!h264) {
+        const out = new Uint8Array(prefix.length + cipher.length + 8);
+        out.set(prefix);
+        out.set(cipher, prefix.length);
+        out.set(counterBytes, prefix.length + cipher.length);
+        out[prefix.length + cipher.length + 4] = kid;
+        out[prefix.length + cipher.length + 5] = prefixLen;
+        out[prefix.length + cipher.length + 6] = 0x53;
+        out[prefix.length + cipher.length + 7] = 0x46;
+        frame.data = out.buffer;
+        return;
+      }
+      let trailingZeros = 0;
+      for (let i = prefix.length - 1; i >= 0 && trailingZeros < 2 && prefix[i] === 0; i--) trailingZeros++;
+      const rawTail = new Uint8Array(cipher.length + 6);
+      rawTail.set(cipher);
+      rawTail.set(counterBytes, cipher.length);
+      rawTail[cipher.length + 4] = kid;
+      rawTail[cipher.length + 5] = prefixLen;
+      const escaped = escapeRbsp(rawTail, trailingZeros);
+      const out = new Uint8Array(prefix.length + escaped.length + 2);
+      out.set(prefix);
+      out.set(escaped, prefix.length);
+      out[prefix.length + escaped.length] = 0x53;
+      out[prefix.length + escaped.length + 1] = 0x48;
+      frame.data = out.buffer;
+    }
+
+    const inSenderKeys = new Map();
+    const outSenderKeys = new Map();
+    const hostSharedFiles = new Map();
+
+    async function decryptDirectEnvelope(env) {
+      while (recvSeq < env.seq) {
+        const step = await chainStep(recvChain, "lira-e2ee-v1-dm-chain");
+        recvChain = step.next;
+        recvSeq++;
+      }
+      const step = await chainStep(recvChain, "lira-e2ee-v1-dm-chain");
+      recvChain = step.next;
+      recvSeq++;
+      const aesKey = await crypto.subtle.importKey("raw", step.msgKey, "AES-GCM", false, ["decrypt"]);
+      const aad = utf8("lira-e2ee-v1-dm|" + env.senderId + "|" + env.recipientId + "|" + env.seq);
+      const plainBuf = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: fromB64u(env.iv), additionalData: aad },
+        aesKey,
+        fromB64u(env.ciphertext)
+      );
+      return JSON.parse(new TextDecoder().decode(plainBuf));
+    }
+
+    async function sendDirectJson(targetPeerId, kind, bodyObj) {
+      const outStep = await chainStep(sendChain, "lira-e2ee-v1-dm-chain");
+      sendChain = outStep.next;
+      const outSeq = sendSeq++;
+      const outKey = await crypto.subtle.importKey("raw", outStep.msgKey, "AES-GCM", false, ["encrypt"]);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const outAad = utf8("lira-e2ee-v1-dm|" + hostPeerId + "|" + targetPeerId + "|" + outSeq);
+      const ct = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: outAad },
+        outKey,
+        utf8(JSON.stringify(bodyObj))
+      );
+      return {
+        version: 1,
+        senderId: hostPeerId,
+        recipientId: targetPeerId,
+        seq: outSeq,
+        iv: b64u(iv),
+        ciphertext: b64u(ct),
+        kind,
+      };
+    }
+
+    async function encryptHostAttachment(id, name, mimeType, rawBytes) {
+      const dataUrl = "data:" + mimeType + ";base64," + stdB64(rawBytes);
+      const fileKey = crypto.getRandomValues(new Uint8Array(32));
+      const aesKey = await crypto.subtle.importKey("raw", fileKey, "AES-GCM", false, ["encrypt"]);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const aad = utf8("lira-e2ee-v1-att-aad|" + id + "|" + name + "|" + mimeType);
+      const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, aesKey, utf8(dataUrl));
+      const ivB64 = b64u(iv);
+      const ciphertextB64 = b64u(ct);
+      const digest = await crypto.subtle.digest("SHA-256", utf8("lira-e2ee-v1-att|" + ivB64 + "|" + ciphertextB64));
+      return {
+        id,
+        name,
+        size: rawBytes.byteLength,
+        mimeType,
+        iv: ivB64,
+        keyB64: b64u(fileKey),
+        digestB64: b64u(digest),
+        ciphertextB64,
+      };
+    }
+
+    async function decryptGuestAttachment(desc) {
+      const digest = b64u(await crypto.subtle.digest("SHA-256", utf8("lira-e2ee-v1-att|" + desc.iv + "|" + desc.ciphertextB64)));
+      if (digest !== desc.digestB64) throw new Error("attachment digest mismatch");
+      const key = await crypto.subtle.importKey("raw", fromB64u(desc.keyB64), "AES-GCM", false, ["decrypt"]);
+      const aad = utf8("lira-e2ee-v1-att-aad|" + desc.id + "|" + desc.name + "|" + desc.mimeType);
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64u(desc.iv), additionalData: aad }, key, fromB64u(desc.ciphertextB64));
+      const dataUrl = new TextDecoder().decode(plain);
+      const comma = dataUrl.indexOf(",");
+      const rawBytes = fromStdB64(dataUrl.slice(comma + 1));
+      const sha = hex(await crypto.subtle.digest("SHA-256", rawBytes));
+      return { name: desc.name, size: rawBytes.byteLength, type: desc.mimeType, sha256: sha };
+    }
+
+    async function sendHostGroupChat(cmd) {
+      const scope = cmd.zoneId ? "zone:" + cmd.zoneId : "room";
+      let sk = outSenderKeys.get(scope);
+      if (!sk) {
+        sk = { epoch: 1, seq: 0, chainKey: crypto.getRandomValues(new Uint8Array(32)), distributed: false };
+        outSenderKeys.set(scope, sk);
+      }
+      if (!sk.distributed) {
+        const chainKeyB64 = b64u(sk.chainKey);
+        const signBytes = utf8("lira-e2ee-v1-sk-dist|" + hostPeerId + "|" + scope + "|" + sk.epoch + "|" + sk.seq + "|" + chainKeyB64);
+        const sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.privateKey, signBytes));
+        const dist = {
+          version: 1,
+          senderId: hostPeerId,
+          scope,
+          epoch: sk.epoch,
+          seq: sk.seq,
+          chainKeyB64,
+          senderPubB64: identityPub,
+          signature: sig,
+        };
+        const distEnv = await sendDirectJson(conn.peer, "dm", dist);
+        delete distEnv.kind;
+        conn.send({
+          type: "E2EE_KEY_DISTRIBUTION",
+          senderId: hostPeerId,
+          timestamp: Date.now(),
+          payload: { to: conn.peer, scope, epoch: sk.epoch, envelope: distEnv },
+        });
+        sk.distributed = true;
+      }
+      const message = {
+        id: "host-msg-" + Math.random().toString(36).slice(2, 10),
+        senderId: hostPeerId,
+        senderName: "Host",
+        channelId: cmd.zoneId ? "current-zone" : (cmd.channelId || "general"),
+        content: cmd.content || "",
+        timestamp: Date.now(),
+      };
+      if (cmd.zoneId) message.zoneId = cmd.zoneId;
+      let attachmentDigest = "";
+      if (cmd.inlineBase64 && cmd.fileName) {
+        const rawBytes = fromStdB64(cmd.inlineBase64);
+        const encAtt = await encryptHostAttachment(
+          "hatt-" + Math.random().toString(36).slice(2, 10),
+          cmd.fileName,
+          cmd.mimeType || "application/octet-stream",
+          rawBytes
+        );
+        attachmentDigest = encAtt.digestB64;
+        message.encryptedAttachment = encAtt;
+      } else if (cmd.offerBase64 && cmd.fileName) {
+        const rawBytes = fromStdB64(cmd.offerBase64);
+        const fileId = "hoffer-" + Math.random().toString(36).slice(2, 10);
+        hostSharedFiles.set(fileId, rawBytes);
+        message.fileOffer = {
+          id: fileId,
+          name: cmd.fileName,
+          size: rawBytes.byteLength,
+          type: cmd.mimeType || "application/octet-stream",
+        };
+      }
+      const step = await chainStep(sk.chainKey, "lira-e2ee-v1-sk|" + scope + "|" + sk.epoch);
+      const seq = sk.seq;
+      sk.chainKey = step.next;
+      sk.seq = seq + 1;
+      const aesKey = await crypto.subtle.importKey("raw", step.msgKey, "AES-GCM", false, ["encrypt"]);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const aad = utf8("lira-e2ee-v1-group-aad|" + hostPeerId + "|" + scope + "|" + sk.epoch + "|" + seq + "|" + attachmentDigest);
+      const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, aesKey, utf8(JSON.stringify({ message })));
+      const ivB64 = b64u(iv);
+      const ctB64 = b64u(ct);
+      const signBytes = utf8("lira-e2ee-v1-group-msg|" + hostPeerId + "|" + scope + "|" + sk.epoch + "|" + seq + "|" + ivB64 + "|" + ctB64 + "|" + attachmentDigest);
+      const sig = b64u(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.privateKey, signBytes));
+      const payload = { version: 1, senderId: hostPeerId, scope, epoch: sk.epoch, seq, iv: ivB64, ciphertext: ctB64, signature: sig };
+      if (attachmentDigest) payload.attachmentDigest = attachmentDigest;
+      conn.send({ type: "E2EE_GROUP_ENVELOPE", senderId: hostPeerId, timestamp: Date.now(), payload });
+      post("/event", { event: "HOST_CHAT_SENT", scope, fileName: cmd.fileName || null });
+    }
+
+    const cmdEvents = new EventSource("/commands");
+    cmdEvents.onmessage = (evt) => {
+      try {
+        const cmd = JSON.parse(evt.data);
+        if (cmd.type === "host-live") {
+          hostSharing = Boolean(cmd.sharing);
+          paintDummy();
+          conn.send({
+            type: "PLAYER_UPDATE",
+            senderId: hostPeerId,
+            timestamp: Date.now(),
+            payload: {
+              player: {
+                id: hostPeerId,
+                isScreenSharing: hostSharing,
+                isCameraOff: !hostSharing,
+              },
+            },
+          });
+          post("/event", { event: "HOST_LIVE_STATE", sharing: hostSharing });
+        } else if (cmd.type === "host-send-chat") {
+          sendHostGroupChat(cmd).catch((err) => post("/event", { event: "HOST_CHAT_ERROR", error: String(err) }));
+        }
+      } catch {}
+    };
+    conn.on("close", () => cmdEvents.close());
 
     // Inverse SFrame transform before Chromium's jitter buffer/decoder.
     async function decryptFrame(frame) {
@@ -285,7 +597,7 @@ const chainStep = async (chainKey, info) => {
             post("/event", { event: "TRACK", kind: track.kind, call: p.metadata.kind });
           }
         } }))
-          .pipeTo(writable).catch(mediaError);
+          .pipeTo(writable).catch((err) => mediaError("recv:" + (p.metadata && p.metadata.kind) + ":" + track.kind + ": " + err));
         if (track.kind === "video") {
           const video = document.createElement("video");
           video.muted = true;
@@ -309,8 +621,28 @@ const chainStep = async (chainKey, info) => {
         }
       };
       await pc.setRemoteDescription(p.sdp);
-      // Like Lira, negotiate bidirectional audio, with no physical input.
-      pc.getTransceivers().find(t => t.receiver.track.kind === "audio").direction = "sendrecv";
+      // Like Lira, negotiate bidirectional audio + dummy video track on main.
+      const audioTransceiver = pc.getTransceivers().find(t => t.receiver.track.kind === "audio");
+      if (audioTransceiver) audioTransceiver.direction = "sendrecv";
+      if (p.metadata?.kind === "main") {
+        const videoTransceiver = pc.getTransceivers().find(t => t.receiver.track.kind === "video");
+        if (videoTransceiver && dummyVideoTrack) {
+          videoTransceiver.direction = "sendrecv";
+          await videoTransceiver.sender.replaceTrack(dummyVideoTrack);
+          let sentVideoFrames = 0;
+          const { readable, writable } = videoTransceiver.sender.createEncodedStreams();
+          readable.pipeThrough(new TransformStream({
+            transform: async (frame, output) => {
+              await encryptVideoFrame(frame);
+              output.enqueue(frame);
+              sentVideoFrames++;
+              if (sentVideoFrames === 5) {
+                post("/event", { event: "HOST_DUMMY_VIDEO_SENT", frames: sentVideoFrames });
+              }
+            },
+          })).pipeTo(writable).catch((err) => mediaError("send:video: " + err));
+        }
+      }
       await pc.setLocalDescription(await pc.createAnswer());
       signal("ANSWER", { sdp: pc.localDescription.toJSON() });
       post("/event", { event: "ANSWER", codecs: pc.localDescription.sdp.split("\\r\\n").filter(l => l.startsWith("m=")) });
@@ -495,6 +827,10 @@ const chainStep = async (chainKey, info) => {
             "lira-sframe-key-salt", 44);
           mediaKey = await crypto.subtle.importKey("raw", media.slice(0, 32), "AES-GCM", false, ["decrypt"]);
           mediaSalt = media.slice(32);
+          const sendMedia = await hkdfBytes(root, utf8("lira-sframe-v1|" + hostPeerId + "|" + conn.peer + "|0"),
+            "lira-sframe-key-salt", 44);
+          sendMediaKey = await crypto.subtle.importKey("raw", sendMedia.slice(0, 32), "AES-GCM", false, ["encrypt"]);
+          sendMediaSalt = sendMedia.slice(32);
           const l2h = await hkdfBytes(root, transcript, "lira-e2ee-v1-l2h", 32);
           const h2l = await hkdfBytes(root, transcript, "lira-e2ee-v1-h2l", 32);
           sendChain = hostIsLow ? l2h : h2l;
@@ -503,25 +839,81 @@ const chainStep = async (chainKey, info) => {
           recvSeq = 0;
         } catch {}
         sendRoomState();
-      } else if (msg.type === "E2EE_DIRECT_ENVELOPE" && msg.payload && recvChain) {
+      } else if (msg.type === "E2EE_KEY_DISTRIBUTION" && msg.payload?.envelope && recvChain) {
+        try {
+          const dist = await decryptDirectEnvelope(msg.payload.envelope);
+          inSenderKeys.set(dist.scope, {
+            epoch: dist.epoch,
+            seq: dist.seq,
+            chainKey: fromB64u(dist.chainKeyB64),
+          });
+        } catch (err) {
+          post("/event", { event: "E2EE_GROUP_ERROR", error: "dist: " + String(err) });
+        }
+      } else if (msg.type === "E2EE_GROUP_ENVELOPE" && msg.payload) {
         try {
           const env = msg.payload;
-          while (recvSeq < env.seq) {
-            const step = await chainStep(recvChain, "lira-e2ee-v1-dm-chain");
-            recvChain = step.next;
-            recvSeq++;
+          const sk = inSenderKeys.get(env.scope);
+          if (!sk || sk.epoch !== env.epoch) throw new Error("missing sender key for " + env.scope);
+          while (sk.seq < env.seq) {
+            const s = await chainStep(sk.chainKey, "lira-e2ee-v1-sk|" + env.scope + "|" + env.epoch);
+            sk.chainKey = s.next;
+            sk.seq++;
           }
-          const step = await chainStep(recvChain, "lira-e2ee-v1-dm-chain");
-          recvChain = step.next;
-          recvSeq++;
+          const step = await chainStep(sk.chainKey, "lira-e2ee-v1-sk|" + env.scope + "|" + env.epoch);
+          sk.chainKey = step.next;
+          sk.seq++;
+          const digest = env.attachmentDigest || "";
           const aesKey = await crypto.subtle.importKey("raw", step.msgKey, "AES-GCM", false, ["decrypt"]);
-          const aad = utf8("lira-e2ee-v1-dm|" + env.senderId + "|" + env.recipientId + "|" + env.seq);
+          const aad = utf8("lira-e2ee-v1-group-aad|" + env.senderId + "|" + env.scope + "|" + env.epoch + "|" + env.seq + "|" + digest);
           const plainBuf = await crypto.subtle.decrypt(
             { name: "AES-GCM", iv: fromB64u(env.iv), additionalData: aad },
             aesKey,
             fromB64u(env.ciphertext)
           );
           const decoded = JSON.parse(new TextDecoder().decode(plainBuf));
+          const m = decoded?.message || {};
+          let attInfo = null;
+          if (m.encryptedAttachment) {
+            if (digest && m.encryptedAttachment.digestB64 !== digest) throw new Error("group attachment digest mismatch");
+            attInfo = await decryptGuestAttachment(m.encryptedAttachment);
+          }
+          post("/event", {
+            event: "GROUP_CHAT_RECEIVED",
+            scope: env.scope,
+            channelId: m.channelId || null,
+            zoneId: m.zoneId || null,
+            content: m.content || "",
+            attachmentName: attInfo?.name || null,
+            attachmentSize: attInfo?.size ?? null,
+            attachmentType: attInfo?.type || null,
+            attachmentSha256: attInfo?.sha256 || null,
+            fileOfferName: m.fileOffer?.name || null,
+            fileOfferSize: m.fileOffer?.size ?? null,
+          });
+        } catch (err) {
+          post("/event", { event: "E2EE_GROUP_ERROR", error: String(err) });
+        }
+      } else if (msg.type === "E2EE_DIRECT_ENVELOPE" && msg.payload && recvChain) {
+        try {
+          const env = msg.payload;
+          const decoded = await decryptDirectEnvelope(env);
+          if (decoded?.fileTransfer && sendChain) {
+            const ft = decoded.fileTransfer;
+            if (ft.type === "request") {
+              const bytes = hostSharedFiles.get(ft.fileId);
+              let packet;
+              if (bytes && ft.offset < bytes.byteLength) {
+                const slice = bytes.subarray(ft.offset, Math.min(ft.offset + 128 * 1024, bytes.byteLength));
+                packet = { type: "chunk", fileId: ft.fileId, requestId: ft.requestId, offset: ft.offset, data: stdB64(slice) };
+              } else {
+                packet = { type: "missing", fileId: ft.fileId, requestId: ft.requestId, offset: ft.offset };
+              }
+              const replyEnv = await sendDirectJson(env.senderId, "dm", { fileTransfer: packet });
+              conn.send({ type: "E2EE_DIRECT_ENVELOPE", senderId: hostPeerId, timestamp: Date.now(), payload: replyEnv });
+            }
+            return;
+          }
           const dm = decoded?.message || {};
           post("/event", {
             event: "E2EE_DIRECT_DM",
@@ -530,13 +922,7 @@ const chainStep = async (chainKey, info) => {
             friendRequestTo: dm.friendRequest?.toUserId || null,
           });
           if (sendChain && dm.friendRequest) {
-            const outStep = await chainStep(sendChain, "lira-e2ee-v1-dm-chain");
-            sendChain = outStep.next;
-            const outSeq = sendSeq++;
-            const outKey = await crypto.subtle.importKey("raw", outStep.msgKey, "AES-GCM", false, ["encrypt"]);
-            const iv = crypto.getRandomValues(new Uint8Array(12));
-            const outAad = utf8("lira-e2ee-v1-dm|" + hostPeerId + "|" + env.senderId + "|" + outSeq);
-            const replyBody = utf8(JSON.stringify({
+            const replyEnv = await sendDirectJson(env.senderId, "dm", {
               kind: "dm",
               message: {
                 id: "dm-host-e2e-1",
@@ -547,25 +933,12 @@ const chainStep = async (chainKey, info) => {
                 content: "oi do Host na sala",
                 timestamp: Date.now(),
               },
-            }));
-            const ct = await crypto.subtle.encrypt(
-              { name: "AES-GCM", iv, additionalData: outAad },
-              outKey,
-              replyBody
-            );
+            });
             conn.send({
               type: "E2EE_DIRECT_ENVELOPE",
               senderId: hostPeerId,
               timestamp: Date.now(),
-              payload: {
-                version: 1,
-                senderId: hostPeerId,
-                recipientId: env.senderId,
-                seq: outSeq,
-                iv: b64u(iv),
-                ciphertext: b64u(ct),
-                kind: "dm",
-              },
+              payload: replyEnv,
             });
           }
         } catch (err) {
@@ -621,6 +994,7 @@ const chainStep = async (chainKey, info) => {
 
 let readyPrinted = false;
 let port = 0;
+const cmdClients = new Set();
 
 const readBody = (req) =>
   new Promise((resolve) => {
@@ -635,6 +1009,27 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204);
     res.end();
     shutdown();
+  } else if (url.pathname === "/commands") {
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    });
+    res.write(": ok\n\n");
+    cmdClients.add(res);
+    req.on("close", () => cmdClients.delete(res));
+  } else if (url.pathname === "/host-live" && req.method === "POST") {
+    const body = JSON.parse(await readBody(req));
+    const payload = `data: ${JSON.stringify({ type: "host-live", sharing: Boolean(body.sharing) })}\n\n`;
+    for (const client of cmdClients) client.write(payload);
+    res.writeHead(204);
+    res.end();
+  } else if (url.pathname === "/host-send-chat" && req.method === "POST") {
+    const body = JSON.parse(await readBody(req));
+    const payload = `data: ${JSON.stringify({ type: "host-send-chat", ...body })}\n\n`;
+    for (const client of cmdClients) client.write(payload);
+    res.writeHead(204);
+    res.end();
   } else if (url.pathname === "/host.html") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(hostHtml);

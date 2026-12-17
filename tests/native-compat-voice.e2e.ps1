@@ -17,8 +17,23 @@ public static class CompatContextInput {
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref Point point);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, string text);
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")] private static extern IntPtr SendInputMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    public static bool ParentReady(IntPtr parent, IntPtr dialog) {
+        return parent != IntPtr.Zero && !IsWindowVisible(dialog) && IsWindowEnabled(parent);
+    }
+    public static bool SelectFile(IntPtr field, IntPtr open, string path) {
+        if (SendMessage(field, 0x000C, IntPtr.Zero, path) == IntPtr.Zero) return false;
+        SendInputMessage(field, 0x00B1, new IntPtr(-1), new IntPtr(-1));
+        SendInputMessage(field, 0x0102, new IntPtr(' '), IntPtr.Zero);
+        SendInputMessage(field, 0x0102, new IntPtr(8), IntPtr.Zero);
+        System.Threading.Thread.Sleep(80);
+        return PostMessage(open, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+    }
     public static void RightClick(IntPtr window, int x, int y) {
         var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -42,6 +57,68 @@ $testRoot = Join-Path $root 'target'
 $null = New-Item -ItemType Directory -Path $testRoot -Force
 $data = Join-Path $testRoot ('compat-voice-e2e-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $data
+
+function Select-CompatFile([string]$Window, [string]$Button, [string]$Title, [string]$Path, [double]$TimeoutSeconds = 12) {
+    $parentWindow = Find-Named $desktop $children $Window
+    if (!$parentWindow) { $null = Wait-Control $Window $Button; $parentWindow = Find-Named $desktop $children $Window }
+    if (!$parentWindow) { throw "[--muted] Janela '$Window' ausente antes do seletor de arquivos." }
+    $parentHandle = [IntPtr]$parentWindow.Current.NativeWindowHandle
+    Click-Control $Window $Button
+    $automationId = [Windows.Automation.AutomationElement]::AutomationIdProperty
+    $className = [Windows.Automation.AutomationElement]::ClassNameProperty
+    $fileName = [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.OrCondition]::new(
+            [Windows.Automation.PropertyCondition]::new($automationId, '1148'),
+            [Windows.Automation.PropertyCondition]::new($automationId, '1001')
+        ),
+        [Windows.Automation.PropertyCondition]::new($className, 'Edit')
+    )
+    $openButton = [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new($automationId, '1'),
+        [Windows.Automation.PropertyCondition]::new($className, 'Button')
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    do {
+        $dialog = Find-Named $desktop $children $Title
+        if (!$dialog) {
+            $dialog = Find-Named (Find-Named $desktop $children $Window) $descendants $Title
+        }
+        if ($dialog) {
+            $dialogHandle = [IntPtr]$dialog.Current.NativeWindowHandle
+            $field = $dialog.FindFirst($descendants, $fileName)
+            $open = $dialog.FindFirst($descendants, $openButton)
+            if ($field -and $open -and [CompatContextInput]::SelectFile(
+                $field.Current.NativeWindowHandle, $open.Current.NativeWindowHandle, $Path
+            )) {
+                $closedDeadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+                do {
+                    if ([CompatContextInput]::ParentReady($parentHandle, $dialogHandle)) { return }
+                    Start-Sleep -Milliseconds 80
+                } while ([DateTime]::UtcNow -lt $closedDeadline)
+                throw "[--muted] O seletor '$Title' não fechou em '$Window'."
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "[--muted] O seletor '$Title' não apresentou campo de arquivo e botão de confirmar."
+}
+
+function Wait-HostEvent([scriptblock]$Predicate, [string]$Description) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        if (Test-Path -LiteralPath $hostEvents) {
+            $entries = @(Get-Content -LiteralPath $hostEvents -Encoding utf8 -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($_.Trim()) { $_ | ConvertFrom-Json }
+            })
+            $err = $entries | Where-Object { $_.event -in @('E2EE_GROUP_ERROR', 'HOST_CHAT_ERROR', 'MEDIA_ERROR') } | Select-Object -First 1
+            if ($err) { throw "[--muted] Erro no host Chromium ($($err.event)): $($err.error)" }
+            $hit = $entries | Where-Object $Predicate | Select-Object -First 1
+            if ($hit) { return $hit }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "[--muted] Timeout aguardando evento do host: $Description."
+}
 
 function Set-TestField([string]$Window, [string]$Name, [string]$Value) {
     $type = [Windows.Automation.PropertyCondition]::new(
@@ -79,7 +156,7 @@ function Wait-MediaEvent([string]$Name) {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
         foreach ($line in (Get-Content -LiteralPath $hostEvents -Encoding utf8)) {
-            if ($line -notmatch '"event":"(TRACK|VOICE|VIDEO|SCREEN_AUDIO|SILENCE|MEDIA_ERROR)"') { continue }
+            if ($line -notmatch '"event":"(TRACK|VOICE|VIDEO|SCREEN_AUDIO|SILENCE|HOST_DUMMY_VIDEO_SENT|HOST_LIVE_STATE|MEDIA_ERROR)"') { continue }
             $entry = $line | ConvertFrom-Json
             if ($entry.event -eq 'MEDIA_ERROR') { throw "[--muted] Host Chromium: $($entry.error)" }
             if ($entry.event -eq $Name) { return $entry }
@@ -174,6 +251,97 @@ try {
 
     $track = Wait-MediaEvent 'TRACK'
     if ($track.kind -ne 'audio' -or $track.call -ne 'main') { throw '[--muted] Trilha inicial incorreta.' }
+
+    # O host Lira envia trilha dummy de vídeo na chamada `main` mesmo sem live ativa:
+    # a tela de live NÃO pode abrir enquanto `isScreenSharing` for falso.
+    $null = Wait-MediaEvent 'HOST_DUMMY_VIDEO_SENT'
+    Start-Sleep -Milliseconds 300
+    $null = Wait-Control $mika 'Na chamada · 2 pessoas'
+    Wait-Absent $mika 'Tela de Host'
+    Wait-Absent $mika 'Silenciar live'
+
+    # Quando o host Lira inicia uma live real (`isScreenSharing: true`), a tela de live
+    # aparece; ao encerrar (`isScreenSharing: false`), volta para a chamada normal.
+    $hostHttpBase = ($wsUrl -replace '^ws://', 'http://' -replace '/peerjs$', '')
+    Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-live" -ContentType 'application/json' -Body '{"sharing":true}' | Out-Null
+    $null = Wait-Control $mika 'Tela de Host'
+    $null = Wait-Control $mika 'Silenciar live'
+    Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-live" -ContentType 'application/json' -Body '{"sharing":false}' | Out-Null
+    Wait-Absent $mika 'Tela de Host'
+    Wait-Absent $mika 'Silenciar live'
+    $null = Wait-Control $mika 'Na chamada · 2 pessoas'
+
+    # Ao entrar na sala (Casa da Vila), o chat muda automaticamente para o canal da sala
+    # e envia mensagens cifradas no escopo `zone:house-zone-furn-a`.
+    $null = Wait-Control $mika '# Casa da Vila'
+    Set-TestField $mika 'Mensagem' 'oi na sala da casa'
+    Click-Control $mika 'Enviar mensagem'
+    $zoneText = Wait-HostEvent { $_.event -eq 'GROUP_CHAT_RECEIVED' -and $_.content -eq 'oi na sala da casa' } 'mensagem de texto na sala'
+    if ($zoneText.scope -ne 'zone:house-zone-furn-a' -or $zoneText.channelId -ne 'current-zone' -or $zoneText.zoneId -ne 'house-zone-furn-a') {
+        throw "[--muted] Mensagem da sala saiu no escopo/canal errado: $($zoneText | ConvertTo-Json -Compress)"
+    }
+
+    # O host Lira envia um arquivo binário inline (.pdf) + imagem PNG sem texto na sala atual;
+    # Mika recebe ambos na sala e consegue salvar o arquivo com conteúdo idêntico.
+    $hostPdfBytes = [System.Text.Encoding]::UTF8.GetBytes("%PDF-1.7`nConteudo binario de prova " + ('X' * 4096))
+    $hostPdfHash = ([System.Security.Cryptography.SHA256]::Create().ComputeHash($hostPdfBytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+    $hostPdfBody = @{
+        zoneId = 'house-zone-furn-a'
+        content = ''
+        fileName = 'prova.pdf'
+        mimeType = 'application/pdf'
+        inlineBase64 = [Convert]::ToBase64String($hostPdfBytes)
+    } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-send-chat" -ContentType 'application/json' -Body $hostPdfBody | Out-Null
+    $null = Wait-Control $mika 'Salvar prova.pdf'
+
+    $savedPdf = Join-Path $data 'prova-salva.pdf'
+    Select-CompatFile $mika 'Salvar prova.pdf' 'Salvar arquivo do chat' $savedPdf
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (!(Test-Path -LiteralPath $savedPdf) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    $savedPdfHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $savedPdf).Hash.ToLowerInvariant()
+    if ($savedPdfHash -ne $hostPdfHash) {
+        throw "[--muted] Hash do arquivo inline salvo divergiu: esperado $hostPdfHash, veio $savedPdfHash."
+    }
+
+    # O host Lira também envia um arquivo via `fileOffer` (P2P em pedaços de 128 KiB);
+    # Mika baixa pela UI e confirma integridade byte a byte.
+    $offerBytes = New-Object byte[] (300 * 1024)
+    [System.Random]::new(42).NextBytes($offerBytes)
+    $offerHash = ([System.Security.Cryptography.SHA256]::Create().ComputeHash($offerBytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+    $offerBody = @{
+        zoneId = 'house-zone-furn-a'
+        content = ''
+        fileName = 'grande.bin'
+        mimeType = 'application/octet-stream'
+        offerBase64 = [Convert]::ToBase64String($offerBytes)
+    } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-send-chat" -ContentType 'application/json' -Body $offerBody | Out-Null
+    $null = Wait-Control $mika 'Salvar grande.bin'
+    $savedOffer = Join-Path $data 'grande-salvo.bin'
+    Select-CompatFile $mika 'Salvar grande.bin' 'Salvar arquivo do chat' $savedOffer
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ((!(Test-Path -LiteralPath $savedOffer) -or (Get-Item -LiteralPath $savedOffer).Length -lt $offerBytes.Length) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    $savedOfferHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $savedOffer).Hash.ToLowerInvariant()
+    if ($savedOfferHash -ne $offerHash) {
+        throw "[--muted] Hash do arquivo P2P (fileOffer) salvo divergiu: esperado $offerHash, veio $savedOfferHash."
+    }
+
+    # Mika envia um arquivo qualquer pela UI na sala atual e o host Chromium decifra
+    # `encryptedAttachment` no escopo `zone:house-zone-furn-a` com SHA-256 idêntico.
+    $uploadPath = Join-Path $data 'envio-qualquer.zip'
+    $uploadBytes = New-Object byte[] 12345
+    [System.Random]::new(99).NextBytes($uploadBytes)
+    [IO.File]::WriteAllBytes($uploadPath, $uploadBytes)
+    $uploadHash = ([System.Security.Cryptography.SHA256]::Create().ComputeHash($uploadBytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+    Select-CompatFile $mika 'Enviar arquivo' 'Escolher arquivo do chat' $uploadPath
+    $uploaded = Wait-HostEvent { $_.event -eq 'GROUP_CHAT_RECEIVED' -and $_.attachmentName -eq 'envio-qualquer.zip' } 'anexo enviado pelo Clean'
+    if ($uploaded.scope -ne 'zone:house-zone-furn-a' -or $uploaded.attachmentSha256 -ne $uploadHash -or $uploaded.attachmentSize -ne $uploadBytes.Length) {
+        throw "[--muted] Anexo enviado pelo Clean divergiu no host: $($uploaded | ConvertTo-Json -Compress)"
+    }
+
     Click-Control $mika 'Ativar microfone'
     $null = Wait-Control $mika 'Desativar microfone'
     $voice = Wait-MediaEvent 'VOICE'

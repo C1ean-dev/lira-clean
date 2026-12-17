@@ -22,14 +22,14 @@ use serde_json::{Map, Number, Value};
 
 /// Teto por chunk do PeerJS (`util.chunkedMTU`).
 pub const PEERJS_CHUNKED_MTU: usize = 16_300;
-/// Limite de um payload reconstruído a partir de chunks (16 MiB).
-pub const MAX_REASSEMBLED_BYTES: usize = 16 * 1024 * 1024;
+/// Limite de um payload reconstruído a partir de chunks (48 MiB, comporta anexos inline de 15 MiB cifrados).
+pub const MAX_REASSEMBLED_BYTES: usize = 48 * 1024 * 1024;
 /// Limite de chunks por mensagem reconstruída.
-pub const MAX_CHUNKS_PER_MESSAGE: usize = 1024;
+pub const MAX_CHUNKS_PER_MESSAGE: usize = 3200;
 /// Limite de transferências chunked simultâneas em andamento.
 pub const MAX_INFLIGHT_MESSAGES: usize = 8;
-/// Limite de chunks de saída (o convidado só envia mensagens pequenas).
-pub const MAX_OUTGOING_CHUNKS: usize = 64;
+/// Limite de chunks de saída (comporta anexos inline de até 15 MiB cifrados).
+pub const MAX_OUTGOING_CHUNKS: usize = 3200;
 /// Limite de profundidade de aninhamento na decodificação.
 const MAX_DEPTH: usize = 32;
 /// Limite de elementos materializados em mensagens JSON comuns.

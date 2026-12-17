@@ -144,7 +144,7 @@ test("[--muted] entra em chamadas do Lira em salas, casas e cômodos sem mistura
           removeEventListener: () => {},
         };
 
-        // Create an oscillator audio track to simulate real WebRTC remote media
+        // Create an oscillator audio track + dummy video track (like real Lira)
         const ctx = new AudioContext();
         const dest = ctx.createMediaStreamDestination();
         const osc = ctx.createOscillator();
@@ -152,7 +152,17 @@ test("[--muted] entra em chamadas do Lira em salas, casas e cômodos sem mistura
         gain.gain.value = 0.0001; // nearly silent, muted for test
         osc.connect(gain).connect(dest);
         osc.start();
-        this.remoteStream = dest.stream;
+        const dummyCanvas = document.createElement("canvas");
+        dummyCanvas.width = 16;
+        dummyCanvas.height = 16;
+        const dummyCtx = dummyCanvas.getContext("2d");
+        dummyCtx.fillStyle = "#0c0e14";
+        dummyCtx.fillRect(0, 0, 16, 16);
+        const dummyVideoTrack = dummyCanvas.captureStream(5).getVideoTracks()[0];
+        this.remoteStream = new MediaStream([
+          ...dest.stream.getAudioTracks(),
+          ...(dummyVideoTrack ? [dummyVideoTrack] : []),
+        ]);
 
         setTimeout(() => {
           this._emit("stream", this.remoteStream);
@@ -287,6 +297,30 @@ test("[--muted] entra em chamadas do Lira em salas, casas e cômodos sem mistura
   await expect(cozinhaRoster).toBeVisible({ timeout: 10_000 });
   await expect(cozinhaRoster.getByText("Mika", { exact: false })).toBeVisible();
   await expect(cozinhaRoster.getByText("clean", { exact: false })).toBeVisible();
+
+  // Remote peer sent a dummy video track without an active live: live screen must NOT appear
+  await expect(page.getByText("Tela de clean", { exact: true })).toHaveCount(0);
+
+  // When remote peer announces a live (isScreenSharing: true), live screen appears;
+  // when remote peer ends the live (isScreenSharing: false), live screen disappears.
+  await page.evaluate(() => {
+    window.sendFromLira("PLAYER_UPDATE", {
+      player: {
+        id: "lira-087CBBD7-48E7-47E4-ABD1-554505B1A968-peer-remote",
+        isScreenSharing: true,
+      },
+    }, "lira-087CBBD7-48E7-47E4-ABD1-554505B1A968-peer-remote");
+  });
+  await expect(page.getByText("Tela de clean", { exact: true })).toBeVisible({ timeout: 5000 });
+  await page.evaluate(() => {
+    window.sendFromLira("PLAYER_UPDATE", {
+      player: {
+        id: "lira-087CBBD7-48E7-47E4-ABD1-554505B1A968-peer-remote",
+        isScreenSharing: false,
+      },
+    }, "lira-087CBBD7-48E7-47E4-ABD1-554505B1A968-peer-remote");
+  });
+  await expect(page.getByText("Tela de clean", { exact: true })).toHaveCount(0);
 
   // Screen sharing: start screen share
   const screenButton = page.getByRole("button", { name: "Compartilhar tela" });
