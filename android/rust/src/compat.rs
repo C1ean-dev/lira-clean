@@ -370,6 +370,47 @@ fn capped(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
+fn is_peer_sharing(state: &CompatState, peer_id: &str) -> bool {
+    state
+        .roster
+        .iter()
+        .any(|player| player.id == peer_id && player.is_screen_sharing)
+}
+
+fn has_main_media(state: &CompatState, peer_id: &str) -> bool {
+    state
+        .media_peers
+        .iter()
+        .any(|peer| peer.peer_id == peer_id && peer.kind == "main")
+}
+
+fn clear_screen(state: &mut CompatState) {
+    state.screen_peer = None;
+    state.screen_codec = None;
+    state.video_frames.clear();
+    state.video_bytes = 0;
+    state.video_dims = None;
+}
+
+fn sync_screen_peer(state: &mut CompatState, playback: &mut CompatPlayback) {
+    let keep_current = state
+        .screen_peer
+        .as_deref()
+        .is_some_and(|peer_id| is_peer_sharing(state, peer_id));
+    if !keep_current {
+        clear_screen(state);
+        if let Some(peer_id) = state
+            .roster
+            .iter()
+            .find(|player| player.is_screen_sharing && has_main_media(state, &player.id))
+            .map(|player| player.id.clone())
+        {
+            state.screen_peer = Some(peer_id);
+        }
+    }
+    playback.screen_peer = state.screen_peer.clone();
+}
+
 fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: GuestEvent) {
     match event {
         GuestEvent::HostVerified {
@@ -381,11 +422,6 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
             state.error = None;
         }
         GuestEvent::Roster(players) => {
-            state.screen_peer = players
-                .iter()
-                .find(|player| player.is_screen_sharing)
-                .map(|player| capped(&player.peer_id, 512));
-            playback.screen_peer = state.screen_peer.clone();
             state.roster = players
                 .into_iter()
                 .take(MAX_ROSTER)
@@ -397,6 +433,7 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
                     is_screen_sharing: player.is_screen_sharing,
                 })
                 .collect();
+            sync_screen_peer(state, playback);
         }
         GuestEvent::VoiceAreas(areas) => state.voice_areas = areas,
         GuestEvent::Channels(channels) => {
@@ -417,16 +454,37 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
                     .and_then(Value::as_str)
                     .unwrap_or_default()
             };
-            let (id, sender_id, content) = (text("id"), text("senderId"), text("content"));
+            let (id, sender_id) = (text("id"), text("senderId"));
+            let mut content = text("content").to_string();
+            let attachment_name = message
+                .get("attachment")
+                .or_else(|| message.get("fileOffer"))
+                .and_then(|att| att.get("name"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty());
+            if let Some(name) = attachment_name {
+                if content.is_empty() {
+                    content = format!("[Arquivo: {name}]");
+                } else {
+                    content = format!("{content}\n[Arquivo: {name}]");
+                }
+            }
             if id.is_empty() || sender_id.is_empty() || content.is_empty() {
                 return;
             }
+            let raw_channel = text("channelId");
+            let zone_id = text("zoneId");
+            let channel_id = if raw_channel == "current-zone" && !zone_id.is_empty() {
+                format!("zone:{}", capped(zone_id, 500))
+            } else {
+                capped(raw_channel, 512)
+            };
             let message = MessageEntry {
                 id: capped(id, 512),
                 sender_id: capped(sender_id, 512),
                 sender_name: capped(text("senderName"), 64),
-                channel_id: capped(text("channelId"), 512),
-                content: capped(content, 4000),
+                channel_id,
+                content: capped(&content, 4000),
                 timestamp: message
                     .get("timestamp")
                     .and_then(Value::as_i64)
@@ -455,6 +513,7 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
             } else if state.media_peers.len() < MAX_MEDIA_PEERS {
                 state.media_peers.push(entry);
             }
+            sync_screen_peer(state, playback);
         }
         GuestEvent::MediaStats(stats) => {
             let entry = MediaStatEntry {
@@ -486,6 +545,20 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
             keyframe,
             data,
         } => {
+            let capped_peer = capped(&peer_id, 512);
+            if !is_peer_sharing(state, &capped_peer) {
+                return;
+            }
+            match state.screen_peer.as_deref() {
+                None => {
+                    state.screen_peer = Some(capped_peer.clone());
+                    playback.screen_peer = state.screen_peer.clone();
+                }
+                Some(current) if current != capped_peer.as_str() => {
+                    return;
+                }
+                Some(_) => {}
+            }
             // Só H.264 vai ao decodificador do aparelho; VP8/VP9
             // ficam no indicador textual (screen_codec no snapshot).
             state.screen_codec = Some(capped(&codec, 64));
@@ -493,8 +566,7 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
                 return;
             }
             if keyframe
-                && let Some([width, height]) =
-                    lira_clean::media::video::h264_dimensions(&data)
+                && let Some([width, height]) = lira_clean::media::video::h264_dimensions(&data)
             {
                 state.video_dims = Some((width, height));
             }
@@ -514,7 +586,7 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
             }
             state.video_bytes += data.len();
             state.video_frames.push_back(VideoFrameEntry {
-                peer_id: capped(&peer_id, 512),
+                peer_id: capped_peer,
                 keyframe,
                 width,
                 height,
@@ -526,8 +598,17 @@ fn apply_event(state: &mut CompatState, playback: &mut CompatPlayback, event: Gu
                 .media_peers
                 .retain(|peer| !(peer.peer_id == peer_id && peer.kind == kind));
             playback.remove_peer(&peer_id);
-            state.video_frames.retain(|frame| frame.peer_id != peer_id);
-            state.video_bytes = state.video_frames.iter().map(|frame| frame.data.len()).sum();
+            if kind == "main" && state.screen_peer.as_deref() == Some(peer_id.as_str()) {
+                clear_screen(state);
+            } else {
+                state.video_frames.retain(|frame| frame.peer_id != peer_id);
+                state.video_bytes = state
+                    .video_frames
+                    .iter()
+                    .map(|frame| frame.data.len())
+                    .sum();
+            }
+            sync_screen_peer(state, playback);
         }
         GuestEvent::DirectMessage {
             peer_id,
@@ -1386,6 +1467,83 @@ mod tests {
         );
         assert!(!state.active);
         assert!(state.error.as_deref().unwrap().contains("host saiu"));
+    }
+
+    #[test]
+    fn ignores_dummy_video_without_active_live_and_clears_on_stop() {
+        let mut state = CompatState {
+            active: true,
+            name: "Mika".into(),
+            ..CompatState::default()
+        };
+        let mut playback = CompatPlayback::default();
+        let player = |sharing: bool| PlayerInfo {
+            peer_id: "host".into(),
+            name: "Host".into(),
+            game_id: None,
+            identity_key: None,
+            e2ee_version: 2,
+            is_host: true,
+            position: Default::default(),
+            is_screen_sharing: sharing,
+        };
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Roster(vec![player(false)]),
+        );
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaConnected {
+                peer_id: "host".into(),
+                kind: "main".into(),
+                direction: "out".into(),
+                e2ee_media: true,
+            },
+        );
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaVideoFrame {
+                peer_id: "host".into(),
+                codec: "video/H264".into(),
+                keyframe: true,
+                data: vec![0, 0, 0, 1, 0x67, 0x42],
+            },
+        );
+        assert!(state.screen_peer.is_none());
+        assert!(state.screen_codec.is_none());
+        assert!(playback.screen_peer.is_none());
+
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Roster(vec![player(true)]),
+        );
+        assert_eq!(state.screen_peer.as_deref(), Some("host"));
+        assert_eq!(playback.screen_peer.as_deref(), Some("host"));
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaVideoFrame {
+                peer_id: "host".into(),
+                codec: "video/H264".into(),
+                keyframe: false,
+                data: vec![0, 0, 0, 1, 0x41],
+            },
+        );
+        assert_eq!(state.screen_codec.as_deref(), Some("video/H264"));
+
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Roster(vec![player(false)]),
+        );
+        assert!(state.screen_peer.is_none());
+        assert!(state.screen_codec.is_none());
+        assert!(state.video_frames.is_empty());
+        assert!(playback.screen_peer.is_none());
     }
 
     #[test]

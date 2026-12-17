@@ -24,12 +24,15 @@ use std::{
 
 use lira_clean::{
     lira_compat::{
-        CompatError, IceServer, Identity, MAX_INVITE_LEN, ParsedInvite,
+        CompatError, IceServer, Identity, MAX_INVITE_LEN, ParsedInvite, create_chat_file_id,
         friends::FriendsStore,
         parse_invite, random_uuid_v4,
         transport::{
-            ChannelInfo, EncodedVideoFrame, GuestConfig, GuestEvent, GuestHandle, MediaConfig,
-            PlayerInfo, VideoCodec, VoiceArea, VoicePcmSource, connect_guest,
+            COMPAT_MAX_CHAT_FILE_BYTES, COMPAT_MAX_INLINE_ATTACHMENT_BYTES, ChannelInfo,
+            CompatChatAttachment, CompatChatFileOffer, EncodedVideoFrame, GuestConfig, GuestEvent,
+            GuestHandle, MediaConfig, OutgoingChatFile, PlayerInfo, VideoCodec, VoiceArea,
+            VoicePcmSource, connect_guest, decode_data_url, guess_mime_type,
+            is_previewable_image_mime,
         },
     },
     wire,
@@ -187,11 +190,28 @@ pub struct ChannelEntry {
 }
 
 #[derive(Clone)]
+pub struct AttachmentEntry {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub mime_type: String,
+    /// Bytes decodificados em memória (anexos inline recebidos <= 15 MiB ou prévias locais).
+    pub inline_bytes: Option<Arc<Vec<u8>>>,
+    /// Caminho local quando o arquivo foi enviado por este cliente.
+    pub local_path: Option<PathBuf>,
+    /// PeerId do remetente (para baixar `fileOffer` via P2P).
+    pub sender_peer_id: String,
+    /// `true` quando anunciado como `fileOffer` (> 15 MiB, download sob demanda).
+    pub is_offer: bool,
+}
+
+#[derive(Clone)]
 pub struct MessageEntry {
     pub id: String,
     pub sender_name: String,
     pub channel_id: String,
     pub content: String,
+    pub attachment: Option<AttachmentEntry>,
     pub mine: bool,
 }
 
@@ -240,6 +260,7 @@ pub struct State {
     pub pending_dms: VecDeque<IncomingDirectMessage>,
     pub pending_receipts: VecDeque<IncomingDirectReceipt>,
     pub sharing: bool,
+    pub file_status: Option<String>,
     pub error: Option<String>,
 }
 
@@ -497,6 +518,45 @@ impl Playback {
     }
 }
 
+fn is_peer_sharing(state: &State, peer_id: &str) -> bool {
+    state
+        .roster
+        .iter()
+        .any(|player| player.id == peer_id && player.is_screen_sharing)
+}
+
+fn has_main_media(state: &State, peer_id: &str) -> bool {
+    state
+        .media_peers
+        .iter()
+        .any(|(id, kind, _)| id == peer_id && kind == "main")
+}
+
+fn clear_screen(state: &mut State) {
+    state.screen_peer = None;
+    state.screen_codec = None;
+    state.pending_frames.clear();
+}
+
+fn sync_screen_peer(state: &mut State, playback: &mut Playback) {
+    let keep_current = state
+        .screen_peer
+        .as_deref()
+        .is_some_and(|peer_id| is_peer_sharing(state, peer_id));
+    if !keep_current {
+        clear_screen(state);
+        if let Some(peer_id) = state
+            .roster
+            .iter()
+            .find(|player| player.is_screen_sharing && has_main_media(state, &player.id))
+            .map(|player| player.id.clone())
+        {
+            state.screen_peer = Some(peer_id);
+        }
+    }
+    playback.set_screen_peer(state.screen_peer.clone());
+}
+
 fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
     match event {
         GuestEvent::HostVerified {
@@ -528,14 +588,7 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                     house_id: player.position.house_id.map(|id| capped(&id, 512)),
                 })
                 .collect();
-            let sharing_peer = state
-                .roster
-                .iter()
-                .find(|player| player.is_screen_sharing)
-                .map(|player| player.id.clone());
-            if state.screen_peer.is_none() || sharing_peer.is_none() {
-                playback.set_screen_peer(state.screen_peer.clone().or(sharing_peer));
-            }
+            sync_screen_peer(state, playback);
         }
         GuestEvent::VoiceAreas(areas) => state.voice_areas = areas,
         GuestEvent::Channels(channels) => {
@@ -557,15 +610,65 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                     .unwrap_or_default()
             };
             let (id, sender_id, content) = (text("id"), text("senderId"), text("content"));
-            if id.is_empty() || sender_id.is_empty() || content.is_empty() {
+            let mut attachment = None;
+            if let Some(att_val) = message.get("attachment")
+                && let Ok(att) = serde_json::from_value::<CompatChatAttachment>(att_val.clone())
+                && let Ok((decoded_mime, bytes)) =
+                    decode_data_url(&att.data_url, COMPAT_MAX_INLINE_ATTACHMENT_BYTES)
+            {
+                let mime_type = if att.mime_type.is_empty() {
+                    decoded_mime
+                } else {
+                    capped(&att.mime_type, 128)
+                };
+                attachment = Some(AttachmentEntry {
+                    id: capped(&att.id, 64),
+                    name: capped(&att.name, 255),
+                    size: att.size.max(bytes.len() as u64),
+                    mime_type,
+                    inline_bytes: Some(Arc::new(bytes)),
+                    local_path: None,
+                    sender_peer_id: capped(sender_id, 512),
+                    is_offer: false,
+                });
+            } else if let Some(offer_val) = message.get("fileOffer")
+                && let Ok(offer) = serde_json::from_value::<CompatChatFileOffer>(offer_val.clone())
+                && offer.size > 0
+                && offer.size <= COMPAT_MAX_CHAT_FILE_BYTES
+            {
+                attachment = Some(AttachmentEntry {
+                    id: capped(&offer.id, 64),
+                    name: capped(&offer.name, 255),
+                    size: offer.size,
+                    mime_type: if offer.mime_type.is_empty() {
+                        "application/octet-stream".to_string()
+                    } else {
+                        capped(&offer.mime_type, 128)
+                    },
+                    inline_bytes: None,
+                    local_path: None,
+                    sender_peer_id: capped(sender_id, 512),
+                    is_offer: true,
+                });
+            }
+            if id.is_empty() || sender_id.is_empty() || (content.is_empty() && attachment.is_none())
+            {
                 return;
             }
+            let raw_channel = text("channelId");
+            let zone_id = text("zoneId");
+            let channel_id = if raw_channel == "current-zone" && !zone_id.is_empty() {
+                format!("zone:{}", capped(zone_id, 500))
+            } else {
+                capped(raw_channel, 512)
+            };
             let mine = state.peer_id.as_deref() == Some(sender_id);
             state.push_message(MessageEntry {
                 id: capped(id, 512),
                 sender_name: capped(text("senderName"), 64),
-                channel_id: capped(text("channelId"), 512),
+                channel_id,
                 content: capped(content, 4000),
+                attachment,
                 mine,
             });
         }
@@ -585,6 +688,7 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
             } else if state.media_peers.len() < MAX_MEDIA_PEERS {
                 state.media_peers.push(entry);
             }
+            sync_screen_peer(state, playback);
         }
         GuestEvent::MediaStats(stats) => {
             if stats.kind == "audio" {
@@ -601,8 +705,22 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
             data,
         } => {
             let capped_peer = capped(&peer_id, 512);
-            state.screen_peer = Some(capped_peer.clone());
-            playback.set_screen_peer(Some(capped_peer));
+            // O Lira normal mantém uma faixa de vídeo dummy na chamada `main`
+            // mesmo sem live ativa; só exibe/decodifica quando o par declarou
+            // `isScreenSharing: true` no roster.
+            if !is_peer_sharing(state, &capped_peer) {
+                return;
+            }
+            match state.screen_peer.as_deref() {
+                None => {
+                    state.screen_peer = Some(capped_peer.clone());
+                    playback.set_screen_peer(Some(capped_peer));
+                }
+                Some(current) if current != capped_peer.as_str() => {
+                    return;
+                }
+                Some(_) => {}
+            }
             state.screen_codec = Some(capped(&codec, 64));
             if state.pending_frames.len() >= MAX_PENDING_FRAMES {
                 // Tempo real: descarta até o próximo keyframe (ou tudo,
@@ -634,14 +752,13 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                 .media_peers
                 .retain(|peer| !(peer.0 == peer_id && peer.1 == kind));
             if kind == "main" && state.screen_peer.as_deref() == Some(peer_id.as_str()) {
-                state.screen_peer = None;
-                state.screen_codec = None;
-                state.pending_frames.clear();
+                clear_screen(state);
             }
             if !state.media_peers.iter().any(|peer| peer.0 == peer_id) {
                 state.voice_levels.remove(&peer_id);
             }
             playback.remove_stream(&peer_id, &kind);
+            sync_screen_peer(state, playback);
         }
         GuestEvent::DirectMessage {
             peer_id,
@@ -681,6 +798,7 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                 sender_name: "Sistema".to_string(),
                 channel_id,
                 content,
+                attachment: None,
                 mine: false,
             });
         }
@@ -949,6 +1067,7 @@ impl Session {
                 sender_name: state.name.clone(),
                 channel_id: channel.clone(),
                 content: text.clone(),
+                attachment: None,
                 mine: true,
             };
             state.push_message(message);
@@ -961,6 +1080,174 @@ impl Session {
                 && generation_counter.load(Ordering::Relaxed) == generation
             {
                 lock(&state).error = Some(format!("Não foi possível enviar a mensagem: {error}"));
+            }
+        });
+        Ok(())
+    }
+
+    /// Envia qualquer tipo de arquivo na sala/canal atual do Lira:
+    /// até 15 MiB vai inline cifrado (`encryptedAttachment`), acima até 1 GiB
+    /// vai como `fileOffer` servido sob demanda por P2P (`fileTransfer`).
+    pub fn send_file(
+        &self,
+        runtime: &Handle,
+        path: PathBuf,
+        caption: &str,
+        channel: &str,
+    ) -> Result<(), String> {
+        let meta = std::fs::metadata(&path)
+            .map_err(|error| format!("Não foi possível abrir o arquivo: {error}"))?;
+        if !meta.is_file() {
+            return Err("Escolha um arquivo válido para enviar.".into());
+        }
+        let size = meta.len();
+        if size == 0 {
+            return Err("O arquivo selecionado está vazio.".into());
+        }
+        if size > COMPAT_MAX_CHAT_FILE_BYTES {
+            return Err("O arquivo excede o limite de 1 GB.".into());
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| capped(n, 255))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "arquivo".to_string());
+        let mime_type = guess_mime_type(&name).to_string();
+        let caption = caption.trim();
+        let caption_text = if caption.is_empty() {
+            String::new()
+        } else {
+            wire::chat_text(caption).map_err(str::to_owned)?
+        };
+        let handle = match lock(&self.handle).clone() {
+            Some(handle) => handle,
+            None if lock(&self.state).connecting => {
+                return Err("Aguarde a conexão com a sala do Lira.".into());
+            }
+            None => return Err("Entre numa sala do Lira primeiro.".into()),
+        };
+        let channel = if channel.trim().is_empty() {
+            lock(&self.state).default_channel()
+        } else {
+            capped(channel.trim(), 512)
+        };
+        let file_id = create_chat_file_id()
+            .map_err(|_| "Não foi possível gerar o identificador do arquivo.".to_string())?;
+        let message_id = random_uuid_v4()
+            .map_err(|_| "Não foi possível criar a mensagem do arquivo.".to_string())?;
+        let inline_bytes = if size <= COMPAT_MAX_INLINE_ATTACHMENT_BYTES as u64
+            && is_previewable_image_mime(&mime_type)
+        {
+            std::fs::read(&path).ok().map(Arc::new)
+        } else {
+            None
+        };
+        {
+            let mut state = lock(&self.state);
+            if !state.active {
+                return Err("Entre numa sala do Lira primeiro.".into());
+            }
+            let sender_id = state.peer_id.clone().unwrap_or_default();
+            let sender_name = state.name.clone();
+            state.file_status = Some(format!("Enviando {name}…"));
+            state.push_message(MessageEntry {
+                id: message_id.clone(),
+                sender_name,
+                channel_id: channel.clone(),
+                content: caption_text.clone(),
+                attachment: Some(AttachmentEntry {
+                    id: file_id.clone(),
+                    name: name.clone(),
+                    size,
+                    mime_type: mime_type.clone(),
+                    inline_bytes,
+                    local_path: Some(path.clone()),
+                    sender_peer_id: sender_id,
+                    is_offer: size > COMPAT_MAX_INLINE_ATTACHMENT_BYTES as u64,
+                }),
+                mine: true,
+            });
+        }
+        let outgoing = OutgoingChatFile {
+            file_id,
+            name: name.clone(),
+            mime_type,
+            size,
+            path,
+            message_id: Some(message_id),
+        };
+        let generation = self.generation.load(Ordering::Relaxed);
+        let state = Arc::clone(&self.state);
+        let generation_counter = Arc::clone(&self.generation);
+        runtime.spawn(async move {
+            let result = handle
+                .send_group_chat_file(&channel, &caption_text, outgoing)
+                .await;
+            if generation_counter.load(Ordering::Relaxed) == generation {
+                let mut guard = lock(&state);
+                match result {
+                    Ok(()) => guard.file_status = Some(format!("Arquivo enviado: {name}")),
+                    Err(error) => {
+                        guard.file_status = None;
+                        guard.error = Some(format!("Não foi possível enviar {name}: {error}"));
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Salva um anexo recebido (inline em memória, arquivo local ou download P2P de `fileOffer`).
+    pub fn save_attachment(
+        &self,
+        runtime: &Handle,
+        attachment: &AttachmentEntry,
+        destination: PathBuf,
+    ) -> Result<(), String> {
+        let name = attachment.name.clone();
+        if let Some(bytes) = &attachment.inline_bytes {
+            std::fs::write(&destination, bytes.as_slice())
+                .map_err(|error| format!("Não foi possível salvar {name}: {error}"))?;
+            lock(&self.state).file_status = Some(format!("Arquivo salvo: {name}"));
+            return Ok(());
+        }
+        if let Some(local_path) = &attachment.local_path {
+            std::fs::copy(local_path, &destination)
+                .map_err(|error| format!("Não foi possível salvar {name}: {error}"))?;
+            lock(&self.state).file_status = Some(format!("Arquivo salvo: {name}"));
+            return Ok(());
+        }
+        if !attachment.is_offer {
+            return Err(format!("Conteúdo de {name} indisponível."));
+        }
+        let Some(handle) = lock(&self.handle).clone() else {
+            return Err("Entre numa sala do Lira primeiro.".into());
+        };
+        let offer = CompatChatFileOffer {
+            id: attachment.id.clone(),
+            name: attachment.name.clone(),
+            size: attachment.size,
+            mime_type: attachment.mime_type.clone(),
+        };
+        let sender_peer_id = attachment.sender_peer_id.clone();
+        lock(&self.state).file_status = Some(format!("Baixando {name}…"));
+        let generation = self.generation.load(Ordering::Relaxed);
+        let state = Arc::clone(&self.state);
+        let generation_counter = Arc::clone(&self.generation);
+        runtime.spawn(async move {
+            let result = handle
+                .download_chat_file(&sender_peer_id, offer, destination)
+                .await;
+            if generation_counter.load(Ordering::Relaxed) == generation {
+                let mut guard = lock(&state);
+                match result {
+                    Ok(()) => guard.file_status = Some(format!("Arquivo salvo: {name}")),
+                    Err(error) => {
+                        guard.file_status = None;
+                        guard.error = Some(format!("Não foi possível baixar {name}: {error}"));
+                    }
+                }
             }
         });
         Ok(())
@@ -1176,6 +1463,16 @@ mod tests {
     fn pending_frames_drop_oldest_and_keep_keyframe() {
         let mut state = State {
             active: true,
+            roster: vec![RosterEntry {
+                id: "host".into(),
+                name: "Host".into(),
+                game_id: None,
+                is_host: true,
+                is_screen_sharing: true,
+                place: None,
+                zone_id: None,
+                house_id: None,
+            }],
             ..State::default()
         };
         let mut playback = Playback::default();
@@ -1199,6 +1496,105 @@ mod tests {
                 .back()
                 .is_some_and(|frame| frame.keyframe)
         );
+    }
+
+    #[test]
+    fn ignores_dummy_video_without_active_live_and_clears_when_live_ends() {
+        let mut state = State {
+            active: true,
+            ..State::default()
+        };
+        let mut playback = Playback::default();
+        let make_player = |peer_id: &str, name: &str, sharing: bool| PlayerInfo {
+            peer_id: peer_id.into(),
+            name: name.into(),
+            game_id: None,
+            identity_key: None,
+            e2ee_version: 2,
+            is_host: peer_id == "host",
+            position: Default::default(),
+            is_screen_sharing: sharing,
+        };
+
+        // Host conecta na chamada `main` sem live (Lira envia trilha dummy de vídeo),
+        // enquanto `other` está numa live em outra área (sem mídia conectada).
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Roster(vec![
+                make_player("host", "Player", false),
+                make_player("other", "Outro", true),
+            ]),
+        );
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaConnected {
+                peer_id: "host".into(),
+                kind: "main".into(),
+                direction: "out".into(),
+                e2ee_media: true,
+            },
+        );
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaVideoFrame {
+                peer_id: "host".into(),
+                codec: "video/H264".into(),
+                keyframe: true,
+                data: vec![0, 0, 0, 1, 0x67, 0x42],
+            },
+        );
+        assert!(state.screen_peer.is_none());
+        assert!(state.screen_codec.is_none());
+        assert!(state.pending_frames.is_empty());
+        assert!(playback.screen_peer.is_none());
+
+        // Host inicia uma live: palco e volume da live ativam e frames passam.
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Roster(vec![make_player("host", "Player", true)]),
+        );
+        assert_eq!(state.screen_peer.as_deref(), Some("host"));
+        assert_eq!(playback.screen_peer.as_deref(), Some("host"));
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaVideoFrame {
+                peer_id: "host".into(),
+                codec: "video/H264".into(),
+                keyframe: true,
+                data: vec![0, 0, 0, 1, 0x65, 0x88],
+            },
+        );
+        assert_eq!(state.screen_codec.as_deref(), Some("video/H264"));
+        assert_eq!(state.pending_frames.len(), 1);
+
+        // Host encerra a live mantendo a chamada de voz aberta (volta à trilha dummy).
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Roster(vec![make_player("host", "Player", false)]),
+        );
+        assert!(state.screen_peer.is_none());
+        assert!(state.screen_codec.is_none());
+        assert!(state.pending_frames.is_empty());
+        assert!(playback.screen_peer.is_none());
+
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaVideoFrame {
+                peer_id: "host".into(),
+                codec: "video/H264".into(),
+                keyframe: true,
+                data: vec![0, 0, 0, 1, 0x65, 0x00],
+            },
+        );
+        assert!(state.screen_peer.is_none());
+        assert!(state.pending_frames.is_empty());
     }
 
     #[test]
@@ -1271,5 +1667,75 @@ mod tests {
             "com live silenciada deve tocar só a voz (~0.40), veio {}",
             out2[200]
         );
+    }
+
+    #[test]
+    fn zone_chat_and_attachments_parse_and_route_by_room() {
+        let mut state = State {
+            active: true,
+            peer_id: Some("guest-1".into()),
+            ..State::default()
+        };
+        let mut playback = Playback::default();
+
+        // Mensagem da sala atual (`current-zone` + `zoneId`) com anexo inline sem texto.
+        let raw_pdf = b"%PDF-1.4 teste";
+        let data_url = format!(
+            "data:application/pdf;base64,{}",
+            lira_clean::lira_compat::standard_b64_encode(raw_pdf)
+        );
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Chat(serde_json::json!({
+                "id": "m-att-1",
+                "senderId": "host-1",
+                "senderName": "Player",
+                "channelId": "current-zone",
+                "zoneId": "house-zone-igreja",
+                "content": "",
+                "timestamp": 1_700_000_000_000_i64,
+                "attachment": {
+                    "id": "att-1",
+                    "name": "prova.pdf",
+                    "size": raw_pdf.len(),
+                    "type": "application/pdf",
+                    "dataUrl": data_url,
+                }
+            })),
+        );
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].channel_id, "zone:house-zone-igreja");
+        let att = state.messages[0].attachment.as_ref().unwrap();
+        assert_eq!(att.name, "prova.pdf");
+        assert!(!att.is_offer);
+        assert_eq!(att.inline_bytes.as_deref().unwrap().as_slice(), raw_pdf);
+
+        // Oferta de arquivo grande (`fileOffer`) sem texto.
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::Chat(serde_json::json!({
+                "id": "m-offer-1",
+                "senderId": "host-1",
+                "senderName": "Player",
+                "channelId": "general",
+                "content": "",
+                "timestamp": 1_700_000_001_000_i64,
+                "fileOffer": {
+                    "id": "offer-1",
+                    "name": "video.mp4",
+                    "size": 25_000_000,
+                    "type": "video/mp4",
+                }
+            })),
+        );
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[1].channel_id, "general");
+        let offer = state.messages[1].attachment.as_ref().unwrap();
+        assert_eq!(offer.name, "video.mp4");
+        assert!(offer.is_offer);
+        assert_eq!(offer.size, 25_000_000);
+        assert_eq!(offer.sender_peer_id, "host-1");
     }
 }

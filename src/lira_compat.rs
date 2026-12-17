@@ -19,7 +19,7 @@ use std::fmt;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -60,6 +60,14 @@ pub const LIRA_E2EE_VERSION: u64 = 2;
 
 /// Limites duros para payload de peer (PC fraco / anti-DoS).
 pub const MAX_PEER_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Limite de anexo inline no chat do Lira (15 MiB brutos, espelhando `MAX_INLINE_FILE_BYTES`).
+pub const MAX_INLINE_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+/// Limite de arquivo via `fileOffer`/P2P no chat do Lira (1 GiB, espelhando `MAX_CHAT_FILE_BYTES`).
+pub const MAX_CHAT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Tamanho do pedaço na transferência P2P de arquivos do chat (`CHAT_FILE_CHUNK_BYTES`).
+pub const CHAT_FILE_CHUNK_BYTES: usize = 128 * 1024;
+/// Teto do plaintext de envelope de grupo (comporta anexo inline de 15 MiB cifrado em JSON).
+pub const MAX_GROUP_ENVELOPE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CHAT_CONTENT_CHARS: usize = 4000;
 pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_ID_LEN: usize = 512;
@@ -105,6 +113,233 @@ fn invalid<T>(why: &'static str) -> Result<T> {
 
 pub fn b64url_encode(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn standard_b64_encode(bytes: &[u8]) -> String {
+    BASE64_STANDARD.encode(bytes)
+}
+
+pub fn standard_b64_decode(value: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    if value.len() > max_bytes.saturating_mul(2).saturating_add(8) {
+        return Err(CompatError::TooLarge);
+    }
+    let decoded = BASE64_STANDARD
+        .decode(value)
+        .map_err(|_| CompatError::Invalid("base64"))?;
+    if decoded.len() > max_bytes {
+        return Err(CompatError::TooLarge);
+    }
+    Ok(decoded)
+}
+
+pub fn create_chat_file_id() -> Result<String> {
+    Ok(b64url_encode(&random_bytes::<16>()?))
+}
+
+pub fn guess_mime_type(file_name: &str) -> &'static str {
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn is_previewable_image_mime(mime_type: &str) -> bool {
+    matches!(
+        mime_type.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" | "image/bmp"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFileOffer {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    #[serde(rename = "type")]
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    #[serde(rename = "type")]
+    pub mime_type: String,
+    #[serde(rename = "dataUrl")]
+    pub data_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedAttachmentDescriptor {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub mime_type: String,
+    pub iv: String,
+    pub key_b64: String,
+    pub digest_b64: String,
+    pub ciphertext_b64: String,
+}
+
+fn attachment_cipher_digest(iv_b64: &str, ciphertext_b64: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lira-e2ee-v1-att|");
+    hasher.update(iv_b64.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ciphertext_b64.as_bytes());
+    hasher.finalize().into()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn decode_data_url(data_url: &str, max_bytes: usize) -> Result<(String, Vec<u8>)> {
+    let rest = data_url
+        .strip_prefix("data:")
+        .ok_or(CompatError::Invalid("dataUrl"))?;
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or(CompatError::Invalid("dataUrl"))?;
+    let mime = meta
+        .strip_suffix(";base64")
+        .ok_or(CompatError::Invalid("dataUrl base64"))?;
+    let mime_type = if mime.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime.chars().take(128).collect()
+    };
+    let bytes = standard_b64_decode(payload, max_bytes)?;
+    Ok((mime_type, bytes))
+}
+
+/// Cifra um anexo inline no formato `EncryptedAttachmentDescriptor` do Lira
+/// (`src/crypto/attachmentCrypto.ts`).
+pub fn encrypt_attachment(
+    id: &str,
+    name: &str,
+    mime_type: &str,
+    raw_bytes: &[u8],
+) -> Result<EncryptedAttachmentDescriptor> {
+    if id.is_empty() || id.len() > 64 || name.is_empty() {
+        return invalid("anexo");
+    }
+    if raw_bytes.len() > MAX_INLINE_ATTACHMENT_BYTES {
+        return Err(CompatError::TooLarge);
+    }
+    let safe_name: String = name.chars().take(255).collect();
+    let safe_mime: String = if mime_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime_type.trim().chars().take(128).collect()
+    };
+    let data_url = format!("data:{safe_mime};base64,{}", standard_b64_encode(raw_bytes));
+    let file_key = random_bytes::<32>()?;
+    let aad = format!("lira-e2ee-v1-att-aad|{id}|{safe_name}|{safe_mime}");
+    let (iv, ciphertext_b64) = aes_gcm_encrypt_with_limit(
+        &file_key,
+        data_url.as_bytes(),
+        aad.as_bytes(),
+        MAX_GROUP_ENVELOPE_BYTES,
+    )?;
+    let digest = attachment_cipher_digest(&iv, &ciphertext_b64);
+    Ok(EncryptedAttachmentDescriptor {
+        id: id.to_string(),
+        name: safe_name,
+        size: raw_bytes.len() as u64,
+        mime_type: safe_mime,
+        iv,
+        key_b64: b64url_encode(&file_key),
+        digest_b64: b64url_encode(&digest),
+        ciphertext_b64,
+    })
+}
+
+/// Decifra um `EncryptedAttachmentDescriptor` vindo do Lira, conferindo o
+/// digest SHA-256 antes do AES-256-GCM e devolvendo `(ChatAttachment, raw_bytes)`.
+pub fn decrypt_attachment(
+    descriptor: &EncryptedAttachmentDescriptor,
+) -> Result<(ChatAttachment, Vec<u8>)> {
+    if descriptor.id.is_empty()
+        || descriptor.id.len() > 64
+        || descriptor.name.is_empty()
+        || descriptor.name.chars().count() > 255
+        || descriptor.mime_type.chars().count() > 128
+        || descriptor.size > MAX_INLINE_ATTACHMENT_BYTES as u64
+    {
+        return invalid("anexo cifrado");
+    }
+    let expected = b64url_decode(&descriptor.digest_b64, 32)?;
+    let actual = attachment_cipher_digest(&descriptor.iv, &descriptor.ciphertext_b64);
+    if !constant_time_eq(&expected, &actual) {
+        return Err(CompatError::Crypto);
+    }
+    let key_vec = b64url_decode(&descriptor.key_b64, 32)?;
+    if key_vec.len() != 32 {
+        return invalid("chave de anexo");
+    }
+    let mut file_key = [0u8; 32];
+    file_key.copy_from_slice(&key_vec);
+    let aad = format!(
+        "lira-e2ee-v1-att-aad|{}|{}|{}",
+        descriptor.id, descriptor.name, descriptor.mime_type
+    );
+    let plain = aes_gcm_decrypt_with_limit(
+        &file_key,
+        &descriptor.iv,
+        &descriptor.ciphertext_b64,
+        aad.as_bytes(),
+        MAX_GROUP_ENVELOPE_BYTES,
+    )?;
+    let data_url = String::from_utf8(plain).map_err(|_| CompatError::Invalid("dataUrl utf8"))?;
+    let (_, raw_bytes) = decode_data_url(&data_url, MAX_INLINE_ATTACHMENT_BYTES)?;
+    let attachment = ChatAttachment {
+        id: descriptor.id.clone(),
+        name: descriptor.name.clone(),
+        size: descriptor.size,
+        mime_type: descriptor.mime_type.clone(),
+        data_url,
+    };
+    Ok((attachment, raw_bytes))
 }
 
 /// Decodifica base64url sem padding de forma estrita (charset, tamanho e
@@ -1574,7 +1809,16 @@ fn chain_step(chain_key: &[u8; 32], info: &str) -> Result<([u8; 32], [u8; 32])> 
 }
 
 fn aes_gcm_encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<(String, String)> {
-    if plaintext.len() > MAX_PEER_MESSAGE_BYTES {
+    aes_gcm_encrypt_with_limit(key, plaintext, aad, MAX_PEER_MESSAGE_BYTES)
+}
+
+fn aes_gcm_encrypt_with_limit(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    aad: &[u8],
+    max_bytes: usize,
+) -> Result<(String, String)> {
+    if plaintext.len() > max_bytes {
         return Err(CompatError::TooLarge);
     }
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CompatError::Crypto)?;
@@ -1597,11 +1841,21 @@ fn aes_gcm_decrypt(
     ciphertext_b64: &str,
     aad: &[u8],
 ) -> Result<Vec<u8>> {
+    aes_gcm_decrypt_with_limit(key, iv_b64, ciphertext_b64, aad, MAX_PEER_MESSAGE_BYTES)
+}
+
+fn aes_gcm_decrypt_with_limit(
+    key: &[u8; 32],
+    iv_b64: &str,
+    ciphertext_b64: &str,
+    aad: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     let iv = b64url_decode(iv_b64, 12)?;
     if iv.len() != 12 {
         return invalid("iv");
     }
-    let ciphertext = b64url_decode(ciphertext_b64, MAX_PEER_MESSAGE_BYTES)?;
+    let ciphertext = b64url_decode(ciphertext_b64, max_bytes.saturating_add(16))?;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CompatError::Crypto)?;
     cipher
         .decrypt(
@@ -1972,17 +2226,35 @@ impl SenderKeys {
         identity: &Identity,
         payload: &Value,
     ) -> Result<GroupEnvelope> {
+        self.encrypt_group_json_with_digest(scope, sender_id, identity, payload, None)
+    }
+
+    pub fn encrypt_group_json_with_digest(
+        &mut self,
+        scope: &str,
+        sender_id: &str,
+        identity: &Identity,
+        payload: &Value,
+        attachment_digest: Option<&str>,
+    ) -> Result<GroupEnvelope> {
         let state = self.outbound_mut(scope)?;
         let (epoch, seq) = (state.epoch, state.seq);
         let (next, message_key) = chain_step(
             &state.chain_key,
             &format!("lira-e2ee-v1-sk|{scope}|{epoch}"),
         )?;
-        let aad = format!("lira-e2ee-v1-group-aad|{sender_id}|{scope}|{epoch}|{seq}|");
+        let digest = attachment_digest.unwrap_or_default();
+        let aad = format!("lira-e2ee-v1-group-aad|{sender_id}|{scope}|{epoch}|{seq}|{digest}");
         let plaintext = serde_json::to_vec(payload).map_err(|_| CompatError::Invalid("json"))?;
-        let (iv, ciphertext) = aes_gcm_encrypt(&message_key, &plaintext, aad.as_bytes())?;
-        let sign_bytes =
-            format!("lira-e2ee-v1-group-msg|{sender_id}|{scope}|{epoch}|{seq}|{iv}|{ciphertext}|");
+        let (iv, ciphertext) = aes_gcm_encrypt_with_limit(
+            &message_key,
+            &plaintext,
+            aad.as_bytes(),
+            MAX_GROUP_ENVELOPE_BYTES,
+        )?;
+        let sign_bytes = format!(
+            "lira-e2ee-v1-group-msg|{sender_id}|{scope}|{epoch}|{seq}|{iv}|{ciphertext}|{digest}"
+        );
         let signature = identity.sign_b64(sign_bytes.as_bytes());
         state.chain_key = next;
         state.seq = seq + 1;
@@ -1995,7 +2267,7 @@ impl SenderKeys {
             iv,
             ciphertext,
             signature,
-            attachment_digest: None,
+            attachment_digest: attachment_digest.map(str::to_string),
         })
     }
 
@@ -2053,11 +2325,12 @@ impl SenderKeys {
             envelope.attachment_digest.as_deref().unwrap_or_default()
         );
         if let Some(message_key) = state.skipped.get(&envelope.seq).copied() {
-            let plain = aes_gcm_decrypt(
+            let plain = aes_gcm_decrypt_with_limit(
                 &message_key,
                 &envelope.iv,
                 &envelope.ciphertext,
                 aad.as_bytes(),
+                MAX_GROUP_ENVELOPE_BYTES,
             )?;
             let parsed: Value =
                 serde_json::from_slice(&plain).map_err(|_| CompatError::Invalid("json"))?;
@@ -2081,11 +2354,12 @@ impl SenderKeys {
             candidate = next;
         }
         let (next, message_key) = chain_step(&candidate, &info)?;
-        let plain = aes_gcm_decrypt(
+        let plain = aes_gcm_decrypt_with_limit(
             &message_key,
             &envelope.iv,
             &envelope.ciphertext,
             aad.as_bytes(),
+            MAX_GROUP_ENVELOPE_BYTES,
         )?;
         let parsed: Value =
             serde_json::from_slice(&plain).map_err(|_| CompatError::Invalid("json"))?;
@@ -2105,6 +2379,15 @@ impl SenderKeys {
 
     pub fn clear_remote_peer(&mut self, sender_id: &str) {
         self.inbound.retain(|(sender, _), _| sender != sender_id);
+    }
+
+    pub fn clear_remote_peer_scope(&mut self, sender_id: &str, scope: &str) {
+        self.inbound
+            .remove(&(sender_id.to_string(), scope.to_string()));
+    }
+
+    pub fn clear_scope_inbound(&mut self, scope: &str) {
+        self.inbound.retain(|(_, s), _| s != scope);
     }
 }
 
@@ -2339,24 +2622,83 @@ pub fn build_group_chat_payload(
     content: &str,
     now_ms: i64,
 ) -> Result<Value> {
-    if !valid_id(peer_id) || !valid_id(channel_id) {
+    build_group_chat_payload_with_options(
+        peer_id,
+        sender_name,
+        channel_id,
+        None,
+        content,
+        now_ms,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_group_chat_payload_with_options(
+    peer_id: &str,
+    sender_name: &str,
+    channel_id: &str,
+    zone_id: Option<&str>,
+    content: &str,
+    now_ms: i64,
+    message_id: Option<&str>,
+    encrypted_attachment: Option<&EncryptedAttachmentDescriptor>,
+    file_offer: Option<&ChatFileOffer>,
+) -> Result<Value> {
+    let wire_channel = if zone_id.is_some() {
+        "current-zone"
+    } else {
+        channel_id
+    };
+    if !valid_id(peer_id) || !valid_id(wire_channel) {
         return invalid("chat id");
     }
+    if let Some(zid) = zone_id
+        && !valid_id(zid)
+    {
+        return invalid("zone id");
+    }
     let content = content.trim();
-    if content.is_empty() || content.chars().count() > MAX_CHAT_CONTENT_CHARS {
+    let has_media = encrypted_attachment.is_some() || file_offer.is_some();
+    if (!has_media && content.is_empty()) || content.chars().count() > MAX_CHAT_CONTENT_CHARS {
         return invalid("chat conteúdo");
     }
+    let id = match message_id {
+        Some(custom) if valid_id(custom) => custom.to_string(),
+        Some(_) => return invalid("message id"),
+        None => random_uuid_v4()?,
+    };
     let name: String = sender_name.trim().chars().take(MAX_NAME_CHARS).collect();
-    Ok(serde_json::json!({
-        "message": {
-            "id": random_uuid_v4()?,
-            "senderId": peer_id,
-            "senderName": name,
-            "channelId": channel_id,
-            "content": content,
-            "timestamp": now_ms,
-        }
-    }))
+    let mut msg = Map::new();
+    msg.insert("id".to_string(), Value::String(id));
+    msg.insert("senderId".to_string(), Value::String(peer_id.to_string()));
+    msg.insert("senderName".to_string(), Value::String(name));
+    msg.insert(
+        "channelId".to_string(),
+        Value::String(wire_channel.to_string()),
+    );
+    msg.insert("content".to_string(), Value::String(content.to_string()));
+    msg.insert("timestamp".to_string(), Value::Number(now_ms.into()));
+    if let Some(zid) = zone_id {
+        msg.insert("zoneId".to_string(), Value::String(zid.to_string()));
+    }
+    if let Some(att) = encrypted_attachment {
+        msg.insert(
+            "encryptedAttachment".to_string(),
+            serde_json::to_value(att).map_err(|_| CompatError::Invalid("anexo"))?,
+        );
+    }
+    if let Some(offer) = file_offer {
+        msg.insert(
+            "fileOffer".to_string(),
+            serde_json::to_value(offer).map_err(|_| CompatError::Invalid("fileOffer"))?,
+        );
+    }
+    let mut root = Map::new();
+    root.insert("message".to_string(), Value::Object(msg));
+    Ok(Value::Object(root))
 }
 
 /// Valida uma mensagem de chat recebida (já descriptografada) antes de
@@ -2373,7 +2715,15 @@ pub fn validate_chat_message(message: &Value) -> Result<()> {
     text("senderId", MAX_ID_LEN)?;
     text("senderName", 256)?;
     text("channelId", MAX_ID_LEN)?;
-    text("content", MAX_CHAT_CONTENT_CHARS * 2)?;
+    let has_media = obj.get("attachment").is_some_and(Value::is_object)
+        || obj.get("encryptedAttachment").is_some_and(Value::is_object)
+        || obj.get("fileOffer").is_some_and(Value::is_object);
+    match obj.get("content").and_then(Value::as_str) {
+        Some(content)
+            if (has_media || !content.is_empty())
+                && content.chars().count() <= MAX_CHAT_CONTENT_CHARS * 2 => {}
+        _ => return invalid("chat campo"),
+    }
     match obj.get("timestamp").and_then(Value::as_i64) {
         Some(ts) if ts >= 0 => Ok(()),
         _ => invalid("chat timestamp"),
@@ -3248,5 +3598,82 @@ mod tests {
             Some("sha-256:aa:bb:cc")
         );
         assert!(dtls_fingerprint_from_sdp("v=0\r\n").is_none());
+    }
+
+    #[test]
+    fn attachment_encrypt_decrypt_roundtrip_and_tamper_rejected() {
+        let raw = b"%PDF-1.7\nconteudo binario \x00\xff\x10\x20";
+        let desc = encrypt_attachment("att-1", "prova.pdf", "application/pdf", raw).unwrap();
+        assert_eq!(desc.id, "att-1");
+        assert_eq!(desc.name, "prova.pdf");
+        assert_eq!(desc.size, raw.len() as u64);
+        assert_eq!(desc.mime_type, "application/pdf");
+
+        let (att, decoded) = decrypt_attachment(&desc).unwrap();
+        assert_eq!(decoded, raw);
+        assert_eq!(att.name, "prova.pdf");
+        assert!(att.data_url.starts_with("data:application/pdf;base64,"));
+
+        // Digest adulterado cai
+        let mut tampered = desc.clone();
+        tampered.digest_b64 = b64url_encode(&[0u8; 32]);
+        assert!(decrypt_attachment(&tampered).is_err());
+
+        // Nome (AAD) adulterado cai
+        let mut renamed = desc.clone();
+        renamed.name = "outro.pdf".to_string();
+        assert!(decrypt_attachment(&renamed).is_err());
+    }
+
+    #[test]
+    fn sender_key_zone_scope_and_attachment_digest() {
+        let sender = identity_a();
+        let mut out_keys = SenderKeys::new();
+        let mut in_keys = SenderKeys::new();
+        let scope = "zone:house-zone-igreja";
+
+        let dist = out_keys
+            .export_distribution(scope, "lira-ROOM-peer-a", &sender)
+            .unwrap();
+        in_keys.accept_distribution(&dist, ID_A_PUB).unwrap();
+
+        let desc = encrypt_attachment("f-1", "foto.png", "image/png", &[137, 80, 78, 71]).unwrap();
+        let payload = build_group_chat_payload_with_options(
+            "lira-ROOM-peer-a",
+            "Alice",
+            "current-zone",
+            Some("house-zone-igreja"),
+            "",
+            NOW,
+            None,
+            Some(&desc),
+            None,
+        )
+        .unwrap();
+        assert!(validate_chat_message(&payload["message"]).is_ok());
+
+        let env = out_keys
+            .encrypt_group_json_with_digest(
+                scope,
+                "lira-ROOM-peer-a",
+                &sender,
+                &payload,
+                Some(&desc.digest_b64),
+            )
+            .unwrap();
+        assert_eq!(env.scope, scope);
+        assert_eq!(
+            env.attachment_digest.as_deref(),
+            Some(desc.digest_b64.as_str())
+        );
+
+        let plain = in_keys.decrypt_group_json(&env, ID_A_PUB).unwrap();
+        assert_eq!(plain["message"]["channelId"], "current-zone");
+        assert_eq!(plain["message"]["zoneId"], "house-zone-igreja");
+        assert_eq!(plain["message"]["content"], "");
+        let parsed_desc: EncryptedAttachmentDescriptor =
+            serde_json::from_value(plain["message"]["encryptedAttachment"].clone()).unwrap();
+        let (_, bytes) = decrypt_attachment(&parsed_desc).unwrap();
+        assert_eq!(bytes, vec![137, 80, 78, 71]);
     }
 }

@@ -334,8 +334,11 @@ pub struct App {
     /// Último volume não-zero da live (para restaurar ao desmutar).
     compat_live_prev_volume: u16,
     compat_channel: String,
+    compat_last_zone: Option<String>,
     compat_message: String,
+    compat_image_textures: BTreeMap<String, Option<TextureHandle>>,
     compat_texture: Option<TextureHandle>,
+    compat_texture_peer: Option<String>,
     compat_decoder: Option<avc::Decoder>,
     compat_mic: Option<Recording>,
     compat_playback: Option<(audio::Job, Receiver<String>)>,
@@ -446,8 +449,11 @@ impl App {
             compat_fullscreen: false,
             compat_live_prev_volume: 100,
             compat_channel: String::new(),
+            compat_last_zone: None,
             compat_message: String::new(),
+            compat_image_textures: BTreeMap::new(),
             compat_texture: None,
+            compat_texture_peer: None,
             compat_decoder: None,
             compat_mic: None,
             compat_playback: None,
@@ -1114,8 +1120,7 @@ impl App {
 
     fn chat_drop(&mut self, ui: &egui::Ui, theme: &Theme) {
         if self.report_panel.open
-            || self.show_compat
-            || (self.friends && self.friend.is_none())
+            || (!self.show_compat && self.friends && self.friend.is_none())
             || self.dialog.is_some()
             || self.show_share
         {
@@ -1127,9 +1132,11 @@ impl App {
                 .filter_map(|file| file.path)
                 .collect()
         });
-        let busy = self.file_job.is_some();
+        let busy = !self.show_compat && self.file_job.is_some();
         if !paths.is_empty() {
-            if busy {
+            if self.show_compat {
+                self.send_compat_files(paths);
+            } else if busy {
                 self.notice = "Aguarde a transferência atual e solte os arquivos novamente.".into();
             } else {
                 self.attach(paths);
@@ -1222,6 +1229,8 @@ impl App {
                 self.show_compat = true;
                 self.compat_chat_open = true;
                 self.compat_channel.clear();
+                self.compat_last_zone = None;
+                self.compat_image_textures.clear();
                 self.start_compat_playback();
                 true
             }
@@ -1243,6 +1252,8 @@ impl App {
                 self.show_compat = true;
                 self.compat_chat_open = true;
                 self.compat_channel.clear();
+                self.compat_last_zone = None;
+                self.compat_image_textures.clear();
                 self.start_compat_playback();
                 true
             }
@@ -1261,9 +1272,133 @@ impl App {
         self.compat.leave(self.core.runtime.handle());
         self.compat_playback = None;
         self.compat_texture = None;
+        self.compat_texture_peer = None;
         self.compat_decoder = None;
+        self.compat_image_textures.clear();
+        self.compat_last_zone = None;
+        self.compat_channel.clear();
         self.compat_fullscreen = false;
         self.show_compat = false;
+    }
+
+    fn sync_compat_zone_channel(
+        &mut self,
+        voice_areas: &[lira_clean::lira_compat::transport::VoiceArea],
+        channels: &[lira_room::ChannelEntry],
+    ) {
+        let current_zone = voice_areas
+            .iter()
+            .find(|area| area.selected)
+            .and_then(|area| area.zone_id.clone());
+        if current_zone != self.compat_last_zone {
+            self.compat_last_zone = current_zone.clone();
+            if let Some(zone_id) = current_zone {
+                self.compat_channel = format!("zone:{zone_id}");
+                self.compat_chat_open = true;
+            } else if self.compat_channel.starts_with("zone:") {
+                self.compat_channel = channels
+                    .first()
+                    .map(|channel| channel.id.clone())
+                    .unwrap_or_else(|| "general".into());
+            }
+        }
+        if self.compat_channel.is_empty()
+            && let Some(first) = channels.first()
+        {
+            self.compat_channel = first.id.clone();
+        }
+    }
+
+    fn send_compat_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let channel = if self.compat_channel.is_empty() {
+            self.compat.state().default_channel()
+        } else {
+            self.compat_channel.clone()
+        };
+        let mut caption = std::mem::take(&mut self.compat_message);
+        let mut errors = Vec::new();
+        for (index, path) in paths.into_iter().enumerate() {
+            let text = if index == 0 {
+                std::mem::take(&mut caption)
+            } else {
+                String::new()
+            };
+            if let Err(error) =
+                self.compat
+                    .send_file(self.core.runtime.handle(), path, &text, &channel)
+            {
+                errors.push(error);
+            }
+        }
+        if errors.is_empty() {
+            self.notice.clear();
+        } else {
+            self.notice = errors.join("\n");
+        }
+    }
+
+    fn save_compat_attachment(
+        &mut self,
+        frame: Option<&eframe::Frame>,
+        attachment: &lira_room::AttachmentEntry,
+    ) {
+        let safe_name = sanitize_compat_filename(&attachment.name);
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Salvar arquivo do chat")
+            .set_file_name(&safe_name);
+        if let Some(frame) = frame {
+            dialog = dialog.set_parent(frame);
+        }
+        if let Some(path) = dialog.save_file() {
+            if let Err(error) =
+                self.compat
+                    .save_attachment(self.core.runtime.handle(), attachment, path)
+            {
+                self.notice = error;
+            } else {
+                self.notice.clear();
+            }
+        }
+    }
+
+    fn compat_image_texture(
+        &mut self,
+        ctx: &egui::Context,
+        attachment: &lira_room::AttachmentEntry,
+    ) -> Option<TextureHandle> {
+        if !lira_clean::lira_compat::is_previewable_image_mime(&attachment.mime_type) {
+            return None;
+        }
+        if let Some(cached) = self.compat_image_textures.get(&attachment.id) {
+            return cached.clone();
+        }
+        let bytes = attachment.inline_bytes.as_ref()?;
+        let decoded = image::load_from_memory(bytes).ok().map(|img| {
+            let resized = if img.width() > 640 || img.height() > 640 {
+                img.thumbnail(640, 640)
+            } else {
+                img
+            };
+            let rgba = resized.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture(
+                format!("compat-att-{}", attachment.id),
+                color,
+                TextureOptions::LINEAR,
+            )
+        });
+        if self.compat_image_textures.len() >= 24
+            && let Some(oldest) = self.compat_image_textures.keys().next().cloned()
+        {
+            self.compat_image_textures.remove(&oldest);
+        }
+        self.compat_image_textures
+            .insert(attachment.id.clone(), decoded.clone());
+        decoded
     }
 
     fn start_compat_playback(&mut self) {
@@ -1367,10 +1502,24 @@ impl App {
     /// Decodifica os frames H.264 recebidos da sala do Lira para a
     /// textura da prévia (FFmpeg, como na chamada do grupo).
     fn process_compat_video(&mut self, ctx: &egui::Context) {
-        let frames: Vec<_> = {
+        let (frames, active_screen_peer) = {
             let mut state = self.compat.state();
-            state.pending_frames.drain(..).collect()
+            (
+                state.pending_frames.drain(..).collect::<Vec<_>>(),
+                state.screen_peer.clone(),
+            )
         };
+        if !self.compat.active() || active_screen_peer.is_none() {
+            self.compat_texture = None;
+            self.compat_texture_peer = None;
+            self.compat_decoder = None;
+            return;
+        }
+        if self.compat_texture_peer.as_deref() != active_screen_peer.as_deref() {
+            self.compat_texture = None;
+            self.compat_decoder = None;
+            self.compat_texture_peer = active_screen_peer;
+        }
         for frame in frames {
             if !frame.codec.to_ascii_lowercase().contains("h264") {
                 continue;
@@ -1409,10 +1558,6 @@ impl App {
                         Some(ctx.load_texture("tela do Lira", image, TextureOptions::LINEAR));
                 }
             }
-        }
-        if !self.compat.active() {
-            self.compat_texture = None;
-            self.compat_decoder = None;
         }
     }
 
@@ -1787,11 +1932,7 @@ impl App {
             )
         };
         let mut participant_action = None;
-        if self.compat_channel.is_empty()
-            && let Some(first) = channels.first()
-        {
-            self.compat_channel = first.id.clone();
-        }
+        self.sync_compat_zone_channel(&areas, &channels);
         if !areas.is_empty() {
             ui.label(RichText::new("Canais de voz").color(theme.muted).size(11.0));
             if let Some(area) = Self::compat_voice_selector(
@@ -1834,6 +1975,27 @@ impl App {
             });
             if response.inner.clicked() {
                 self.compat_channel = channel.id.clone();
+                self.compat_chat_open = true;
+            }
+        }
+        if let Some(active_area) = areas
+            .iter()
+            .find(|area| area.selected && area.zone_id.is_some())
+            && let Some(zone_id) = active_area.zone_id.as_deref()
+        {
+            let zone_channel_id = format!("zone:{zone_id}");
+            let selected = self.compat_channel == zone_channel_id;
+            let response = ui.push_id(("lira-channel-zone", zone_id), |ui| {
+                ui.add_sized(
+                    [ui.available_width(), 34.0],
+                    egui::Button::new(format!("# {}", active_area.name))
+                        .truncate()
+                        .frame_when_inactive(selected)
+                        .selected(selected),
+                )
+            });
+            if response.inner.clicked() {
+                self.compat_channel = zone_channel_id;
                 self.compat_chat_open = true;
             }
         }
@@ -2309,7 +2471,7 @@ impl App {
         true
     }
 
-    fn compat_center(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+    fn compat_center(&mut self, ui: &mut egui::Ui, theme: &Theme, frame: Option<&eframe::Frame>) {
         let (
             channels,
             roster,
@@ -2320,6 +2482,7 @@ impl App {
             screen_peer,
             screen_codec,
             voice_levels,
+            file_status,
         ) = {
             let state = self.compat.state();
             (
@@ -2332,18 +2495,28 @@ impl App {
                 state.screen_peer.clone(),
                 state.screen_codec.clone(),
                 state.voice_levels.clone(),
+                state.file_status.clone(),
             )
         };
-        if self.compat_channel.is_empty()
-            && let Some(first) = channels.first()
-        {
-            self.compat_channel = first.id.clone();
-        }
-        let channel_name = channels
-            .iter()
-            .find(|channel| channel.id == self.compat_channel)
-            .map(|channel| channel.name.clone())
-            .unwrap_or_else(|| "general".into());
+        self.sync_compat_zone_channel(&voice_areas, &channels);
+        let channel_name = if let Some(zone_id) = self.compat_channel.strip_prefix("zone:") {
+            voice_areas
+                .iter()
+                .find(|area| area.selected && area.zone_id.as_deref() == Some(zone_id))
+                .or_else(|| {
+                    voice_areas
+                        .iter()
+                        .find(|area| area.zone_id.as_deref() == Some(zone_id))
+                })
+                .map(|area| area.name.clone())
+                .unwrap_or_else(|| "Sala".into())
+        } else {
+            channels
+                .iter()
+                .find(|channel| channel.id == self.compat_channel)
+                .map(|channel| channel.name.clone())
+                .unwrap_or_else(|| "general".into())
+        };
         let call_peers =
             Self::compat_call_peers(&roster, &voice_areas, &media_peers, screen_peer.as_deref());
         let in_call_with_others =
@@ -2407,7 +2580,14 @@ impl App {
         theme.rule(ui);
         if !in_call_with_others {
             // Ninguém na mesma chamada que o usuário: mostra direto o chat de texto.
-            self.compat_chat_body(ui, &channel_name, &messages, theme);
+            self.compat_chat_body(
+                ui,
+                &channel_name,
+                &messages,
+                file_status.as_deref(),
+                theme,
+                frame,
+            );
             return;
         }
         if screen_peer.is_none() && self.compat_chat_open {
@@ -2474,7 +2654,14 @@ impl App {
                         egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.43)),
                     );
                 });
-            self.compat_chat_body(ui, &channel_name, &messages, theme);
+            self.compat_chat_body(
+                ui,
+                &channel_name,
+                &messages,
+                file_status.as_deref(),
+                theme,
+                frame,
+            );
             return;
         }
         // Com tela compartilhada (ou quando o usuário recolheu o chat):
@@ -2491,7 +2678,14 @@ impl App {
                     .show_separator_line(false)
                     .frame(style::panel(style::SIDEBAR, 0, 0))
                     .show_inside(ui, |ui| {
-                        self.compat_chat_body(ui, &channel_name, &messages, theme)
+                        self.compat_chat_body(
+                            ui,
+                            &channel_name,
+                            &messages,
+                            file_status.as_deref(),
+                            theme,
+                            frame,
+                        )
                     });
             } else {
                 let max_w = (ui.available_width() * 0.55).max(260.0);
@@ -2509,7 +2703,14 @@ impl App {
                             rect.y_range(),
                             egui::Stroke::new(1.0_f32, theme.rule.gamma_multiply(0.43)),
                         );
-                        self.compat_chat_body(ui, &channel_name, &messages, theme)
+                        self.compat_chat_body(
+                            ui,
+                            &channel_name,
+                            &messages,
+                            file_status.as_deref(),
+                            theme,
+                            frame,
+                        )
                     });
             }
         }
@@ -2678,13 +2879,17 @@ impl App {
         ui: &mut egui::Ui,
         channel_name: &str,
         messages: &[lira_room::MessageEntry],
+        file_status: Option<&str>,
         theme: &Theme,
+        frame: Option<&eframe::Frame>,
     ) {
         egui::Panel::bottom("lira_composer")
             .resizable(false)
             .show_separator_line(false)
             .frame(style::panel(style::SIDEBAR, 12, 12))
-            .show_inside(ui, |ui| self.compat_composer(ui, channel_name, theme));
+            .show_inside(ui, |ui| {
+                self.compat_composer(ui, channel_name, file_status, theme, frame)
+            });
         let visible: Vec<_> = messages
             .iter()
             .filter(|message| {
@@ -2701,6 +2906,7 @@ impl App {
             );
             return;
         }
+        let mut to_save: Option<lira_room::AttachmentEntry> = None;
         egui::ScrollArea::vertical()
             .id_salt("lira-messages")
             .stick_to_bottom(true)
@@ -2712,26 +2918,104 @@ impl App {
                         } else {
                             message.sender_name.clone()
                         };
+                        let preview_tex = message
+                            .attachment
+                            .as_ref()
+                            .and_then(|att| self.compat_image_texture(ui.ctx(), att));
                         ui.push_id(("lira-message", &message.id), |ui| {
-                            Self::message_row(
-                                ui,
-                                &sender,
-                                &wire::Content::text(message.content.clone()),
-                                false,
-                                None,
-                                theme,
-                                false,
-                            )
+                            ui.horizontal_top(|ui| {
+                                style::avatar(ui, &sender, 28.0, theme);
+                                ui.vertical(|ui| {
+                                    ui.strong(&sender);
+                                    if !message.content.is_empty() {
+                                        let label = ui.add(
+                                            egui::Label::new(&message.content)
+                                                .wrap()
+                                                .sense(egui::Sense::click()),
+                                        );
+                                        context::menu(ui, &label, |ui| {
+                                            if ui.button("Copiar mensagem").clicked() {
+                                                ui.ctx().copy_text(message.content.clone());
+                                                context::close(ui);
+                                            }
+                                        });
+                                    }
+                                    if let Some(att) = &message.attachment {
+                                        if let Some(tex) = preview_tex {
+                                            let size = tex.size_vec2();
+                                            let max_w = ui.available_width().clamp(120.0, 320.0);
+                                            let max_h = 220.0_f32;
+                                            let scale = (max_w / size.x.max(1.0))
+                                                .min(max_h / size.y.max(1.0))
+                                                .min(1.0);
+                                            let draw_size = size * scale;
+                                            ui.add(
+                                                egui::Image::new((tex.id(), draw_size))
+                                                    .corner_radius(6.0),
+                                            );
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            let button = ui.add(
+                                                egui::Button::new(format!("Salvar {}", att.name))
+                                                    .truncate(),
+                                            );
+                                            if button.clicked() {
+                                                to_save = Some(att.clone());
+                                            }
+                                            context::menu(ui, &button, |ui| {
+                                                if ui.button("Salvar arquivo").clicked() {
+                                                    to_save = Some(att.clone());
+                                                    context::close(ui);
+                                                }
+                                                if ui.button("Copiar nome do arquivo").clicked() {
+                                                    ui.ctx().copy_text(att.name.clone());
+                                                    context::close(ui);
+                                                }
+                                            });
+                                            let size_text = format_compat_file_size(att.size);
+                                            let meta = if att.is_offer {
+                                                format!("{size_text} · P2P")
+                                            } else {
+                                                size_text
+                                            };
+                                            ui.small(RichText::new(meta).color(theme.muted));
+                                        });
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
                         });
                     }
                 });
             });
+        if let Some(attachment) = to_save {
+            self.save_compat_attachment(frame, &attachment);
+        }
     }
 
-    fn compat_composer(&mut self, ui: &mut egui::Ui, channel_name: &str, theme: &Theme) {
+    fn compat_composer(
+        &mut self,
+        ui: &mut egui::Ui,
+        channel_name: &str,
+        file_status: Option<&str>,
+        theme: &Theme,
+        frame: Option<&eframe::Frame>,
+    ) {
         theme.rule(ui);
         let mut send = false;
         ui.horizontal(|ui| {
+            if Icon::Plus
+                .button(ui, "Enviar arquivo", 38.0, false, theme)
+                .clicked()
+            {
+                let mut dialog = rfd::FileDialog::new().set_title("Escolher arquivo do chat");
+                if let Some(frame) = frame {
+                    dialog = dialog.set_parent(frame);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    self.send_compat_files(vec![path]);
+                }
+            }
             let width = (ui.available_width() - 48.0).max(40.0);
             let entry = edit(ui, "Mensagem", &mut self.compat_message, false, |editor| {
                 editor
@@ -2791,6 +3075,11 @@ impl App {
         });
         if !self.notice.is_empty() {
             ui.colored_label(style::ERROR, &self.notice);
+        }
+        if let Some(status) = file_status
+            && !status.is_empty()
+        {
+            ui.label(RichText::new(status).color(theme.muted).small());
         }
     }
 
@@ -3550,7 +3839,7 @@ impl App {
             return;
         }
         if self.show_compat {
-            self.compat_center(ui, theme);
+            self.compat_center(ui, theme, Some(frame));
             return;
         }
         let contact = self.friend.as_ref().and_then(|peer| {
@@ -5451,13 +5740,18 @@ impl eframe::App for App {
                         .clicked()
                     {
                         if let Some(text) = clipboard {
-                            self.message.push_str(&text.replace(['\r', '\n'], " "));
+                            let cleaned = text.replace(['\r', '\n'], " ");
+                            if self.show_compat {
+                                self.compat_message.push_str(&cleaned);
+                            } else {
+                                self.message.push_str(&cleaned);
+                            }
                         }
                         context::close(ui);
                     }
                     if ui
                         .add_enabled(
-                            self.file_job.is_none(),
+                            self.show_compat || self.file_job.is_none(),
                             egui::Button::new("Enviar arquivo…"),
                         )
                         .clicked()
@@ -5468,7 +5762,11 @@ impl eframe::App for App {
                             .set_title("Escolher arquivo do chat")
                             .pick_file()
                         {
-                            self.attach(vec![path]);
+                            if self.show_compat {
+                                self.send_compat_files(vec![path]);
+                            } else {
+                                self.attach(vec![path]);
+                            }
                         }
                     }
                 });
@@ -5480,6 +5778,38 @@ impl eframe::App for App {
         self.updater.show(&ctx);
         self.network.show(&ctx, &self.core);
         style::update_pointer(&ctx);
+    }
+}
+
+fn sanitize_compat_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(200)
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "arquivo".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_compat_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 }
 
@@ -6121,6 +6451,7 @@ mod tests {
                 sender_name: "Lira".into(),
                 channel_id: "general".into(),
                 content: "Olá do Lira normal".into(),
+                attachment: None,
                 mine: false,
             }];
         }
@@ -6147,7 +6478,7 @@ mod tests {
                         return;
                     }
                     egui::CentralPanel::default().show_inside(ui, |ui| {
-                        app.compat_center(ui, &THEMES[0]);
+                        app.compat_center(ui, &THEMES[0], None);
                     });
                 },
             )
@@ -6401,7 +6732,7 @@ mod tests {
                 },
                 |ui| {
                     egui::CentralPanel::default().show_inside(ui, |ui| {
-                        app.compat_center(ui, &THEMES[0]);
+                        app.compat_center(ui, &THEMES[0], None);
                     });
                 },
             )
@@ -6821,5 +7152,101 @@ mod tests {
             (width_after_20 - width_after_5).abs() <= 1.0,
             "largura da aba Conta continuou crescendo entre frames: {width_after_5} -> {width_after_20}"
         );
+    }
+
+    #[test]
+    fn compat_entering_room_switches_chat_channel_and_shows_attachments() {
+        use lira_clean::lira_compat::transport::VoiceArea;
+        let data = tempfile::tempdir().unwrap();
+        let mut app = test_app(data.path());
+        app.show_compat = true;
+        {
+            let mut state = app.compat.state();
+            state.active = true;
+            state.channels = vec![
+                lira_room::ChannelEntry {
+                    id: "general".into(),
+                    name: "general".into(),
+                },
+                lira_room::ChannelEntry {
+                    id: "social".into(),
+                    name: "social".into(),
+                },
+            ];
+            state.voice_areas = vec![
+                VoiceArea {
+                    zone_id: None,
+                    house_id: None,
+                    name: "Corredor Geral".into(),
+                    selected: false,
+                    occupants: vec![],
+                },
+                VoiceArea {
+                    zone_id: Some("house-zone-igreja".into()),
+                    house_id: Some("igreja".into()),
+                    name: "Igreja".into(),
+                    selected: true,
+                    occupants: vec!["Player".into()],
+                },
+            ];
+            state.messages = vec![lira_room::MessageEntry {
+                id: "m-1".into(),
+                sender_name: "Player".into(),
+                channel_id: "zone:house-zone-igreja".into(),
+                content: String::new(),
+                attachment: Some(lira_room::AttachmentEntry {
+                    id: "att-1".into(),
+                    name: "prova.pdf".into(),
+                    size: 2_097_152,
+                    mime_type: "application/pdf".into(),
+                    inline_bytes: Some(Arc::new(b"%PDF-1.7".to_vec())),
+                    local_path: None,
+                    sender_peer_id: "host-1".into(),
+                    is_offer: false,
+                }),
+                mine: false,
+            }];
+        }
+        let ctx = egui::Context::default();
+        configure_ui(&ctx);
+        ctx.enable_accesskit();
+        let run = |app: &mut App| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::left("sidebar_test")
+                        .exact_size(240.0)
+                        .show_inside(ui, |ui| app.compat_sidebar(ui, &THEMES[0]));
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        app.compat_center(ui, &THEMES[0], None);
+                    });
+                },
+            )
+        };
+
+        let _ = run(&mut app);
+        let output = run(&mut app);
+        assert_eq!(app.compat_channel, "zone:house-zone-igreja");
+        assert!(accesskit_button(&output, "# Igreja").is_some());
+        assert!(accesskit_button(&output, "Enviar arquivo").is_some());
+        assert!(accesskit_button(&output, "Salvar prova.pdf").is_some());
+
+        // Ao sair da sala de volta ao Corredor Geral, volta para #general.
+        {
+            let mut state = app.compat.state();
+            state.voice_areas[0].selected = true;
+            state.voice_areas[1].selected = false;
+        }
+        let _ = run(&mut app);
+        let output = run(&mut app);
+        assert_eq!(app.compat_channel, "general");
+        assert!(accesskit_button(&output, "# Igreja").is_none());
+        assert!(accesskit_button(&output, "Salvar prova.pdf").is_none());
     }
 }

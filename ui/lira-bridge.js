@@ -153,6 +153,7 @@ export class LiraSpaceClient {
     this.dummyVideoTrack = null;
     this.localStream = null;
     this.remoteAudioTracks = new Map();
+    this.remoteVideoStreams = new Map();
     this.onRemoteStream = null;
     this.onRemoteEnd = null;
     this.onRemoteVideoTrack = null;
@@ -339,10 +340,16 @@ export class LiraSpaceClient {
           if ("currentHouseId" in player && player.currentHouseId !== current.currentHouseId && !("currentZoneId" in player)) {
             player.currentZoneId = player.currentHouseId ? housePrefix + player.currentHouseId : null;
           }
-          this.remotePlayers.set(player.id, { ...current, ...player });
+          const merged = { ...current, ...player };
+          this.remotePlayers.set(player.id, merged);
           if ("currentHouseId" in player || "currentZoneId" in player) this.buildChannelsFromMap();
           if (player.isScreenSharing === false) {
             this.onRemoteVideoEnd?.(player.id);
+          } else if (player.isScreenSharing === true) {
+            const pending = this.remoteVideoStreams.get(player.id);
+            if (pending && pending.track.readyState === "live" && this.mediaCalls.has(player.id)) {
+              this.onRemoteVideoTrack?.(player.id, pending.stream, pending.track);
+            }
           }
           this.checkZoneCalls();
           this.notifySnapshot();
@@ -721,6 +728,7 @@ export class LiraSpaceClient {
     }
     this.mediaCalls.clear();
     this.remoteAudioTracks.clear();
+    this.remoteVideoStreams.clear();
     this.stopLiveVoiceCalls();
 
     this.sendToHost({
@@ -778,7 +786,10 @@ export class LiraSpaceClient {
       }
       const videoTrack = remoteStream.getVideoTracks().find((t) => !t.__isDummy && t.readyState === "live");
       if (videoTrack) {
-        this.onRemoteVideoTrack?.(peerId, remoteStream, videoTrack);
+        this.remoteVideoStreams.set(peerId, { stream: remoteStream, track: videoTrack });
+        if (this.remotePlayers.get(peerId)?.isScreenSharing === true) {
+          this.onRemoteVideoTrack?.(peerId, remoteStream, videoTrack);
+        }
       }
     });
 
@@ -789,7 +800,11 @@ export class LiraSpaceClient {
           const onTrackActive = () => {
             if (this.mediaCalls.get(peerId) !== call) return;
             if (evt.track.readyState === "live" && !evt.track.__isDummy) {
-              this.onRemoteVideoTrack?.(peerId, evt.streams[0] || new MediaStream([evt.track]), evt.track);
+              const stream = evt.streams[0] || new MediaStream([evt.track]);
+              this.remoteVideoStreams.set(peerId, { stream, track: evt.track });
+              if (this.remotePlayers.get(peerId)?.isScreenSharing === true) {
+                this.onRemoteVideoTrack?.(peerId, stream, evt.track);
+              }
             }
           };
           evt.track.addEventListener("unmute", onTrackActive);
@@ -861,6 +876,7 @@ export class LiraSpaceClient {
       try { voiceCall.close(); } catch {}
       if (!call) this.onRemoteEnd?.(peerId);
     }
+    this.remoteVideoStreams.delete(peerId);
     this.onRemoteVideoEnd?.(peerId);
     this.notifySnapshot();
   }
