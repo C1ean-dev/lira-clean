@@ -30,9 +30,9 @@ use lira_clean::{
         transport::{
             COMPAT_MAX_CHAT_FILE_BYTES, COMPAT_MAX_INLINE_ATTACHMENT_BYTES, ChannelInfo,
             CompatChatAttachment, CompatChatFileOffer, EncodedVideoFrame, GuestConfig, GuestEvent,
-            GuestHandle, MediaConfig, OutgoingChatFile, PlayerInfo, VideoCodec, VoiceArea,
-            VoicePcmSource, connect_guest, decode_data_url, guess_mime_type,
-            is_previewable_image_mime,
+            GuestHandle, MediaConfig, OutgoingChatFile, PlayerInfo, SCREEN_FRAME_INTERVAL,
+            ScreenFeedback, VideoCodec, VoiceArea, VoicePcmSource, connect_guest, decode_data_url,
+            guess_mime_type, is_previewable_image_mime,
         },
     },
     wire,
@@ -256,6 +256,10 @@ pub struct State {
     /// Quem está compartilhando tela segundo a mídia recebida.
     pub screen_peer: Option<String>,
     pub screen_codec: Option<String>,
+    /// Taxas medidas entre amostras de estatísticas da trilha RTP ativa.
+    pub screen_rate: Option<(u32, u32)>, // FPS, kbps
+    screen_rate_sample: Option<(Instant, u64, u64)>,
+    pub screen_dropped: u64,
     pub pending_frames: VecDeque<PendingFrame>,
     pub pending_dms: VecDeque<IncomingDirectMessage>,
     pub pending_receipts: VecDeque<IncomingDirectReceipt>,
@@ -535,6 +539,9 @@ fn has_main_media(state: &State, peer_id: &str) -> bool {
 fn clear_screen(state: &mut State) {
     state.screen_peer = None;
     state.screen_codec = None;
+    state.screen_rate = None;
+    state.screen_rate_sample = None;
+    state.screen_dropped = 0;
     state.pending_frames.clear();
 }
 
@@ -696,6 +703,20 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                     capped(&stats.peer_id, 512),
                     (stats.audio_rms, Instant::now()),
                 );
+            } else if stats.kind == "video"
+                && state.screen_peer.as_deref() == Some(stats.peer_id.as_str())
+            {
+                let now = Instant::now();
+                if let Some((at, frames, bytes)) = state.screen_rate_sample {
+                    let elapsed = now.duration_since(at).as_secs_f64();
+                    if elapsed > 0.0 && stats.frames >= frames && stats.bytes >= bytes {
+                        state.screen_rate = Some((
+                            ((stats.frames - frames) as f64 / elapsed).round() as u32,
+                            ((stats.bytes - bytes) as f64 * 8.0 / elapsed / 1000.0).round() as u32,
+                        ));
+                    }
+                }
+                state.screen_rate_sample = Some((now, stats.frames, stats.bytes));
             }
         }
         GuestEvent::MediaVideoFrame {
@@ -730,6 +751,7 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
                         break;
                     }
                     state.pending_frames.pop_front();
+                    state.screen_dropped += 1;
                 }
             }
             state.pending_frames.push_back(PendingFrame {
@@ -1362,37 +1384,46 @@ impl Session {
         }
     }
 
-    /// Sink de frames para a captura de tela da UI: cada pacote
-    /// `AvcPicture` vira um frame Annex-B enviado à sala. Devolve
-    /// `None` sem sessão conectada.
+    /// Sink direto de H.264 Annex-B para WebRTC: não passa pelo envelope
+    /// AvcPicture de 720p do transporte próprio Clean.
     pub fn screen_sink(
         &self,
-        runtime: &Handle,
-    ) -> Option<impl Fn(Vec<u8>) + Send + Sync + 'static> {
+    ) -> Option<(
+        impl Fn(Vec<u8>, Instant) + Send + Sync + 'static,
+        ScreenFeedback,
+    )> {
         let handle = lock(&self.handle).clone()?;
-        let runtime = runtime.clone();
-        Some(move |packet: Vec<u8>| {
-            let Some(frame) = lira_clean::media::video::AvcPicture::read(&packet) else {
-                return;
-            };
-            if frame.temporal_layer.is_some() {
-                return;
-            }
-            let encoded = EncodedVideoFrame {
-                codec: VideoCodec::H264,
-                data: frame.annex_b.to_vec(),
-                keyframe: frame.keyframe,
-                // Mesmo ritmo da captura (`SHARE_FRAME_INTERVAL` em
-                // video.rs). O valor antigo, 80 ms, marcava o RTP como
-                // 12,5 fps e o Lira normal usava isso para dimensionar
-                // o buffer de jitter e o ritmo de exibição.
-                duration: Duration::from_millis(33),
-            };
-            let handle = handle.clone();
-            runtime.spawn(async move {
-                let _ = handle.send_screen_frame(encoded).await;
-            });
-        })
+        let feedback = handle.screen_feedback();
+        let keyframes = feedback.keyframes.clone();
+        let state = Mutex::new((None::<Instant>, true));
+        Some((
+            move |packet: Vec<u8>, captured: Instant| {
+                let keyframe = lira_native_prototype::avc::h264_keyframe(&packet);
+                let mut state = lock(&state);
+                if state.1 && !keyframe {
+                    return;
+                }
+                let encoded = EncodedVideoFrame {
+                    codec: VideoCodec::H264,
+                    data: packet,
+                    keyframe,
+                    duration: state.0.map_or(SCREEN_FRAME_INTERVAL, |last| {
+                        captured
+                            .saturating_duration_since(last)
+                            .clamp(SCREEN_FRAME_INTERVAL, Duration::from_secs(2))
+                    }),
+                };
+                if handle.try_send_screen_frame(encoded) {
+                    *state = (Some(captured), false);
+                } else {
+                    // Não envie dependências de um frame descartado. Solicite
+                    // um IDR para retomar, evitando corromper o vídeo remoto.
+                    state.1 = true;
+                    keyframes.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            feedback,
+        ))
     }
 }
 

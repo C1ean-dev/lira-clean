@@ -22,7 +22,8 @@ pub fn run_fixture() -> eframe::Result<()> {
             ..Default::default()
         },
         |ui, _frame| {
-            let phase = ui.input(|input| input.time).sin();
+            let time = ui.input(|input| input.time);
+            let phase = time.sin();
             ui.heading("Imagem em movimento");
             let (bounds, _) = ui.allocate_exact_size(egui::vec2(200.0, 70.0), egui::Sense::hover());
             ui.painter().rect_filled(
@@ -34,7 +35,18 @@ pub fn run_fixture() -> eframe::Result<()> {
                     Color32::LIGHT_GREEN
                 },
             );
-            ui.ctx().request_repaint_after(Duration::from_millis(80));
+            // Alteração real em cada quadro, para medir FPS de captura em
+            // vez de depender da atualização esporádica de uma janela estática.
+            let x = bounds.left() + (time * 180.0 % 180.0) as f32;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(x, bounds.top()),
+                    egui::vec2(20.0, bounds.height()),
+                ),
+                0.0,
+                Color32::DARK_BLUE,
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(10));
         },
     )
 }

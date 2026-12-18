@@ -3,16 +3,17 @@ use std::{
     io::Cursor,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
 
-use eframe::egui::ColorImage;
+use eframe::egui::{Color32, ColorImage};
 use jpeg_decoder::{Decoder, PixelFormat};
 use jpeg_encoder::{ColorType, Encoder};
+use lira_clean::lira_compat::transport::{SCREEN_FRAME_INTERVAL, SCREEN_HEIGHT, SCREEN_WIDTH};
 use lira_clean::media::video::{SHARE_MAX_HEIGHT, SHARE_MAX_WIDTH};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
@@ -34,6 +35,7 @@ type ErrorBox = Box<dyn Error + Send + Sync>;
 pub struct Capture {
     output: Outgoing,
     next_frame: Option<Instant>,
+    next_preview: Option<Instant>,
     rgb: Vec<u8>,
     hardware: Option<VideoOptions>,
     encoder: Option<avc::LiveEncoder>,
@@ -51,9 +53,13 @@ pub const VP9_SVC: u8 = 3;
 /// `SCREEN_MAX_FRAMERATE = 60`; 12 fps era o motivo do compartilhamento
 /// parecer travado (a tela do outro lado pulava).
 const SHARE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const LIVE_PREVIEW_INTERVAL: Duration = Duration::from_millis(125);
 pub struct VideoOptions {
     pub mode: Arc<AtomicU8>,
     pub keyframes: Option<Arc<AtomicU64>>,
+    pub preview: Arc<Mutex<Option<ColorImage>>>,
+    /// Presente apenas na integração WebRTC com o Lira (não no protocolo Clean).
+    pub compat_bitrate: Option<Arc<AtomicU32>>,
 }
 
 pub type Session = CaptureControl<Capture, ErrorBox>;
@@ -106,6 +112,18 @@ fn downscale_rgb(
 ) -> bool {
     rgb.clear();
     rgb.reserve(width * height * 3);
+    if width == source_width && height == source_height {
+        for row in 0..height {
+            let offset = row * stride;
+            let Some(row) = source.get(offset..offset + width * 4) else {
+                return false;
+            };
+            for pixel in row.chunks_exact(4) {
+                rgb.extend_from_slice(&pixel[..3]);
+            }
+        }
+        return true;
+    }
     for row in 0..height {
         let offset = (row * source_height / height) * stride;
         for column in 0..width {
@@ -134,6 +152,46 @@ fn scaled_dimensions(
     let width = ((source_width as f32 * scale) as usize).max(1);
     let height = ((source_height as f32 * scale) as usize).max(1);
     Some([width, height])
+}
+
+/// A prévia local não passa pelo limite de resolução do codificador de rede.
+/// Mantenha os detalhes da fonte até 4K (também em orientação vertical),
+/// inclusive no cartão pequeno, para ampliar sem esperar outro quadro.
+fn live_preview_image(
+    source: &[u8],
+    stride: usize,
+    source_width: usize,
+    source_height: usize,
+) -> Option<ColorImage> {
+    let (max_width, max_height) = if source_height > source_width {
+        (2160, 3840)
+    } else {
+        (3840, 2160)
+    };
+    let [width, height] = scaled_dimensions(source_width, source_height, max_width, max_height)?;
+    let row_bytes = source_width.checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    // Use diretamente os pixels da captura, sem criar outro buffer RGB nem
+    // tratar o canal alfa da janela como transparência na interface.
+    let mut pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let offset = (y * source_height / height) * stride;
+        let row = source.get(offset..offset + row_bytes)?;
+        if width == source_width {
+            pixels.extend(
+                row.chunks_exact(4)
+                    .map(|pixel| Color32::from_rgb(pixel[0], pixel[1], pixel[2])),
+            );
+        } else {
+            pixels.extend((0..width).map(|x| {
+                let i = (x * source_width / width) * 4;
+                Color32::from_rgb(row[i], row[i + 1], row[i + 2])
+            }));
+        }
+    }
+    Some(ColorImage::new([width, height], pixels))
 }
 
 struct ThumbnailCapture {
@@ -266,6 +324,7 @@ impl GraphicsCaptureApiHandler for Capture {
         Ok(Self {
             output,
             next_frame: None,
+            next_preview: None,
             rgb: Vec::new(),
             hardware,
             encoder: None,
@@ -281,7 +340,26 @@ impl GraphicsCaptureApiHandler for Capture {
         _: InternalCaptureControl,
     ) -> Result<(), ErrorBox> {
         let now = Instant::now();
-        if self.next_frame.is_some_and(|next| now < next) {
+        let compat = self
+            .hardware
+            .as_ref()
+            .is_some_and(|options| options.compat_bitrate.is_some());
+        let interval = if compat {
+            SCREEN_FRAME_INTERVAL
+        } else {
+            SHARE_FRAME_INTERVAL
+        };
+        // Jitter de timestamps de captura não deve descartar todo segundo
+        // quadro de um monitor de 60 Hz (intervalos de ~16,67 ms).
+        let tolerance = if compat {
+            Duration::from_millis(1)
+        } else {
+            Duration::ZERO
+        };
+        let send_frame = self.next_frame.is_none_or(|next| now + tolerance >= next);
+        let update_preview =
+            self.hardware.is_some() && self.next_preview.is_none_or(|next| now >= next);
+        if !send_frame && !update_preview {
             return Ok(());
         }
 
@@ -291,12 +369,29 @@ impl GraphicsCaptureApiHandler for Capture {
         if source_width == 0 || source_height == 0 {
             return Ok(());
         }
-        let Some([mut width, mut height]) = scaled_dimensions(
-            source_width,
-            source_height,
-            usize::from(SHARE_MAX_WIDTH),
-            usize::from(SHARE_MAX_HEIGHT),
-        ) else {
+        let stride = buffer.row_pitch() as usize;
+        // A cadência da prévia é independente do JPEG/codec e do upload. Use
+        // a mesma captura, mantendo só o último quadro sem bloquear a UI.
+        if update_preview && let Some(options) = &self.hardware {
+            self.next_preview = Some(now + LIVE_PREVIEW_INTERVAL);
+            if let Some(image) =
+                live_preview_image(buffer.as_raw_buffer(), stride, source_width, source_height)
+                && let Ok(mut preview) = options.preview.try_lock()
+            {
+                *preview = Some(image);
+            }
+        }
+        if !send_frame {
+            return Ok(());
+        }
+        let (max_width, max_height) = if compat {
+            (SCREEN_WIDTH, SCREEN_HEIGHT)
+        } else {
+            (usize::from(SHARE_MAX_WIDTH), usize::from(SHARE_MAX_HEIGHT))
+        };
+        let Some([mut width, mut height]) =
+            scaled_dimensions(source_width, source_height, max_width, max_height)
+        else {
             return Ok(());
         };
         let mode = self
@@ -308,7 +403,6 @@ impl GraphicsCaptureApiHandler for Capture {
             width &= !1;
             height &= !1;
         }
-        let stride = buffer.row_pitch() as usize;
         if !downscale_rgb(
             buffer.as_raw_buffer(),
             stride,
@@ -348,7 +442,9 @@ impl GraphicsCaptureApiHandler for Capture {
                         output.media_at(kind, packet, captured);
                     }
                 };
-                self.encoder = Some(if mode == VP9_SVC {
+                self.encoder = Some(if let Some(bitrate) = &options.compat_bitrate {
+                    avc::LiveEncoder::start_compat(size, keyframes, bitrate.clone(), sink)
+                } else if mode == VP9_SVC {
                     avc::LiveEncoder::start_svc(size, keyframes, sink)
                 } else {
                     avc::LiveEncoder::start(size, keyframes, sink)
@@ -360,7 +456,13 @@ impl GraphicsCaptureApiHandler for Capture {
                 .as_ref()
                 .is_some_and(|encoder| encoder.submit(&self.rgb, now))
             {
-                self.next_frame = Some(now + SHARE_FRAME_INTERVAL);
+                self.next_frame = Some(if compat {
+                    self.next_frame.map_or(now + interval, |next| {
+                        (next + interval).max(now + interval - tolerance)
+                    })
+                } else {
+                    now + interval
+                });
                 return Ok(());
             }
             self.encoder = None;
@@ -368,6 +470,13 @@ impl GraphicsCaptureApiHandler for Capture {
             self.encoder = None;
             self.encoder_size = [0, 0];
             self.attempted_encoder = false;
+        }
+        // A sala Lira não entende JPEG. Tente novamente H.264 em vez de
+        // produzir uma transmissão que o espectador não consegue decodificar.
+        if compat {
+            self.attempted_encoder = false;
+            self.next_frame = Some(now + Duration::from_millis(100));
+            return Ok(());
         }
         let mut jpeg = Vec::new();
         Encoder::new(&mut jpeg, 72).encode(
@@ -447,5 +556,21 @@ mod tests {
         assert_eq!(scaled_dimensions(1080, 1920, 288, 162), Some([91, 162]));
         assert_eq!(scaled_dimensions(160, 90, 288, 162), Some([160, 90]));
         assert_eq!(scaled_dimensions(0, 100, 288, 162), None);
+    }
+
+    #[test]
+    fn live_preview_preserves_source_pixels_beyond_network_resolution() {
+        let (width, height) = (1920, 1080);
+        let stride = width * 4 + 16;
+        let mut source = vec![0; stride * height];
+        // Detalhes de um pixel (texto fino), inclusive na última linha;
+        // o padding e alfa da captura não devem alterar a imagem.
+        let offset = (height - 1) * stride + (width - 2) * 4;
+        source[offset..offset + 8].copy_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0]);
+        let image = live_preview_image(&source, stride, width, height).unwrap();
+        assert_eq!(image.size, [width, height]);
+        assert_eq!(image.pixels[width * height - 2], Color32::RED);
+        assert_eq!(image.pixels[width * height - 1], Color32::GREEN);
+        assert!(live_preview_image(&source[..4], stride, width, height).is_none());
     }
 }

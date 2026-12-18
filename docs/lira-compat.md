@@ -118,8 +118,15 @@ keyframes, frames codificados H264 Annex-B/VP8 via
 sintética H264 (`--screen-test`, ffmpeg externo) ou frames codificados
 da API (`send_screen_frame`; captura/encode de produção no
 native-prototype), declarando `isScreenSharing` via `PLAYER_UPDATE`.
-No Windows, a captura envia até 1280×720 e usa OpenH264 por software
-quando a codificação H.264 por hardware via FFmpeg não está disponível.
+No Windows, a captura nas salas do Lira envia H.264 Annex-B diretamente
+até 1920×1080 a 60 FPS, sem o envelope de 720p do transporte próprio
+do Clean. Usa OpenH264 por software quando a codificação H.264 por
+hardware via FFmpeg não está disponível. O bitrate começa em 8 Mbps
+e se adapta ao menor REMB recente dos espectadores (500 kbps a 15 Mbps);
+quedas de qualidade/FPS dependem de rede e capacidade de captura/encode.
+O receptor preserva Full HD, solicita atualização em torno de 60 FPS
+e informa resolução decodificada, FPS recebidos/exibidos, bitrate e
+descartes locais na live.
 O `fmtp` H.264 anunciado é High (`profile-level-id=64002a`), que é o
 perfil que o codificador do Clean realmente produz e o que o
 `getH264ProfileScore` do Lira prefere.
@@ -140,9 +147,8 @@ A entrada em uma zona ou casa depende de seleção ou teleporte explícito.
 - Áudio de tela separado (o áudio do sistema da tela ainda não é
   capturado/enviado; só a voz), VP9 só conta frames (sem reconstruir
   bitstream), tela enviada só H264.
-- Bitrate da tela é fixo (2,5 Mbps, `-b:v` em `avc.rs`); o REMB/TWCC do
-  Lira normal não realimenta o encoder — o `webrtc` 0.14 não expõe limite
-  de bitrate em runtime, então adaptar exige um interceptor próprio.
+- Controle adaptativo de tela via REMB; estimativa TWCC própria e
+  ajuste dinâmico sem recriar o encoder de hardware ainda não disponíveis.
 - Zonas (`zone:<id>`) para chat; mídia já respeita zona/proximidade.
 - Amigos/DM, conta/sync (`/account`), histórico persistente da sala.
 - Convite LAN/IPv6 e rota direta por SDP embutido (o parser já valida o

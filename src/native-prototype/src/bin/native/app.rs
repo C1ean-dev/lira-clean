@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -119,6 +119,132 @@ fn fit_rect(area: egui::Rect, image: egui::Vec2) -> egui::Rect {
     }
     let scale = (area.width() / image.x).min(area.height() / image.y);
     egui::Rect::from_center_size(area.center(), image * scale)
+}
+
+#[derive(Default)]
+struct LivePreview {
+    frame: Arc<Mutex<Option<egui::ColorImage>>>,
+    texture: Option<TextureHandle>,
+    expanded: bool,
+}
+
+impl LivePreview {
+    fn show(&mut self, ui: &mut egui::Ui, size: egui::Vec2, theme: &Theme, mic_on: bool) {
+        let frame = self.frame.try_lock().ok().and_then(|mut slot| slot.take());
+        if let Some(frame) = frame {
+            if let Some(texture) = &mut self.texture {
+                texture.set(frame, TextureOptions::LINEAR);
+            } else {
+                self.texture = Some(ui.ctx().load_texture(
+                    "local-live",
+                    frame,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let hovered = response.hovered() || response.has_focus();
+        ui.painter().rect_filled(rect, 10.0, style::RAIL);
+        if let Some(texture) = &self.texture {
+            egui::Image::new(texture)
+                .corner_radius(8)
+                .paint_at(ui, fit_rect(rect.shrink(2.0), texture.size_vec2()));
+        } else {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Aguardando imagem.",
+                egui::FontId::proportional(12.0),
+                theme.muted,
+            );
+        }
+        let border = if hovered { theme.accent } else { theme.rule };
+        ui.painter().rect_stroke(
+            rect,
+            10.0,
+            egui::Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let inner = rect.shrink(6.0);
+        let mut overlay = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let badge = egui::Frame::new()
+            .fill(Color32::from_black_alpha(205))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(6, 3));
+        badge.show(&mut overlay, |ui| {
+            ui.small(RichText::new("AO VIVO · tela").color(style::ERROR).strong());
+        });
+        let mic = egui::Rect::from_min_size(
+            egui::pos2(inner.left(), inner.bottom() - 22.0),
+            egui::Vec2::splat(22.0),
+        );
+        let mut identity = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(mic.min, inner.max))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        badge.show(&mut identity, |ui| {
+            ui.add_space(16.0);
+            ui.small(RichText::new("Você").color(Color32::WHITE));
+        });
+        Icon::Microphone(!mic_on).paint(
+            ui,
+            mic.shrink(3.0),
+            if mic_on { style::ONLINE } else { style::ERROR },
+        );
+        let Some(texture) = &self.texture else { return };
+        let expand = egui::Rect::from_min_size(
+            egui::pos2(inner.right() - 24.0, inner.top()),
+            egui::Vec2::splat(24.0),
+        );
+        ui.painter().rect_filled(expand, 6.0, badge.fill);
+        Icon::Expand(false).paint(ui, expand.shrink(3.0), Color32::WHITE);
+        let label = "Ampliar prévia da sua transmissão";
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label)
+            .clicked()
+        {
+            self.expanded = true;
+        }
+        if self.expanded {
+            let modal =
+                egui::Modal::new(egui::Id::new("local-live-preview")).show(ui.ctx(), |ui| {
+                    let bounds = ui.ctx().content_rect().size() * 0.8;
+                    let size = fit_rect(
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, bounds),
+                        texture.size_vec2(),
+                    )
+                    .size();
+                    ui.set_width(size.x.max(240.0));
+                    ui.horizontal(|ui| {
+                        ui.strong("Sua transmissão");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if Icon::Expand(true)
+                                .button(ui, "Fechar prévia", 30.0, false, theme)
+                                .clicked()
+                            {
+                                ui.close();
+                            }
+                        });
+                    });
+                    ui.vertical_centered(|ui| {
+                        let [width, height] = texture.size();
+                        ui.add(egui::Image::new(texture).fit_to_exact_size(size).alt_text(
+                            format!("Prévia local da transmissão · {width} × {height} px"),
+                        ));
+                    });
+                });
+            if modal.should_close() {
+                self.expanded = false;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -282,6 +408,7 @@ pub struct App {
     shared_audio: Option<Recording>,
     level: Arc<AtomicU32>,
     screen: Option<video::Session>,
+    live_preview: LivePreview,
     hardware_video: Arc<AtomicU8>,
     playback: Option<(audio::Job, Receiver<String>)>,
     output_muted: Arc<AtomicBool>,
@@ -340,6 +467,8 @@ pub struct App {
     compat_texture: Option<TextureHandle>,
     compat_texture_peer: Option<String>,
     compat_decoder: Option<avc::Decoder>,
+    compat_display_sample: Option<(Instant, u32)>,
+    compat_display_fps: u32,
     compat_mic: Option<Recording>,
     compat_playback: Option<(audio::Job, Receiver<String>)>,
     /// O seletor de fontes está aberto para a sala do Lira (e não para
@@ -347,7 +476,6 @@ pub struct App {
     compat_picker: bool,
     compat_sharing: bool,
     compat_video_mode: Arc<AtomicU8>,
-    compat_keyframes: Arc<AtomicU64>,
     fixture_invite: Option<(String, Option<String>)>,
     fixture_join_attempted: bool,
     /// Salas/amigos/conta do Lira normal (Hub, presença/DM, Supabase).
@@ -404,6 +532,7 @@ impl App {
             shared_audio: None,
             level: Arc::new(AtomicU32::new(0)),
             screen: None,
+            live_preview: LivePreview::default(),
             hardware_video: Arc::new(AtomicU8::new(video::JPEG)),
             playback: None,
             output_muted: Arc::new(AtomicBool::new(false)),
@@ -455,12 +584,13 @@ impl App {
             compat_texture: None,
             compat_texture_peer: None,
             compat_decoder: None,
+            compat_display_sample: None,
+            compat_display_fps: 0,
             compat_mic: None,
             compat_playback: None,
             compat_picker: false,
             compat_sharing: false,
             compat_video_mode: Arc::new(AtomicU8::new(video::AVC_INTERFRAME)),
-            compat_keyframes: Arc::new(AtomicU64::new(0)),
             fixture_invite,
             fixture_join_attempted: false,
             social_lira,
@@ -875,6 +1005,8 @@ impl App {
             Some(video::VideoOptions {
                 mode: self.hardware_video.clone(),
                 keyframes: self.media.keyframe_requests(),
+                preview: Arc::clone(&self.live_preview.frame),
+                compat_bitrate: None,
             }),
         ) {
             Ok(session) => {
@@ -902,6 +1034,7 @@ impl App {
     }
 
     fn stop_share(&mut self) {
+        self.live_preview = LivePreview::default();
         self.shared_audio = None;
         if let Some(screen) = self.screen.take() {
             let _ = screen.stop();
@@ -1461,21 +1594,25 @@ impl App {
     /// mesma captura/encode da chamada do grupo, pacotes H.264
     /// Annex-B enviados pela sessão compat.
     fn share_compat(&mut self, target: ShareSource, sound: Result<Option<audio::Source>, String>) {
-        let Some(sink) = self.compat.screen_sink(self.core.runtime.handle()) else {
+        let Some((sink, feedback)) = self.compat.screen_sink() else {
             self.notice = "Entre numa sala do Lira primeiro.".into();
             return;
         };
-        let outgoing = lira_native_prototype::link::Outgoing::new(move |kind, bytes, _| {
-            if matches!(kind, Kind::Picture) {
-                sink(bytes);
-            }
-            Ok(())
-        });
+        let outgoing = lira_native_prototype::link::Outgoing::with_capture_time(
+            move |kind, bytes, _, captured| {
+                if matches!(kind, Kind::Picture) {
+                    sink(bytes, captured);
+                }
+                Ok(())
+            },
+        );
         match target.video(
             outgoing,
             Some(video::VideoOptions {
                 mode: Arc::clone(&self.compat_video_mode),
-                keyframes: Some(Arc::clone(&self.compat_keyframes)),
+                keyframes: Some(feedback.keyframes),
+                preview: Arc::clone(&self.live_preview.frame),
+                compat_bitrate: Some(feedback.bitrate),
             }),
         ) {
             Ok(session) => {
@@ -1513,13 +1650,18 @@ impl App {
             self.compat_texture = None;
             self.compat_texture_peer = None;
             self.compat_decoder = None;
+            self.compat_display_sample = None;
+            self.compat_display_fps = 0;
             return;
         }
         if self.compat_texture_peer.as_deref() != active_screen_peer.as_deref() {
             self.compat_texture = None;
             self.compat_decoder = None;
             self.compat_texture_peer = active_screen_peer;
+            self.compat_display_sample = None;
+            self.compat_display_fps = 0;
         }
+        let mut dropped = 0;
         for frame in frames {
             if !frame.codec.to_ascii_lowercase().contains("h264") {
                 continue;
@@ -1532,17 +1674,25 @@ impl App {
                     .as_ref()
                     .is_none_or(|decoder| decoder.source_size() != [width, height])
             {
-                self.compat_decoder = avc::Decoder::new_annex_b(width, height);
+                self.compat_decoder =
+                    avc::Decoder::new_annex_b_with_repaint(width, height, Some(ctx.clone()));
             }
             if let Some(decoder) = &self.compat_decoder {
-                decoder.submit_annex_b(&frame.data);
+                if !decoder.submit_annex_b(&frame.data) {
+                    dropped += 1;
+                }
             }
         }
         if let Some(decoder) = &self.compat_decoder {
+            dropped += decoder.take_dropped();
             let mut latest = None;
             loop {
                 match decoder.picture() {
-                    Ok(Some(image)) => latest = Some(image),
+                    Ok(Some(image)) => {
+                        if latest.replace(image).is_some() {
+                            dropped += 1;
+                        }
+                    }
                     Ok(None) => break,
                     Err(_) => {
                         self.compat_decoder = None;
@@ -1551,6 +1701,10 @@ impl App {
                 }
             }
             if let Some(image) = latest {
+                let (_, count) = self
+                    .compat_display_sample
+                    .get_or_insert((Instant::now(), 0));
+                *count += 1;
                 if let Some(texture) = &mut self.compat_texture {
                     texture.set(image, TextureOptions::LINEAR);
                 } else {
@@ -1558,6 +1712,35 @@ impl App {
                         Some(ctx.load_texture("tela do Lira", image, TextureOptions::LINEAR));
                 }
             }
+        }
+        if let Some((at, count)) = &mut self.compat_display_sample {
+            let elapsed = at.elapsed().as_secs_f64();
+            if elapsed >= 1.0 {
+                self.compat_display_fps = (f64::from(*count) / elapsed).round() as u32;
+                *at = Instant::now();
+                *count = 0;
+            }
+        }
+        if dropped > 0 {
+            self.compat.state().screen_dropped += dropped;
+        }
+    }
+
+    fn compat_live_stats(&self, ui: &mut egui::Ui, theme: &Theme) {
+        let Some(texture) = &self.compat_texture else {
+            return;
+        };
+        let [width, height] = texture.size();
+        let state = self.compat.state();
+        ui.small(RichText::new(format!("H.264 · {width} × {height} px")).color(theme.muted));
+        if let Some((fps, kbps)) = state.screen_rate {
+            ui.small(
+                RichText::new(format!(
+                    "{fps} FPS recebidos · {kbps} kbps · {} FPS exibidos · {} descartes locais",
+                    self.compat_display_fps, state.screen_dropped
+                ))
+                .color(theme.muted),
+            );
         }
     }
 
@@ -2120,20 +2303,26 @@ impl App {
             place: None,
             roster_entry: None,
         });
+        if self.compat_sharing {
+            tiles.rotate_right(1);
+        }
         tiles
     }
 
     /// Um tile de participante (coluna lateral ou grade sem tela).
-    #[allow(clippy::too_many_arguments)]
     fn compat_tile(
+        &mut self,
         ui: &mut egui::Ui,
         tile: &CompatTile,
         size: egui::Vec2,
         theme: &Theme,
-        social_lira: &lira_social::Social,
-        compat: &lira_room::Session,
         action: &mut Option<CompatParticipantAction>,
     ) {
+        if tile.is_self && tile.sharing {
+            self.live_preview
+                .show(ui, size, theme, tile.mic_on == Some(true));
+            return;
+        }
         let stroke = if tile.speaking {
             egui::Stroke::new(2.0_f32, style::ONLINE)
         } else {
@@ -2142,7 +2331,7 @@ impl App {
         let remote_volume = tile
             .roster_entry
             .as_ref()
-            .map(|player| compat.peer_volume(&player.id));
+            .map(|player| self.compat.peer_volume(&player.id));
         let (frame_rect, slider_rect) = ui
             .allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
                 let mut vol_rect = None;
@@ -2251,11 +2440,11 @@ impl App {
             let can_add = player
                 .game_id
                 .as_deref()
-                .is_some_and(|id| social_lira.can_add(id));
+                .is_some_and(|id| self.social_lira.can_add(id));
             let already_friend = player
                 .game_id
                 .as_deref()
-                .is_some_and(|id| social_lira.is_friend(id));
+                .is_some_and(|id| self.social_lira.is_friend(id));
             Self::compat_participant_menu(
                 ui,
                 &response,
@@ -2301,13 +2490,11 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add_space(spacing);
                             for tile in row {
-                                Self::compat_tile(
+                                self.compat_tile(
                                     ui,
                                     tile,
                                     tile_size,
                                     theme,
-                                    &self.social_lira,
-                                    &self.compat,
                                     &mut participant_action,
                                 );
                                 ui.add_space(spacing);
@@ -2324,7 +2511,8 @@ impl App {
         // Com tela: participantes em coluna ao lado da prévia. Com o
         // chat aberto a coluna recolhe (a lista da barra lateral segue
         // visível) para a tela não ficar espremida entre os dois.
-        if !self.compat_chat_open && ui.available_width() >= 520.0 {
+        let show_participants = !self.compat_chat_open && ui.available_width() >= 520.0;
+        if show_participants {
             egui::Panel::right("lira_participants")
                 .exact_size(184.0)
                 .resizable(false)
@@ -2336,13 +2524,11 @@ impl App {
                         .id_salt("lira-participants")
                         .show(ui, |ui| {
                             for tile in &tiles {
-                                Self::compat_tile(
+                                self.compat_tile(
                                     ui,
                                     tile,
                                     egui::vec2(ui.available_width(), 124.0),
                                     theme,
-                                    &self.social_lira,
-                                    &self.compat,
                                     &mut participant_action,
                                 );
                                 ui.add_space(8.0);
@@ -2365,6 +2551,7 @@ impl App {
                 ui.small(RichText::new("AO VIVO").color(style::ERROR).strong());
                 ui.separator();
                 self.compat_live_volume_controls(ui, theme);
+                self.compat_live_stats(ui, theme);
             });
             let area = ui.available_size();
             let (rect, _) = ui.allocate_exact_size(area, egui::Sense::hover());
@@ -2392,6 +2579,13 @@ impl App {
                     egui::FontId::proportional(13.0),
                     theme.muted,
                 );
+            }
+            if self.compat_sharing && !show_participants {
+                let size = egui::vec2((rect.width() * 0.32).clamp(150.0, 220.0), 100.0);
+                let pip = egui::Rect::from_min_size(rect.min + egui::Vec2::splat(8.0), size);
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pip));
+                self.live_preview
+                    .show(&mut child, size, theme, self.compat_mic.is_some());
             }
             let button_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.right() - 52.0, rect.bottom() - 52.0),
@@ -2440,6 +2634,7 @@ impl App {
                     ui.small(RichText::new("AO VIVO").color(style::ERROR).strong());
                     ui.separator();
                     self.compat_live_volume_controls(ui, theme);
+                    self.compat_live_stats(ui, theme);
                     if Icon::Expand(true)
                         .call_button(ui, "Sair da tela cheia", theme, true, false)
                         .clicked()
@@ -2597,19 +2792,32 @@ impl App {
             let max_stage = (ui.available_height() * 0.55).max(150.0);
             egui::Panel::top("lira_call_stage")
                 .resizable(true)
-                .default_size(168.0)
-                .min_size(124.0)
+                .default_size(if self.compat_sharing { 216.0 } else { 168.0 })
+                .min_size(if self.compat_sharing {
+                    180.0_f32.min(max_stage)
+                } else {
+                    124.0
+                })
                 .max_size(max_stage)
                 .show_separator_line(false)
                 .frame(style::panel(style::CHAT, 0, 0))
                 .show_inside(ui, |ui| {
+                    // Preserve a altura escolhida mesmo quando só há a prévia:
+                    // a margem abaixo dos cartões não deve encolher o painel a cada quadro.
+                    if self.compat_sharing {
+                        ui.set_min_height(ui.available_height());
+                    }
                     let tiles = self.compat_tiles(&call_peers, &voice_levels, None);
                     style::panel(style::CHAT, header_pad, 8).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("Na chamada · {} pessoas", tiles.len()))
-                                    .small()
-                                    .color(theme.muted),
+                                RichText::new(if tiles.len() == 1 {
+                                    "Na chamada · 1 pessoa".to_owned()
+                                } else {
+                                    format!("Na chamada · {} pessoas", tiles.len())
+                                })
+                                .small()
+                                .color(theme.muted),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -2630,13 +2838,11 @@ impl App {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     for tile in &tiles {
-                                        Self::compat_tile(
+                                        self.compat_tile(
                                             ui,
                                             tile,
                                             egui::vec2(tile_width, tile_height),
                                             theme,
-                                            &self.social_lira,
-                                            &self.compat,
                                             &mut strip_action,
                                         );
                                         ui.add_space(10.0);
@@ -4554,6 +4760,11 @@ impl App {
                 self.show_share = true;
             }
         });
+        if self.screen.is_some() && !self.compat_sharing {
+            let size = egui::vec2(ui.available_width().min(240.0), 135.0);
+            self.live_preview
+                .show(ui, size, theme, self.microphone.is_some());
+        }
         for peer in peers {
             let watching = peer.watching();
             let in_fullscreen = self.fullscreen_peer.as_ref() == Some(&peer.person.id);
@@ -5584,7 +5795,9 @@ impl eframe::App for App {
         self.refresh();
         self.record_diagnostics();
         ctx.request_repaint_after(Duration::from_millis(
-            if self.decoders.is_empty() && !self.show_compat {
+            if self.show_compat && self.compat.state().screen_peer.is_some() {
+                16
+            } else if self.decoders.is_empty() && !self.show_compat {
                 80
             } else {
                 32
@@ -6445,6 +6658,8 @@ mod tests {
             state.media_peers = vec![("host-1".into(), "main".into(), false)];
             state.screen_peer = Some("host-1".into());
             state.screen_codec = Some("video/H264".into());
+            state.screen_rate = Some((60, 12_000));
+            state.screen_dropped = 2;
             state.sas_code = Some("12345 67890".into());
             state.messages = vec![lira_room::MessageEntry {
                 id: "msg-1".into(),
@@ -6458,9 +6673,10 @@ mod tests {
         let ctx = egui::Context::default();
         configure_ui(&ctx);
         ctx.enable_accesskit();
+        app.compat_display_fps = 57;
         app.compat_texture = Some(ctx.load_texture(
             "tela de teste",
-            egui::ColorImage::filled([1280, 720], Color32::from_rgb(124, 58, 237)),
+            egui::ColorImage::filled([1920, 1080], Color32::from_rgb(124, 58, 237)),
             TextureOptions::LINEAR,
         ));
         let run_app = |app: &mut App, events| {
@@ -6499,6 +6715,23 @@ mod tests {
         // Palco com tela: chat abre por padrão ao lado da prévia e pode ser recolhido.
         let _ = run_app(&mut app, vec![]);
         let output = run_app(&mut app, vec![]);
+        // Labels estáticos usam value no AccessKit; os controles usam label.
+        let has_stat = |text: &str| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .is_some_and(|update| {
+                    update
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.value() == Some(text) || node.label() == Some(text))
+                })
+        };
+        assert!(has_stat("H.264 · 1920 × 1080 px"));
+        assert!(has_stat(
+            "60 FPS recebidos · 12000 kbps · 57 FPS exibidos · 2 descartes locais"
+        ));
         let fullscreen =
             accesskit_button(&output, "Tela cheia").expect("Fullscreen button on preview");
         let chat = accesskit_button(&output, "Chat").expect("Chat toggle required");
@@ -6657,6 +6890,86 @@ mod tests {
         assert!(accesskit_button(&output, "Tela cheia").is_none());
         assert!(accesskit_button(&output, "Chat").is_some());
         assert!(accesskit_button(&output, "Ativar microfone").is_some());
+    }
+
+    #[test]
+    fn local_live_preview_updates_expands_and_clears_without_a_remote_peer() {
+        let data = tempfile::tempdir().unwrap();
+        let mut app = test_app(data.path());
+        app.show_compat = true;
+        app.compat.state().active = true;
+        app.compat_sharing = true;
+        let ctx = egui::Context::default();
+        configure_ui(&ctx);
+        ctx.enable_accesskit();
+        let render = |app: &mut App, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        app.compat_center(ui, &THEMES[0], None);
+                    });
+                },
+            )
+        };
+        let label = "Ampliar prévia da sua transmissão";
+        let output = render(&mut app, vec![]);
+        assert!(accesskit_button(&output, label).is_none());
+        let frames = Arc::clone(&app.live_preview.frame);
+        *frames.lock().unwrap() = Some(egui::ColorImage::filled([1920, 1080], Color32::BLUE));
+        let output = render(&mut app, vec![]);
+        let id = app.live_preview.texture.as_ref().unwrap().id();
+        let drawn_width = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter(|s| s.shape.texture_id() == id)
+                .map(|s| {
+                    s.shape
+                        .visual_bounding_rect()
+                        .intersect(s.clip_rect)
+                        .width()
+                })
+                .fold(0.0_f32, f32::max)
+        };
+        let thumbnail = drawn_width(&output);
+        assert!(thumbnail > 80.0 && thumbnail <= 260.0);
+        let expand = accesskit_button(&output, label).unwrap();
+        let _ = render(&mut app, vec![accesskit_click(expand)]);
+        let mut detail = egui::ColorImage::filled([1920, 1080], Color32::GREEN);
+        detail.pixels[1] = Color32::RED;
+        *frames.lock().unwrap() = Some(detail);
+        let output = render(&mut app, vec![]);
+        assert!(drawn_width(&output) > thumbnail * 2.0);
+        assert!(
+            accesskit_button(&output, "Prévia local da transmissão · 1920 × 1080 px").is_some()
+        );
+        assert!(output.textures_delta.set.iter().any(|(tex, delta)| {
+            let egui::ImageData::Color(image) = &delta.image;
+            *tex == id
+                && image.size == [1920, 1080]
+                && image.pixels[0] == Color32::GREEN
+                && image.pixels[1] == Color32::RED
+        }));
+        let close = accesskit_button(&output, "Fechar prévia").unwrap();
+        let _ = render(&mut app, vec![accesskit_click(close)]);
+        let output = render(&mut app, vec![]);
+        assert!(!app.live_preview.expanded);
+        assert_eq!(drawn_width(&output), thumbnail);
+        let stop = accesskit_button(&output, "Parar compartilhamento").unwrap();
+        let _ = render(&mut app, vec![accesskit_click(stop)]);
+        let output = render(&mut app, vec![]);
+        assert_eq!(drawn_width(&output), 0.0);
+        assert!(app.live_preview.texture.is_none());
+        assert!(!Arc::ptr_eq(&app.live_preview.frame, &frames));
+        assert!(accesskit_button(&output, label).is_none());
     }
 
     #[test]

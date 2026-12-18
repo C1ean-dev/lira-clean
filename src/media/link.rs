@@ -324,7 +324,8 @@ impl Outgoing {
         Self::with_capture_time(move |kind, bytes, control, _| send(kind, bytes, control))
     }
 
-    pub(super) fn with_capture_time(
+    /// Preserva o instante real de captura para transportes de mídia externos.
+    pub fn with_capture_time(
         send: impl Fn(Kind, Vec<u8>, bool, Instant) -> io::Result<()> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(send))

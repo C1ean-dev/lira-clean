@@ -266,6 +266,27 @@ try {
     Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-live" -ContentType 'application/json' -Body '{"sharing":true}' | Out-Null
     $null = Wait-Control $mika 'Tela de Host'
     $null = Wait-Control $mika 'Silenciar live'
+    $null = Wait-Control $mika 'H.264 · 1920 × 1080 px'
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    $hostRate = $null
+    do {
+        $rootWindow = Find-Named $desktop $children $mika
+        if ($rootWindow) {
+            $hostRate = $rootWindow.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
+                ForEach-Object { $_.Current.Name } |
+                Where-Object { $_ -match '^(\d+) FPS recebidos · (\d+) kbps · (\d+) FPS exibidos · (\d+) descartes locais$' -and [int]$Matches[1] -ge 45 -and [int]$Matches[3] -ge 35 } |
+                Select-Object -First 1
+        }
+        if ($hostRate) { break }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (!$hostRate) { throw '[--muted] A live Full HD do Lira não alcançou a cadência esperada na UI.' }
+    Write-Output "[--muted] Lira → Clean: $hostRate"
+    # Confirme a resolução também em tela cheia, via controle da própria UI.
+    Click-Control $mika 'Tela cheia'
+    $null = Wait-Control $mika 'H.264 · 1920 × 1080 px'
+    $null = Wait-Control $mika 'Sair da tela cheia'
+    Click-Control $mika 'Sair da tela cheia'
     Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-live" -ContentType 'application/json' -Body '{"sharing":false}' | Out-Null
     Wait-Absent $mika 'Tela de Host'
     Wait-Absent $mika 'Silenciar live'
@@ -349,17 +370,17 @@ try {
     if ($voice.delayMs -gt 250 -or $voice.rms -lt 0.03) { throw '[--muted] Voz atrasada ou fraca no loopback.' }
     Click-Control $mika 'Desativar microfone'
 
-    # Janela maior que o limite antigo da prévia. Só a fonte sintética é transmitida.
+    # Fonte em movimento Full HD, acima do teto antigo de 720p, sem transmitir a área de trabalho.
     $source = Start-Process -FilePath $Executable -ArgumentList '--fonte-teste', '--mute-audio' -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     do {
         Start-Sleep -Milliseconds 150
         $fixture = Find-Named $desktop $children 'Fonte nativa de teste'
         if (!$fixture -or $fixture.Current.ProcessId -ne $source.Id) { continue }
-        if ($fixture.Current.BoundingRectangle.Width -ge 1000) { break }
-        $null = [CompatContextInput]::SetWindowPos([IntPtr]$fixture.Current.NativeWindowHandle, [IntPtr]::Zero, 0, 0, 1024, 640, 0x16)
+        if ($fixture.Current.BoundingRectangle.Width -ge 1920 -and $fixture.Current.BoundingRectangle.Height -ge 1080) { break }
+        $null = [CompatContextInput]::SetWindowPos([IntPtr]$fixture.Current.NativeWindowHandle, [IntPtr]::Zero, 0, 0, 1940, 1120, 0x14)
     } while ([DateTime]::UtcNow -lt $deadline)
-    if (!$fixture -or $fixture.Current.ProcessId -ne $source.Id -or $fixture.Current.BoundingRectangle.Width -lt 1000) {
+    if (!$fixture -or $fixture.Current.ProcessId -ne $source.Id -or $fixture.Current.BoundingRectangle.Width -lt 1920 -or $fixture.Current.BoundingRectangle.Height -lt 1080) {
         throw '[--muted] Não foi possível dimensionar a janela de teste.'
     }
     Click-Control $mika 'Compartilhar tela'
@@ -370,13 +391,48 @@ try {
     Click-Control $mika 'Iniciar compartilhamento'
     Wait-Absent $mika 'Iniciar compartilhamento'
     $null = Wait-Control $mika 'AO VIVO · tela'
+    $thumbnailWidth = (Wait-Control $mika 'Ampliar prévia da sua transmissão').Current.BoundingRectangle.Width
+    Click-Control $mika 'Ampliar prévia da sua transmissão'
+    $null = Wait-Control $mika 'Sua transmissão'
+    # A imagem no overlay deve preservar os pixels da janela capturada (sem
+    # reaproveitar a miniatura de 640x360 nem a resolução de envio pela rede).
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $preview = $null
+    do {
+        $rootWindow = Find-Named $desktop $children $mika
+        if ($rootWindow) {
+            $preview = $rootWindow.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
+                Where-Object { $_.Current.Name -match '^Prévia local da transmissão · (\d+) × (\d+) px$' } |
+                Select-Object -First 1
+        }
+        if ($preview) { break }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (!$preview -or !($preview.Current.Name -match '^Prévia local da transmissão · (\d+) × (\d+) px$')) {
+        throw '[--muted] Imagem da transmissão ausente no overlay expandido.'
+    }
+    $previewWidth = [int]$Matches[1]
+    $previewHeight = [int]$Matches[2]
+    Write-Output "[--muted] Prévia local expandida: ${previewWidth}x${previewHeight}."
+    if ($previewWidth -lt 900 -or $previewHeight -lt 530) {
+        throw '[--muted] Overlay expandido perdeu detalhes da janela de teste.'
+    }
+    if ($preview.Current.BoundingRectangle.Width -le $thumbnailWidth * 1.5) {
+        throw '[--muted] A imagem detalhada não ocupa o overlay expandido.'
+    }
+    Click-Control $mika 'Fechar prévia'
+    Wait-Absent $mika 'Sua transmissão'
+    $null = Wait-Control $mika 'Ampliar prévia da sua transmissão'
     $video = Wait-MediaEvent 'VIDEO'
     Write-Output "[--muted] Vídeo decodificado no Chromium: $($video.width)x$($video.height)."
-    if ($video.width -le 640 -or $video.height -le 480) { throw '[--muted] Imagem pequena demais.' }
+    if ($video.width -lt 1800 -or $video.height -lt 1000) { throw '[--muted] O Lira recebeu resolução inferior ao perfil Full HD.' }
+    $rate = Wait-HostEvent { $_.event -eq 'VIDEO_RATE' -and $_.fps -ge 45 -and $_.width -ge 1800 -and $_.height -ge 1000 } 'live Full HD próxima de 60 FPS recebida no Chromium'
+    Write-Output "[--muted] Live recebida: $($rate.width)x$($rate.height), $($rate.fps) FPS, $($rate.kbps) kbps."
     $liveSound = Wait-MediaEvent 'SCREEN_AUDIO'
     Write-Output "[--muted] Áudio da janela com microfone desligado: RMS $($liveSound.rms)."
     Click-Control $mika 'Parar compartilhamento'
     Wait-Absent $mika 'AO VIVO · tela'
+    Wait-Absent $mika 'Ampliar prévia da sua transmissão'
     $null = Wait-MediaEvent 'SILENCE'
 
     # Seleciona a zona vazia pela interface como o usuário faria:

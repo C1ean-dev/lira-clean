@@ -19,8 +19,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::io::{AsyncRead, AsyncWrite};
@@ -276,9 +276,80 @@ pub struct GuestHandle {
     room: String,
     commands: mpsc::Sender<Command>,
     voice_pcm: Option<VoicePcmSource>,
+    screen_feedback: ScreenFeedback,
+}
+
+pub const SCREEN_MAX_BITRATE: u32 = 15_000_000;
+pub const SCREEN_DEFAULT_BITRATE: u32 = 8_000_000;
+pub const SCREEN_FPS: u32 = 60;
+pub const SCREEN_FRAME_INTERVAL: Duration =
+    Duration::from_nanos(1_000_000_000u64.div_ceil(SCREEN_FPS as u64));
+pub const SCREEN_WIDTH: usize = 1920;
+pub const SCREEN_HEIGHT: usize = 1080;
+
+/// Feedback do encoder compartilhado por todos os espectadores da live.
+#[derive(Clone)]
+pub struct ScreenFeedback {
+    pub bitrate: Arc<AtomicU32>,
+    pub keyframes: Arc<AtomicU64>,
+    reports: Arc<std::sync::Mutex<BTreeMap<String, (u32, Instant)>>>,
+}
+
+impl Default for ScreenFeedback {
+    fn default() -> Self {
+        Self {
+            bitrate: Arc::new(AtomicU32::new(SCREEN_DEFAULT_BITRATE)),
+            keyframes: Arc::new(AtomicU64::new(0)),
+            reports: Arc::default(),
+        }
+    }
+}
+
+impl ScreenFeedback {
+    fn report(&self, connection: &str, bitrate: f32) {
+        if !bitrate.is_finite() || bitrate <= 0.0 {
+            return;
+        }
+        if let Ok(mut reports) = self.reports.lock() {
+            reports.insert(connection.to_owned(), (bitrate as u32, Instant::now()));
+        }
+        self.refresh();
+    }
+
+    fn remove(&self, connection: &str) {
+        if let Ok(mut reports) = self.reports.lock() {
+            reports.remove(connection);
+        }
+        self.refresh();
+    }
+
+    fn refresh(&self) {
+        if let Ok(mut reports) = self.reports.lock() {
+            reports.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(8));
+            let ceiling = reports
+                .values()
+                .map(|(rate, _)| *rate)
+                .min()
+                .unwrap_or(SCREEN_DEFAULT_BITRATE)
+                .clamp(500_000, SCREEN_MAX_BITRATE);
+            // Degraus evitam reiniciar o encoder para oscilações pequenas.
+            self.bitrate
+                .store(ceiling / 500_000 * 500_000, Ordering::Relaxed);
+        }
+    }
 }
 
 impl GuestHandle {
+    pub fn screen_feedback(&self) -> ScreenFeedback {
+        self.screen_feedback.clone()
+    }
+
+    /// Captura em tempo real: mantém a ordem e não enfileira tasks ilimitadas.
+    pub fn try_send_screen_frame(&self, frame: EncodedVideoFrame) -> bool {
+        self.commands
+            .try_send(Command::SendScreenFrame(frame))
+            .is_ok()
+    }
     /// Seleciona uma área anunciada na sessão, sem alterar o canal de texto.
     pub fn select_voice_area(
         &self,
@@ -1172,7 +1243,9 @@ async fn connect_guest_at_tier(
     let (commands_tx, commands_rx) = mpsc::channel::<Command>(32);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
     let (media_internal_tx, media_internal_rx) = mpsc::channel::<MediaInternal>(64);
+    let screen_feedback = ScreenFeedback::default();
     let state = GuestState {
+        screen_feedback: screen_feedback.clone(),
         ice_servers,
         media_calls: BTreeMap::new(),
         media_attempts: BTreeMap::new(),
@@ -1222,6 +1295,7 @@ async fn connect_guest_at_tier(
                 room: invite.room.clone(),
                 commands: commands_tx,
                 voice_pcm,
+                screen_feedback,
             },
             events: events_rx,
         }),
@@ -1277,7 +1351,7 @@ const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-
 
 /// Bitrate anunciado por REMB ao remetente de tela (15 Mbps, mesmo teto
 /// `SCREEN_MAX_BITRATE` do Lira normal).
-const VIDEO_REMB_BITRATE_BPS: f32 = 15_000_000.0;
+const VIDEO_REMB_BITRATE_BPS: f32 = SCREEN_MAX_BITRATE as f32;
 const VIDEO_PLI_THROTTLE: Duration = Duration::from_millis(1200);
 
 /// API WebRTC de mídia: Opus + H264 > VP9 > VP8 (ordem de registro é a
@@ -1802,6 +1876,7 @@ struct PendingFileChunk {
 
 struct GuestState {
     config: GuestConfig,
+    screen_feedback: ScreenFeedback,
     ice_servers: Vec<IceServer>,
     media_calls: BTreeMap<(String, String), MediaCall>,
     media_attempts: BTreeMap<String, (u32, tokio::time::Instant)>,
@@ -2939,6 +3014,7 @@ impl GuestState {
             .media_calls
             .remove(&(peer_id.to_string(), kind.to_string()))
         {
+            self.screen_feedback.remove(&call.connection_id);
             call.shutdown().await;
             let _ = self
                 .events
@@ -3023,6 +3099,7 @@ impl GuestState {
         pc.add_track(audio_track.clone())
             .await
             .map_err(|error| TransportError(error.to_string()))?;
+        let mut video_feedback_task = None;
         let video_track = if kind == "main" {
             let track = Arc::new(TrackLocalStaticSample::new(
                 RTCRtpCodecCapability {
@@ -3035,9 +3112,29 @@ impl GuestState {
                 format!("video-{connection_id}"),
                 stream_id,
             ));
-            pc.add_track(track.clone())
+            let sender = pc
+                .add_track(track.clone())
                 .await
                 .map_err(|error| TransportError(error.to_string()))?;
+            let feedback = self.screen_feedback.clone();
+            let connection = connection_id.clone();
+            video_feedback_task = Some(tokio::spawn(async move {
+                let mut last_keyframe = None::<Instant>;
+                while let Ok((packets, _)) = sender.read_rtcp().await {
+                    for packet in packets {
+                        if let Some(remb) = packet.as_any().downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
+                            feedback.report(&connection, remb.bitrate);
+                        } else if (packet.as_any().is::<PictureLossIndication>()
+                            || packet.as_any().is::<webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest>())
+                            && last_keyframe.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE)
+                        {
+                            last_keyframe = Some(Instant::now());
+                            feedback.keyframes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                feedback.remove(&connection);
+            }));
             Some(track)
         } else {
             None
@@ -3164,6 +3261,7 @@ impl GuestState {
         }
 
         let mut tasks = Vec::new();
+        tasks.extend(video_feedback_task);
         let voice_pcm = self.config.media.voice_pcm.clone();
         let screen_audio =
             (kind == "main" && voice_pcm.is_some()).then(|| self.screen_audio.subscribe());
@@ -3654,6 +3752,9 @@ impl GuestState {
                             if let Some(call) = self.media_calls.get_mut(&key) {
                                 if call.connection_id == connection_id && !call.connected {
                                     call.connected = true;
+                                    if kind == "main" {
+                                        self.screen_feedback.keyframes.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     self.media_attempts.remove(&peer_id);
                                     let direction = if call.outgoing { "out" } else { "in" };
                                     let should_watch = kind == "main"
@@ -3879,6 +3980,7 @@ impl GuestState {
                     }
                 }
                 _ = heartbeat.tick() => {
+                    self.screen_feedback.refresh();
                     if self.joined {
                         let _ = self.send_dc(&network_message(
                             "HEARTBEAT", &self.peer_id, serde_json::json!({}), now_ms(),
@@ -3920,6 +4022,28 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::lira_compat::parse_invite;
+
+    #[test]
+    fn live_feedback_uses_slowest_viewer_and_recovers_after_disconnect() {
+        let feedback = ScreenFeedback::default();
+        assert_eq!(
+            feedback.bitrate.load(Ordering::Relaxed),
+            SCREEN_DEFAULT_BITRATE
+        );
+        feedback.report("fast", 20_000_000.0);
+        assert_eq!(feedback.bitrate.load(Ordering::Relaxed), SCREEN_MAX_BITRATE);
+        feedback.report("slow", 3_800_000.0);
+        assert_eq!(feedback.bitrate.load(Ordering::Relaxed), 3_500_000);
+        feedback.report("slow", f32::NAN);
+        assert_eq!(feedback.bitrate.load(Ordering::Relaxed), 3_500_000);
+        feedback.remove("slow");
+        assert_eq!(feedback.bitrate.load(Ordering::Relaxed), SCREEN_MAX_BITRATE);
+        feedback.remove("fast");
+        assert_eq!(
+            feedback.bitrate.load(Ordering::Relaxed),
+            SCREEN_DEFAULT_BITRATE
+        );
+    }
 
     /// Host fake em loopback: PeerServer WS local (soketto server) +
     /// PeerConnection webrtc-rs respondendo como o host do Lira
