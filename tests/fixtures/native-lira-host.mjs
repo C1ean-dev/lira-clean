@@ -227,15 +227,15 @@ const chainStep = async (chainKey, info) => {
     const dummyCtx = dummyCanvas.getContext("2d");
     let dummyTick = 0;
     const paintDummy = () => {
-      dummyTick = (dummyTick + 1) & 0xff;
+      dummyTick = (dummyTick + 1) & 0xffff;
       dummyCtx.fillStyle = hostSharing ? "#2d5a9e" : "#0c0e14";
       dummyCtx.fillRect(0, 0, dummyCanvas.width, dummyCanvas.height);
       dummyCtx.fillStyle = hostSharing ? "#f5c542" : "#12151f";
-      dummyCtx.fillRect((dummyTick * 3) % 140, 20, 20, 50);
+      dummyCtx.fillRect((dummyTick * (hostSharing ? 13 : 3)) % (dummyCanvas.width - 20), 20, 20, dummyCanvas.height - 40);
     };
     paintDummy();
-    setInterval(paintDummy, 150);
-    const dummyVideoStream = dummyCanvas.captureStream(10);
+    setInterval(() => { if (hostSharing || dummyTick++ % 9 === 0) paintDummy(); }, 1000 / 60);
+    const dummyVideoStream = dummyCanvas.captureStream(60);
     const dummyVideoTrack = dummyVideoStream.getVideoTracks()[0];
 
     const annexBStartCodeLen = (data, offset) => {
@@ -497,6 +497,8 @@ const chainStep = async (chainKey, info) => {
         const cmd = JSON.parse(evt.data);
         if (cmd.type === "host-live") {
           hostSharing = Boolean(cmd.sharing);
+          dummyCanvas.width = hostSharing ? 1920 : 160;
+          dummyCanvas.height = hostSharing ? 1080 : 90;
           paintDummy();
           conn.send({
             type: "PLAYER_UPDATE",
@@ -606,14 +608,25 @@ const chainStep = async (chainKey, info) => {
           document.body.append(video);
           video.play().catch(mediaError);
           // Headless Chromium can decode frames without a compositor callback.
+          let videoReported = false, rateSample = null, rateReported = false;
           const check = setInterval(async () => {
             for (const stat of (await receiver.getStats()).values()) {
               if (stat.type === "inbound-rtp" && stat.framesDecoded >= 3 && video.videoWidth) {
-                clearInterval(check);
-                post("/event", {
-                  event: "VIDEO", width: video.videoWidth, height: video.videoHeight,
-                  frames: stat.framesDecoded,
-                });
+                if (!videoReported) {
+                  videoReported = true;
+                  post("/event", { event: "VIDEO", width: video.videoWidth, height: video.videoHeight, frames: stat.framesDecoded });
+                }
+                if (!rateReported && video.videoWidth > 1280 && video.videoHeight > 720) {
+                  if (!rateSample) rateSample = { at: stat.timestamp, frames: stat.framesDecoded, bytes: stat.bytesReceived };
+                  else if (stat.timestamp - rateSample.at >= 2000) {
+                    const seconds = (stat.timestamp - rateSample.at) / 1000;
+                    const fps = (stat.framesDecoded - rateSample.frames) / seconds;
+                    const kbps = (stat.bytesReceived - rateSample.bytes) * 8 / seconds / 1000;
+                    rateSample = { at: stat.timestamp, frames: stat.framesDecoded, bytes: stat.bytesReceived };
+                    post("/event", { event: "VIDEO_RATE", width: video.videoWidth, height: video.videoHeight, fps, kbps });
+                    if (fps >= 45) rateReported = true;
+                  }
+                }
               }
             }
           }, 200);
@@ -629,6 +642,13 @@ const chainStep = async (chainKey, info) => {
         if (videoTransceiver && dummyVideoTrack) {
           videoTransceiver.direction = "sendrecv";
           await videoTransceiver.sender.replaceTrack(dummyVideoTrack);
+          const params = videoTransceiver.sender.getParameters();
+          if (params.encodings.length) {
+            params.encodings[0].maxBitrate = 15_000_000;
+            params.encodings[0].maxFramerate = 60;
+            params.degradationPreference = "maintain-resolution";
+            await videoTransceiver.sender.setParameters(params);
+          }
           let sentVideoFrames = 0;
           const { readable, writable } = videoTransceiver.sender.createEncodedStreams();
           readable.pipeThrough(new TransformStream({

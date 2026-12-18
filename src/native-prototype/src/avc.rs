@@ -8,7 +8,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     },
     thread,
@@ -16,12 +16,38 @@ use std::{
 };
 
 use eframe::egui::ColorImage;
+use lira_clean::lira_compat::transport::{SCREEN_FPS, SCREEN_MAX_BITRATE};
 use lira_clean::media::video::AvcPicture;
 
 const MAX_TAG: usize = 1024 * 1024;
+const MAX_COMPAT_TAG: usize = 4 * 1024 * 1024;
 /// FPS do fluxo de tela. O Lira normal aceita até `SCREEN_MAX_FRAMERATE
 /// = 60`; 12 fps deixava a tela travada. 30 é o compromisso de CPU.
 const SHARE_FPS: u32 = 30;
+#[derive(Clone, Copy)]
+struct EncodeProfile {
+    fps: u32,
+    bitrate: u32,
+    compat: bool,
+}
+
+impl EncodeProfile {
+    fn native() -> Self {
+        Self {
+            fps: SHARE_FPS,
+            bitrate: 2_500_000,
+            compat: false,
+        }
+    }
+
+    fn lira(bitrate: u32) -> Self {
+        Self {
+            fps: SCREEN_FPS,
+            bitrate: bitrate.clamp(500_000, SCREEN_MAX_BITRATE),
+            compat: true,
+        }
+    }
+}
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ENCODERS: &[(&str, &[&str])] = &[
@@ -100,17 +126,27 @@ struct SoftwareAvc {
     yuv: openh264::formats::YUVBuffer,
     size: [u16; 2],
     start: Instant,
+    profile: EncodeProfile,
 }
 
 #[cfg(windows)]
 impl SoftwareAvc {
-    fn new(size: [u16; 2]) -> Option<Self> {
-        use openh264::encoder::{BitRate, EncoderConfig, FrameRate, IntraFramePeriod, Profile};
+    fn new(size: [u16; 2], profile: EncodeProfile) -> Option<Self> {
+        use openh264::encoder::{
+            BitRate, EncoderConfig, FrameRate, IntraFramePeriod, Level, Profile, RateControlMode,
+        };
         let config = EncoderConfig::new()
             .profile(Profile::High)
-            .bitrate(BitRate::from_bps(2_500_000))
-            .max_frame_rate(FrameRate::from_hz(SHARE_FPS as f32))
-            .intra_frame_period(IntraFramePeriod::from_num_frames(SHARE_FPS * 2));
+            .bitrate(BitRate::from_bps(profile.bitrate))
+            .max_frame_rate(FrameRate::from_hz(profile.fps as f32))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(profile.fps * 2));
+        let config = if profile.compat {
+            config
+                .level(Level::Level_4_2)
+                .rate_control_mode(RateControlMode::Bitrate)
+        } else {
+            config
+        };
         let encoder = openh264::encoder::Encoder::with_api_config(
             openh264::OpenH264API::from_source(),
             config,
@@ -121,6 +157,7 @@ impl SoftwareAvc {
             yuv: openh264::formats::YUVBuffer::new(size[0].into(), size[1].into()),
             size,
             start: Instant::now(),
+            profile,
         })
     }
 
@@ -136,6 +173,9 @@ impl SoftwareAvc {
         let stream = self.encoder.encode_at(&self.yuv, timestamp).ok()?;
         if stream.frame_type() == FrameType::Skip {
             return None;
+        }
+        if self.profile.compat {
+            return Some(stream.to_vec());
         }
         AvcPicture::wrap_interframe(
             w,
@@ -172,6 +212,7 @@ impl Encoder {
         height: u16,
         index: usize,
         sequence: Option<Arc<AtomicU64>>,
+        profile: EncodeProfile,
         mut output: impl FnMut(Vec<u8>, Instant) + Send + 'static,
     ) -> Option<Self> {
         let svc = index == ENCODERS.len();
@@ -184,7 +225,7 @@ impl Encoder {
             "-video_size",
             &format!("{width}x{height}"),
             "-framerate",
-            &SHARE_FPS.to_string(),
+            &profile.fps.to_string(),
             "-i",
             "pipe:0",
             "-an",
@@ -204,18 +245,33 @@ impl Encoder {
                 "-pix_fmt",
                 "nv12",
                 "-g",
-                if sequence.is_some() { "60" } else { "1" },
+                &(if sequence.is_some() {
+                    profile.fps * 2
+                } else {
+                    1
+                })
+                .to_string(),
                 "-bf",
                 "0",
                 // 2,5 Mbps é o piso que o Lira normal usa em tela
                 // (`SCREEN_DEFAULT_MIN_BITRATE`); 700 kbps em 1280×720
                 // deixava o texto ilegível.
                 "-b:v",
-                "2500k",
+                &profile.bitrate.to_string(),
                 "-maxrate",
-                "3000k",
+                &(if profile.compat {
+                    profile.bitrate
+                } else {
+                    3_000_000
+                })
+                .to_string(),
                 "-bufsize",
-                "1500k",
+                &(if profile.compat {
+                    profile.bitrate / 2
+                } else {
+                    1_500_000
+                })
+                .to_string(),
             ])
             .args(*options)
             .args([
@@ -271,7 +327,14 @@ impl Encoder {
             if svc {
                 let _ = read_ivf(stdout, width, height, sequence.as_deref(), send);
             } else {
-                let _ = read_flv(stdout, width, height, sequence.as_deref(), send);
+                let _ = read_flv(
+                    stdout,
+                    width,
+                    height,
+                    sequence.as_deref(),
+                    profile.compat,
+                    send,
+                );
             }
         });
         Some(Self {
@@ -317,7 +380,7 @@ impl LiveEncoder {
         keyframes: Option<Arc<AtomicU64>>,
         output: impl Fn(Vec<u8>, Instant) + Send + Sync + 'static,
     ) -> Self {
-        Self::start_mode(size, keyframes, false, output)
+        Self::start_mode(size, keyframes, false, None, output)
     }
 
     pub fn start_svc(
@@ -325,13 +388,23 @@ impl LiveEncoder {
         keyframes: Option<Arc<AtomicU64>>,
         output: impl Fn(Vec<u8>, Instant) + Send + Sync + 'static,
     ) -> Self {
-        Self::start_mode(size, keyframes, true, output)
+        Self::start_mode(size, keyframes, true, None, output)
+    }
+
+    pub fn start_compat(
+        size: [u16; 2],
+        keyframes: Option<Arc<AtomicU64>>,
+        bitrate: Arc<AtomicU32>,
+        output: impl Fn(Vec<u8>, Instant) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_mode(size, keyframes, false, Some(bitrate), output)
     }
 
     fn start_mode(
         size: [u16; 2],
         keyframes: Option<Arc<AtomicU64>>,
         svc: bool,
+        compat_bitrate: Option<Arc<AtomicU32>>,
         output: impl Fn(Vec<u8>, Instant) + Send + Sync + 'static,
     ) -> Self {
         let (input, frames) = mpsc::sync_channel::<Captured>(2);
@@ -348,6 +421,12 @@ impl LiveEncoder {
             #[cfg(windows)]
             let mut last_frame = None::<Instant>;
             let mut backend = if svc { ENCODERS.len() } else { 0 };
+            let mut profile = compat_bitrate
+                .as_ref()
+                .map_or_else(EncodeProfile::native, |rate| {
+                    EncodeProfile::lira(rate.load(Relaxed))
+                });
+            let mut last_rate_change = Instant::now();
             while active.load(Relaxed) {
                 let fresh = match frames.recv_timeout(Duration::from_millis(40)) {
                     Ok(frame) => {
@@ -360,6 +439,28 @@ impl LiveEncoder {
                 let Some((rgb, captured)) = &last else {
                     continue;
                 };
+                if let Some(rate) = &compat_bitrate {
+                    let desired = EncodeProfile::lira(rate.load(Relaxed));
+                    // Reduza rápido quando necessário; aumente gradualmente,
+                    // evitando reiniciar por variações pequenas do REMB.
+                    let elapsed = last_rate_change.elapsed();
+                    let down =
+                        desired.bitrate < profile.bitrate && elapsed >= Duration::from_millis(800);
+                    let up = desired.bitrate > profile.bitrate && elapsed >= Duration::from_secs(3);
+                    if down || up {
+                        profile.bitrate = if up {
+                            desired.bitrate.min(profile.bitrate + 2_000_000)
+                        } else {
+                            desired.bitrate
+                        };
+                        encoder = None;
+                        #[cfg(windows)]
+                        {
+                            software = None;
+                        }
+                        last_rate_change = Instant::now();
+                    }
+                }
                 if encoder.as_mut().is_some_and(|encoder| !encoder.healthy()) {
                     encoder = None;
                     backend += 1;
@@ -376,7 +477,8 @@ impl LiveEncoder {
                     let refresh = requested != observed
                         || last_frame.is_some_and(|at| at.elapsed() >= Duration::from_secs(2));
                     if software.is_none() {
-                        software = SoftwareAvc::new(size);
+                        software = SoftwareAvc::new(size, profile);
+                        last_frame = None;
                     }
                     let Some(software) = &mut software else { break };
                     if (fresh || refresh || last_frame.is_none())
@@ -403,6 +505,7 @@ impl LiveEncoder {
                         size[1],
                         backend,
                         sequence.clone(),
+                        profile,
                         move |packet, at| {
                             if enabled.load(Relaxed) {
                                 sink(packet, at);
@@ -457,6 +560,7 @@ fn read_flv(
     width: u16,
     height: u16,
     sequence: Option<&AtomicU64>,
+    compat: bool,
     mut send: impl FnMut(Vec<u8>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut header = [0; 9];
@@ -471,7 +575,7 @@ fn read_flv(
         let mut tag = [0; 11];
         input.read_exact(&mut tag)?;
         let size = u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as usize;
-        if size > MAX_TAG {
+        if size > if compat { MAX_COMPAT_TAG } else { MAX_TAG } {
             return Err(invalid());
         }
         let mut data = vec![0; size];
@@ -495,6 +599,10 @@ fn read_flv(
                     Vec::new()
                 };
                 annex_b.extend_from_slice(&access_unit);
+                if compat {
+                    send(annex_b)?;
+                    continue;
+                }
                 let packet = if let Some(sequence) = sequence {
                     AvcPicture::wrap_interframe(
                         width,
@@ -613,6 +721,7 @@ pub struct Decoder {
     svc: bool,
     input: SyncSender<Vec<u8>>,
     output: Receiver<ColorImage>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl Decoder {
@@ -644,10 +753,20 @@ impl Decoder {
     /// preserva até Full HD (1920×1080) mantendo a proporção. Quando a fonte já
     /// está dentro de 1920×1080, decodifica na resolução nativa sem reescalar.
     pub fn new_annex_b(width: u16, height: u16) -> Option<Self> {
+        Self::new_annex_b_with_repaint(width, height, None)
+    }
+
+    pub fn new_annex_b_with_repaint(
+        width: u16,
+        height: u16,
+        repaint: Option<eframe::egui::Context>,
+    ) -> Option<Self> {
         let [out_width, out_height] = Self::annex_b_output_size(width, height)?;
-        let max_pixels = u32::from(width) * u32::from(height);
+        // O H.264 codifica macroblocos de 16 pixels; 1080p pode utilizar
+        // 1088 linhas antes do crop indicado pelo SPS.
+        let max_pixels = u32::from(width).div_ceil(16) * 16 * u32::from(height).div_ceil(16) * 16;
         Self::start_scaled(
-            width, height, out_width, out_height, false, max_pixels, 2, 8,
+            width, height, out_width, out_height, false, max_pixels, 4, 8, repaint,
         )
     }
 
@@ -665,6 +784,7 @@ impl Decoder {
             u32::from(width).div_ceil(16) * 16 * u32::from(height).div_ceil(16) * 16,
             1,
             2,
+            None,
         )
     }
 
@@ -678,6 +798,7 @@ impl Decoder {
         max_pixels: u32,
         threads: u8,
         input_queue: usize,
+        repaint: Option<eframe::egui::Context>,
     ) -> Option<Self> {
         let max_pixels = max_pixels.to_string();
         let threads_arg = threads.max(1).to_string();
@@ -687,6 +808,10 @@ impl Decoder {
             "low_delay",
             "-threads",
             &threads_arg,
+            // Evite que o decoder acumule vários quadros esperando o
+            // frame threading. Threads de slice ainda podem operar em paralelo.
+            "-thread_type",
+            "slice",
             "-max_pixels",
             &max_pixels,
             "-probesize",
@@ -721,6 +846,8 @@ impl Decoder {
         let mut stdout = process.0.stdout.take()?;
         let (input, units) = mpsc::sync_channel::<Vec<u8>>(input_queue.max(2));
         let (pictures, output) = mpsc::sync_channel(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let overflow = dropped.clone();
         thread::spawn(move || {
             if svc && stdin.write_all(&ivf_header(width, height)).is_err() {
                 return;
@@ -735,7 +862,17 @@ impl Decoder {
             let size = [usize::from(out_width), usize::from(out_height)];
             let mut pixels = vec![0; size[0] * size[1] * 3];
             while stdout.read_exact(&mut pixels).is_ok() {
-                let _ = pictures.try_send(ColorImage::from_rgb(size, &pixels));
+                match pictures.try_send(ColorImage::from_rgb(size, &pixels)) {
+                    Ok(()) => {
+                        if let Some(ctx) = &repaint {
+                            ctx.request_repaint();
+                        }
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        overflow.fetch_add(1, Relaxed);
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                }
             }
         });
         Some(Self {
@@ -744,6 +881,7 @@ impl Decoder {
             svc,
             input,
             output,
+            dropped,
         })
     }
 
@@ -771,7 +909,7 @@ impl Decoder {
     /// Envia uma unidade de acesso Annex-B crua (sem o envelope
     /// `AvcPicture` do transporte próprio).
     pub fn submit_annex_b(&self, annex_b: &[u8]) -> bool {
-        if self.svc || annex_b.is_empty() || annex_b.len() > MAX_TAG {
+        if self.svc || annex_b.is_empty() || annex_b.len() > MAX_COMPAT_TAG {
             return false;
         }
         let mut bytes = Vec::with_capacity(annex_b.len() + 6);
@@ -790,6 +928,10 @@ impl Decoder {
             )),
         }
     }
+
+    pub fn take_dropped(&self) -> u64 {
+        self.dropped.swap(0, Relaxed)
+    }
 }
 
 /// Dimensões de um fluxo H.264 Annex-B, lidas do SPS do primeiro
@@ -798,6 +940,10 @@ impl Decoder {
 pub fn h264_dimensions(annex_b: &[u8]) -> Option<[u16; 2]> {
     let sps = annex_b_nals(annex_b).find(|nal| nal.first().is_some_and(|b| b & 31 == 7))?;
     parse_sps_dimensions(sps)
+}
+
+pub fn h264_keyframe(annex_b: &[u8]) -> bool {
+    annex_b_nals(annex_b).any(|nal| nal.first().is_some_and(|b| b & 31 == 5))
 }
 
 fn annex_b_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -976,7 +1122,7 @@ mod tests {
     #[test]
     fn software_live_produces_decodable_hd_keyframes() {
         use openh264::formats::YUVSource;
-        let mut encoder = SoftwareAvc::new([1280, 720]).unwrap();
+        let mut encoder = SoftwareAvc::new([1280, 720], EncodeProfile::native()).unwrap();
         let mut decoder = openh264::decoder::Decoder::new().unwrap();
         let rgb = [32, 160, 224].repeat(1280 * 720);
         let sequence = AtomicU64::new(0);
@@ -987,6 +1133,47 @@ mod tests {
             assert_eq!(frame.sequence, Some(i));
             let picture = decoder.decode(frame.annex_b).unwrap().unwrap();
             assert_eq!(picture.dimensions(), (1280, 720));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lira_full_hd_profile_produces_raw_decodable_h264() {
+        use openh264::formats::YUVSource;
+        let profile = EncodeProfile::lira(15_000_000);
+        assert_eq!(profile.fps, 60);
+        assert_eq!(profile.bitrate, 15_000_000);
+        let mut encoder = SoftwareAvc::new([1920, 1080], profile).unwrap();
+        let rgb = [32, 160, 224].repeat(1920 * 1080);
+        let sequence = AtomicU64::new(0);
+        let frame = encoder.encode(&rgb, &sequence, true).unwrap();
+        // A saída Lira é Annex-B sem o envelope de 720p do Clean.
+        assert!(AvcPicture::read(&frame).is_none());
+        assert!(h264_keyframe(&frame));
+        assert_eq!(h264_dimensions(&frame), Some([1920, 1080]));
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        let picture = decoder.decode(&frame).unwrap().unwrap();
+        assert_eq!(picture.dimensions(), (1920, 1080));
+        if available() {
+            let decoder = Decoder::new_annex_b(1920, 1080).unwrap();
+            assert!(decoder.submit_annex_b(&frame));
+            // Simule unidades sucessivas da live; o demuxer raw do FFmpeg
+            // pode aguardar a próxima unidade antes de emitir a primeira.
+            for _ in 0..4 {
+                assert!(decoder.submit_annex_b(&frame));
+            }
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                if let Some(image) = decoder.picture().unwrap() {
+                    assert_eq!(image.size, [1920, 1080]);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Full HD não foi decodificado pelo FFmpeg"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -1031,9 +1218,16 @@ mod tests {
         let decoder = Decoder::new(640, 480).expect("FFmpeg decoder");
         for index in 0..ENCODERS.len() {
             let (ready, pictures) = mpsc::sync_channel(3);
-            let Some(mut encoder) = Encoder::start(640, 480, index, None, move |bytes, _| {
-                let _ = ready.try_send(bytes);
-            }) else {
+            let Some(mut encoder) = Encoder::start(
+                640,
+                480,
+                index,
+                None,
+                EncodeProfile::native(),
+                move |bytes, _| {
+                    let _ = ready.try_send(bytes);
+                },
+            ) else {
                 continue;
             };
             encoder.submit(&rgb, Instant::now());

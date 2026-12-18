@@ -7,8 +7,8 @@
 use std::{
     io::Cursor,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64},
     },
     time::Duration,
 };
@@ -27,6 +27,8 @@ pub const VP9_SVC: u8 = 3;
 pub struct VideoOptions {
     pub mode: Arc<AtomicU8>,
     pub keyframes: Option<Arc<AtomicU64>>,
+    pub preview: Arc<Mutex<Option<ColorImage>>>,
+    pub compat_bitrate: Option<Arc<AtomicU32>>,
 }
 
 /// Sessão de captura que nunca inicia fora do Windows; existe só para a

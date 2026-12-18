@@ -1155,6 +1155,10 @@ try {
     Click-Control $mika 'Iniciar compartilhamento'
     Assert-NativeCaptureStarted $mika
     Wait-Absent $mika 'Iniciar compartilhamento'
+    Click-Control $mika 'Ampliar prévia da sua transmissão'
+    $null = Wait-Control $mika 'Sua transmissão'
+    Click-Control $mika 'Fechar prévia'
+    Wait-Absent $mika 'Sua transmissão'
     $null = Wait-Control $nara 'Tela de Mika'
     $null = Wait-Control $nara 'Assistir à live'
     Wait-Absent $nara 'Tela cheia'
@@ -1185,6 +1189,7 @@ try {
     Click-Control $nara 'i'
     $null = Wait-Control $nara 'Estatísticas da transmissão'
     Click-Control $mika 'Parar compartilhamento'
+    Wait-Absent $mika 'Ampliar prévia da sua transmissão'
     Wait-Absent $nara 'Tela de Mika'
     Wait-Absent $nara 'Assistir à live'
     Wait-Absent $nara 'Estatísticas da transmissão'
