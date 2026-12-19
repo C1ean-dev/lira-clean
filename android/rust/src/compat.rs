@@ -1366,6 +1366,7 @@ mod tests {
                 is_host: index == 0,
                 position: Default::default(),
                 is_screen_sharing: index == 1,
+                live_opt_in: false,
             })
             .collect();
         apply_event(&mut state, &mut playback, GuestEvent::Roster(players));
@@ -1486,6 +1487,7 @@ mod tests {
             is_host: true,
             position: Default::default(),
             is_screen_sharing: sharing,
+            live_opt_in: false,
         };
         apply_event(
             &mut state,

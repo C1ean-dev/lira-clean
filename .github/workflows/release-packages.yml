@@ -124,14 +124,15 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Install NSIS
-        run: choco install nsis --no-progress -y
+      - name: Install NSIS and NASM
+        run: choco install nsis nasm --no-progress -y
       - name: Build Windows installer
         shell: pwsh
         env:
           LIRA_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           CARGO_TARGET_DIR: ${{ github.workspace }}\target\native-prototype
         run: |
+          if (Test-Path 'C:\Program Files\NASM\nasm.exe') { $env:PATH = "C:\Program Files\NASM;$env:PATH" }
           cargo build --locked --release --manifest-path src/native-prototype/Cargo.toml --bin lira-native
           node scripts/windows-resources.cjs src/native-prototype/Cargo.toml target/native-prototype
           New-Item -ItemType Directory -Path dist -Force | Out-Null

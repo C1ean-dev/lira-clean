@@ -29,6 +29,7 @@ pub struct VideoOptions {
     pub keyframes: Option<Arc<AtomicU64>>,
     pub preview: Arc<Mutex<Option<ColorImage>>>,
     pub compat_bitrate: Option<Arc<AtomicU32>>,
+    pub compat_watching: Option<Arc<AtomicBool>>,
 }
 
 /// Sessão de captura que nunca inicia fora do Windows; existe só para a

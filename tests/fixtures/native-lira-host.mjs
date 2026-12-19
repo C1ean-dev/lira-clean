@@ -219,7 +219,26 @@ const chainStep = async (chainKey, info) => {
     let sendMediaCounter = 0;
     let muted = true, sharing = false, liveSound = false;
     let hostSharing = false;
+    let guestWatchesHost = false;
+    let hostWatchesGuest = false;
+    let hostVideoSender = null;
+    let decryptedVideoFrames = 0;
     const calls = new Map();
+    const syncHostVideoActive = async () => {
+      if (!hostVideoSender) return;
+      try {
+        const params = hostVideoSender.getParameters();
+        if (params.encodings && params.encodings.length) {
+          params.encodings[0].active = !hostSharing || guestWatchesHost;
+          params.encodings[0].maxBitrate = 15_000_000;
+          params.encodings[0].maxFramerate = 60;
+          params.degradationPreference = "maintain-resolution";
+          await hostVideoSender.setParameters(params);
+        }
+      } catch (err) {
+        post("/event", { event: "HOST_VIDEO_PARAMS_ERR", error: String(err) });
+      }
+    };
     const mediaError = (err) => post("/event", { event: "MEDIA_ERROR", error: String(err) });
     const dummyCanvas = document.createElement("canvas");
     dummyCanvas.width = 160;
@@ -234,7 +253,7 @@ const chainStep = async (chainKey, info) => {
       dummyCtx.fillRect((dummyTick * (hostSharing ? 13 : 3)) % (dummyCanvas.width - 20), 20, 20, dummyCanvas.height - 40);
     };
     paintDummy();
-    setInterval(() => { if (hostSharing || dummyTick++ % 9 === 0) paintDummy(); }, 1000 / 60);
+    setInterval(() => { if (hostSharing || dummyTick++ % 3 === 0) paintDummy(); }, 1000 / 60);
     const dummyVideoStream = dummyCanvas.captureStream(60);
     const dummyVideoTrack = dummyVideoStream.getVideoTracks()[0];
 
@@ -497,9 +516,11 @@ const chainStep = async (chainKey, info) => {
         const cmd = JSON.parse(evt.data);
         if (cmd.type === "host-live") {
           hostSharing = Boolean(cmd.sharing);
+          if (!hostSharing) guestWatchesHost = false;
           dummyCanvas.width = hostSharing ? 1920 : 160;
           dummyCanvas.height = hostSharing ? 1080 : 90;
           paintDummy();
+          syncHostVideoActive();
           conn.send({
             type: "PLAYER_UPDATE",
             senderId: hostPeerId,
@@ -509,10 +530,24 @@ const chainStep = async (chainKey, info) => {
                 id: hostPeerId,
                 isScreenSharing: hostSharing,
                 isCameraOff: !hostSharing,
+                liveOptIn: true,
               },
             },
           });
           post("/event", { event: "HOST_LIVE_STATE", sharing: hostSharing });
+        } else if (cmd.type === "host-watch-guest") {
+          hostWatchesGuest = Boolean(cmd.watch);
+          conn.send({
+            type: "LIVE_VIEW",
+            senderId: hostPeerId,
+            timestamp: Date.now(),
+            payload: {
+              to: conn.peer,
+              watch: hostWatchesGuest,
+              h: hostWatchesGuest ? (cmd.h || 1080) : 0,
+            },
+          });
+          post("/event", { event: "HOST_WATCH_GUEST_SENT", watch: hostWatchesGuest });
         } else if (cmd.type === "host-send-chat") {
           sendHostGroupChat(cmd).catch((err) => post("/event", { event: "HOST_CHAT_ERROR", error: String(err) }));
         }
@@ -574,10 +609,10 @@ const chainStep = async (chainKey, info) => {
               const rms = Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
               if (muted && sharing && !liveSound && rms > 0.03) {
                 liveSound = true;
-                post("/event", { event: "SCREEN_AUDIO", rms });
-              } else if (muted && !sharing && liveSound && rms < 0.01) {
+                post("/event", { event: "SCREEN_AUDIO", rms, watching: hostWatchesGuest });
+              } else if (muted && liveSound && rms < 0.01 && (!sharing || !hostWatchesGuest)) {
                 liveSound = false;
-                post("/event", { event: "SILENCE", rms });
+                post("/event", { event: "SILENCE", rms, watching: hostWatchesGuest });
               }
               if (unmutedAt && rms > 0.03) {
                 post("/event", { event: "VOICE", rms, delayMs: performance.now() - unmutedAt });
@@ -590,6 +625,12 @@ const chainStep = async (chainKey, info) => {
         }
         readable.pipeThrough(new TransformStream({ transform: async (frame, output) => {
           await decryptFrame(frame);
+          if (track.kind === "video") {
+            decryptedVideoFrames++;
+            if (sharing && !hostWatchesGuest) {
+              post("/event", { event: "UNWATCHED_VIDEO_FRAME", count: decryptedVideoFrames });
+            }
+          }
           if (decoder) decoder.decode(new EncodedAudioChunk({
             type: "key", timestamp: Math.round(performance.now() * 1000), data: frame.data,
           }));
@@ -641,14 +682,9 @@ const chainStep = async (chainKey, info) => {
         const videoTransceiver = pc.getTransceivers().find(t => t.receiver.track.kind === "video");
         if (videoTransceiver && dummyVideoTrack) {
           videoTransceiver.direction = "sendrecv";
+          hostVideoSender = videoTransceiver.sender;
           await videoTransceiver.sender.replaceTrack(dummyVideoTrack);
-          const params = videoTransceiver.sender.getParameters();
-          if (params.encodings.length) {
-            params.encodings[0].maxBitrate = 15_000_000;
-            params.encodings[0].maxFramerate = 60;
-            params.degradationPreference = "maintain-resolution";
-            await videoTransceiver.sender.setParameters(params);
-          }
+          await syncHostVideoActive();
           let sentVideoFrames = 0;
           const { readable, writable } = videoTransceiver.sender.createEncodedStreams();
           readable.pipeThrough(new TransformStream({
@@ -733,6 +769,7 @@ const chainStep = async (chainKey, info) => {
             identityKey: identityPub,
             e2eeVersion: 2,
             appVersion: "1.1.218",
+            liveOptIn: true,
           },
         },
       });
@@ -964,6 +1001,22 @@ const chainStep = async (chainKey, info) => {
         } catch (err) {
           post("/event", { event: "E2EE_DIRECT_ERROR", error: String(err) });
         }
+      } else if (msg.type === "PLAYER_JOIN") {
+        const player = msg.payload?.player || {};
+        post("/event", {
+          event: "PLAYER_JOIN",
+          peerId: player.id ?? null,
+          liveOptIn: Boolean(player.liveOptIn),
+        });
+      } else if (msg.type === "LIVE_VIEW") {
+        const to = msg.payload?.to ?? null;
+        const watch = Boolean(msg.payload?.watch);
+        const h = msg.payload?.h ?? null;
+        if (to === hostPeerId) {
+          guestWatchesHost = watch;
+          syncHostVideoActive();
+        }
+        post("/event", { event: "LIVE_VIEW", to, watch, h });
       } else if (msg.type === "PLAYER_UPDATE") {
         const player = msg.payload?.player || {};
         if (player.isMuted !== undefined) {
@@ -1044,6 +1097,12 @@ const server = http.createServer(async (req, res) => {
     for (const client of cmdClients) client.write(payload);
     res.writeHead(204);
     res.end();
+  } else if (url.pathname === "/host-watch-guest" && req.method === "POST") {
+    const body = JSON.parse(await readBody(req));
+    const payload = `data: ${JSON.stringify({ type: "host-watch-guest", watch: Boolean(body.watch), h: body.h ?? 1080 })}\n\n`;
+    for (const client of cmdClients) client.write(payload);
+    res.writeHead(204);
+    res.end();
   } else if (url.pathname === "/host-send-chat" && req.method === "POST") {
     const body = JSON.parse(await readBody(req));
     const payload = `data: ${JSON.stringify({ type: "host-send-chat", ...body })}\n\n`;
@@ -1111,6 +1170,9 @@ const browser = spawn(
     "--headless=new",
     "--mute-audio",
     "--autoplay-policy=no-user-gesture-required",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
     "--no-first-run",
     "--no-default-browser-check",
     `--user-data-dir=${userDataDir}`,

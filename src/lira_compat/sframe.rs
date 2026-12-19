@@ -151,7 +151,13 @@ pub fn compute_unencrypted_prefix_length(
             };
             let nal_type = nal_header & 0x1f;
             if (1..=5).contains(&nal_type) {
-                let prefix_end = nal_header_pos + 1;
+                // Inclui o primeiro byte do cabeçalho da fatia (`first_mb_in_slice`,
+                // `slice_type`, `pps_id`) no prefixo em claro: sem isso, o
+                // `VideoRtpDepacketizerH264` do Chromium lê `first_mb_in_slice`
+                // sobre o primeiro byte aleatório do ciphertext AES-GCM e descarta
+                // ~50% dos P-frames como "não é o primeiro pacote do quadro",
+                // quebrando `frame_num` e travando o vídeo remoto em ~0 FPS.
+                let prefix_end = (nal_header_pos + 2).min(data.len());
                 return if prefix_end <= 255 {
                     prefix_end
                 } else {
@@ -605,8 +611,10 @@ mod tests {
             .unwrap();
         assert!(looks_like_sframe(&enc_h264));
         assert_eq!(&enc_h264[enc_h264.len() - 2..], &[b'S', b'H']);
-        // Prefixo SPS+PPS+IDR_header preservado em claro; sem start code falso no corpo escapado
+        // Prefixo SPS+PPS+IDR_header + 1º byte do cabeçalho da fatia preservado em claro
+        // para `VideoRtpDepacketizerH264` ver `first_mb_in_slice == 0`.
         let prefix_len = usize::from(enc_h264[enc_h264.len() - 3]);
+        assert_eq!(prefix_len, 22);
         assert_eq!(&enc_h264[..prefix_len], &h264[..prefix_len]);
         assert!(
             !enc_h264[prefix_len..enc_h264.len() - 2]
@@ -614,6 +622,16 @@ mod tests {
                 .any(|w| w == [0, 0, 0] || w == [0, 0, 1])
         );
         assert_eq!(bob.decrypt_frame(&enc_h264).unwrap(), h264);
+
+        // P-frame sem AUD preserva `[00 00 00 01 61 e0]` (6 bytes) no prefixo em claro.
+        let p_frame = vec![0, 0, 0, 1, 0x61, 0xe0, 0x00, 0x7e, 0x40, 0x87, 0x80];
+        let enc_p = alice
+            .encrypt_frame(&p_frame, SFrameMediaKind::Video, false)
+            .unwrap();
+        let p_prefix_len = usize::from(enc_p[enc_p.len() - 3]);
+        assert_eq!(p_prefix_len, 6);
+        assert_eq!(&enc_p[..p_prefix_len], &p_frame[..6]);
+        assert_eq!(bob.decrypt_frame(&enc_p).unwrap(), p_frame);
 
         // Normalização de start codes de 3 bytes no prefixo H.264 para 4 bytes
         let three_byte = [

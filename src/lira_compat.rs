@@ -2605,6 +2605,7 @@ pub fn build_player_join_at_muted(
             "status": "available",
             "isCameraOff": true,
             "isMuted": muted,
+            "liveOptIn": true,
             "appVersion": LIRA_APP_VERSION,
             "minCompatibleVersion": LIRA_MIN_COMPATIBLE_VERSION,
             "identityKey": identity.public_key_b64(),
@@ -3583,6 +3584,7 @@ mod tests {
         let player = &join["payload"]["player"];
         assert_eq!(player["appVersion"], LIRA_APP_VERSION);
         assert_eq!(player["e2eeVersion"], LIRA_E2EE_VERSION);
+        assert_eq!(player["liveOptIn"], true);
         assert_eq!(player["identityKey"], ID_A_PUB);
         assert!(player.get("role").is_none());
         assert!(player.get("permissions").is_none());
