@@ -60,6 +60,8 @@ pub struct VideoOptions {
     pub preview: Arc<Mutex<Option<ColorImage>>>,
     /// Presente apenas na integração WebRTC com o Lira (não no protocolo Clean).
     pub compat_bitrate: Option<Arc<AtomicU32>>,
+    /// Indica se algum espectador está assistindo à live compat (evita codificar sem audiência).
+    pub compat_watching: Option<Arc<AtomicBool>>,
 }
 
 pub type Session = CaptureControl<Capture, ErrorBox>;
@@ -110,28 +112,34 @@ fn downscale_rgb(
     height: usize,
     rgb: &mut Vec<u8>,
 ) -> bool {
-    rgb.clear();
-    rgb.reserve(width * height * 3);
+    let needed = width * height * 3;
+    rgb.resize(needed, 0);
     if width == source_width && height == source_height {
         for row in 0..height {
             let offset = row * stride;
-            let Some(row) = source.get(offset..offset + width * 4) else {
+            let Some(src_row) = source.get(offset..offset + width * 4) else {
+                rgb.clear();
                 return false;
             };
-            for pixel in row.chunks_exact(4) {
-                rgb.extend_from_slice(&pixel[..3]);
+            let dst_row = &mut rgb[row * width * 3..(row + 1) * width * 3];
+            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                dst_px[0] = src_px[0];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[2];
             }
         }
         return true;
     }
     for row in 0..height {
         let offset = (row * source_height / height) * stride;
-        for column in 0..width {
+        let dst_row = &mut rgb[row * width * 3..(row + 1) * width * 3];
+        for (column, dst_px) in dst_row.chunks_exact_mut(3).enumerate() {
             let index = offset + (column * source_width / width) * 4;
             let Some(pixel) = source.get(index..index + 3) else {
+                rgb.clear();
                 return false;
             };
-            rgb.extend_from_slice(pixel);
+            dst_px.copy_from_slice(pixel);
         }
     }
     true
@@ -443,7 +451,13 @@ impl GraphicsCaptureApiHandler for Capture {
                     }
                 };
                 self.encoder = Some(if let Some(bitrate) = &options.compat_bitrate {
-                    avc::LiveEncoder::start_compat(size, keyframes, bitrate.clone(), sink)
+                    avc::LiveEncoder::start_compat(
+                        size,
+                        keyframes,
+                        bitrate.clone(),
+                        options.compat_watching.clone(),
+                        sink,
+                    )
                 } else if mode == VP9_SVC {
                     avc::LiveEncoder::start_svc(size, keyframes, sink)
                 } else {

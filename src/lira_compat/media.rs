@@ -22,10 +22,10 @@
 //! elegibilidade, glare, tom Opus, depacketização, estatísticas); o ciclo
 //! de vida das PeerConnections fica em [`super::transport`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -676,8 +676,10 @@ pub fn opus_voice_sdp(sdp: &str) -> String {
 
 /// Reordena os payload types da seção `m=video` por preferência
 /// H264 > VP9 > VP8 (depois os demais, na ordem original), como o
-/// `prioritizeCodecInSdp` do Lira com aceleração de hardware, e anuncia
-/// teto de banda `b=AS:15000` (15 Mbps) compatível com a tela em Full HD.
+/// `prioritizeCodecInSdp` do Lira com aceleração de hardware, anuncia
+/// teto de banda `b=AS:15000` (15 Mbps) e `x-google-start-bitrate=8000`
+/// / `x-google-max-bitrate=15000` para o BWE do Chromium iniciar a live
+/// Full HD direto na taxa real em vez de ficar preso em slow-start de 300 kbps.
 pub fn prioritize_video_codecs_sdp(sdp: &str) -> String {
     let newline = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = sdp.split(newline).map(str::to_string).collect();
@@ -687,9 +689,9 @@ pub fn prioritize_video_codecs_sdp(sdp: &str) -> String {
             .find(|&index| lines[index].starts_with("m="))
             .unwrap_or(lines.len());
         if lines[start].starts_with("m=video ") {
-            let codec_of = |payload: &str| -> String {
+            let codec_of = |lines: &[String], payload: &str| -> String {
                 let prefix = format!("a=rtpmap:{payload} ");
-                lines[start..end]
+                lines
                     .iter()
                     .find_map(|line| line.strip_prefix(&prefix))
                     .and_then(|rest| rest.split('/').next())
@@ -706,10 +708,21 @@ pub fn prioritize_video_codecs_sdp(sdp: &str) -> String {
                 .split_whitespace()
                 .map(str::to_string)
                 .collect();
-            if parts.len() > 4 {
+            let mut video_payloads: Vec<String> = Vec::new();
+            if parts.len() > 3 {
                 let mut payloads: Vec<String> = parts.split_off(3);
                 // sort_by_key é estável: mantém a ordem dentro do mesmo codec.
-                payloads.sort_by_key(|payload| rank(&codec_of(payload)));
+                payloads.sort_by_key(|payload| rank(&codec_of(&lines[start..end], payload)));
+                video_payloads = payloads
+                    .iter()
+                    .filter(|payload| {
+                        matches!(
+                            codec_of(&lines[start..end], payload).as_str(),
+                            "H264" | "VP9" | "VP8"
+                        )
+                    })
+                    .cloned()
+                    .collect();
                 parts.extend(payloads);
                 lines[start] = parts.join(" ");
             }
@@ -724,6 +737,45 @@ pub fn prioritize_video_codecs_sdp(sdp: &str) -> String {
                 };
                 lines.insert(insert_at, "b=AS:15000".to_string());
                 end += 1;
+            }
+            let bitrate_params = [
+                ("x-google-start-bitrate", "8000"),
+                ("x-google-max-bitrate", "15000"),
+            ];
+            for payload in &video_payloads {
+                let prefix = format!("a=fmtp:{payload} ");
+                let existing = (start..end).find(|&idx| lines[idx].starts_with(&prefix));
+                let mut values: Vec<(String, String)> = Vec::new();
+                if let Some(idx) = existing {
+                    for part in lines[idx][prefix.len()..].split(';') {
+                        if let Some((key, value)) = part.trim().split_once('=') {
+                            values.push((key.to_ascii_lowercase(), value.to_string()));
+                        }
+                    }
+                }
+                for (key, value) in bitrate_params {
+                    if !values.iter().any(|(existing_key, _)| existing_key == key) {
+                        values.push((key.to_string(), value.to_string()));
+                    }
+                }
+                let fmtp = format!(
+                    "{prefix}{}",
+                    values
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                );
+                if let Some(idx) = existing {
+                    lines[idx] = fmtp;
+                } else {
+                    let rtpmap = format!("a=rtpmap:{payload} ");
+                    let insert_at = (start..end)
+                        .find(|&idx| lines[idx].starts_with(&rtpmap))
+                        .map_or(end, |idx| idx + 1);
+                    lines.insert(insert_at, fmtp);
+                    end += 1;
+                }
             }
         }
         start = end;
@@ -937,17 +989,179 @@ pub fn pcm_energy(samples: &[i16]) -> (f64, f64) {
 
 // ------------------------------------------------- depacketização vídeo
 
+const MAX_REORDER_PACKETS: usize = 64;
+const MAX_REORDER_SPAN: u64 = 96;
+const MAX_REORDER_AGE: Duration = Duration::from_millis(45);
+
+/// Pacote RTP entregue em ordem pelo [`RtpReorderBuffer`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct OrderedRtpPacket {
+    pub timestamp: u32,
+    pub marker: bool,
+    pub payload: Vec<u8>,
+    pub seq_gap: bool,
+}
+
+struct BufferedRtpPacket {
+    timestamp: u32,
+    marker: bool,
+    payload: Vec<u8>,
+    received_at: Instant,
+}
+
+/// Buffer leve de reordenação RTP (16 bits com wrap-around):
+/// - pacotes em ordem passam imediatamente com latência 0;
+/// - pacotes fora de ordem (UDP ou retransmissão NACK rápida) são
+///   reordenados sem corromper o frame em montagem;
+/// - pacotes atrasados/duplicados anteriores à janela já entregue são
+///   descartados silenciosamente sem zerar `VideoFrameAssembler`;
+/// - perdas definitivas avançam após `MAX_REORDER_AGE`, `MAX_REORDER_PACKETS`
+///   ou acúmulo de 3 timestamps distintos, sinalizando `seq_gap = true`.
+#[derive(Default)]
+pub struct RtpReorderBuffer {
+    next_seq: Option<u64>,
+    buffered: BTreeMap<u64, BufferedRtpPacket>,
+}
+
+impl RtpReorderBuffer {
+    pub fn reset(&mut self) {
+        self.next_seq = None;
+        self.buffered.clear();
+    }
+
+    pub fn push(
+        &mut self,
+        seq: u16,
+        timestamp: u32,
+        marker: bool,
+        payload: Vec<u8>,
+        now: Instant,
+    ) -> Vec<OrderedRtpPacket> {
+        let Some(mut expected) = self.next_seq else {
+            let base = (1_u64 << 32) + u64::from(seq);
+            self.next_seq = Some(base + 1);
+            return vec![OrderedRtpPacket {
+                timestamp,
+                marker,
+                payload,
+                seq_gap: false,
+            }];
+        };
+
+        let delta = seq.wrapping_sub(expected as u16) as i16;
+        if delta < 0 {
+            // Pacote atrasado ou duplicado (ex.: retransmissão NACK antiga):
+            // ignora sem perturbar o frame atual.
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        if delta == 0 {
+            out.push(OrderedRtpPacket {
+                timestamp,
+                marker,
+                payload,
+                seq_gap: false,
+            });
+            expected += 1;
+            while let Some(pkt) = self.buffered.remove(&expected) {
+                out.push(OrderedRtpPacket {
+                    timestamp: pkt.timestamp,
+                    marker: pkt.marker,
+                    payload: pkt.payload,
+                    seq_gap: false,
+                });
+                expected += 1;
+            }
+            self.next_seq = Some(expected);
+            return out;
+        }
+
+        let unwrapped = expected + u64::from(delta as u16);
+        self.buffered.entry(unwrapped).or_insert(BufferedRtpPacket {
+            timestamp,
+            marker,
+            payload,
+            received_at: now,
+        });
+
+        loop {
+            let too_many = self.buffered.len() > MAX_REORDER_PACKETS;
+            let span_too_large = self
+                .buffered
+                .last_key_value()
+                .is_some_and(|(&max_seq, _)| max_seq.saturating_sub(expected) > MAX_REORDER_SPAN);
+            let too_old = self.buffered.first_key_value().is_some_and(|(_, pkt)| {
+                now.saturating_duration_since(pkt.received_at) >= MAX_REORDER_AGE
+            });
+            let too_many_frames = {
+                let mut ts1 = None;
+                let mut ts2 = None;
+                self.buffered.values().any(|pkt| match (ts1, ts2) {
+                    (None, _) => {
+                        ts1 = Some(pkt.timestamp);
+                        false
+                    }
+                    (Some(a), None) if pkt.timestamp != a => {
+                        ts2 = Some(pkt.timestamp);
+                        false
+                    }
+                    (Some(a), Some(b)) if pkt.timestamp != a && pkt.timestamp != b => true,
+                    _ => false,
+                })
+            };
+            if !(too_many || span_too_large || too_old || too_many_frames) {
+                break;
+            }
+            let Some((seq_k, pkt)) = self.buffered.pop_first() else {
+                break;
+            };
+            out.push(OrderedRtpPacket {
+                timestamp: pkt.timestamp,
+                marker: pkt.marker,
+                payload: pkt.payload,
+                seq_gap: seq_k != expected,
+            });
+            expected = seq_k + 1;
+            while let Some(next_pkt) = self.buffered.remove(&expected) {
+                out.push(OrderedRtpPacket {
+                    timestamp: next_pkt.timestamp,
+                    marker: next_pkt.marker,
+                    payload: next_pkt.payload,
+                    seq_gap: false,
+                });
+                expected += 1;
+            }
+        }
+        self.next_seq = Some(expected);
+        out
+    }
+}
+
 /// Monta frames de vídeo a partir de payloads RTP (H264/VP8), contando
 /// frames/keyframes. VP9 só conta (sem reconstruir o bitstream).
 #[derive(Default)]
 pub struct VideoFrameAssembler {
     current: Vec<u8>,
     current_keyframe: bool,
+    current_timestamp: Option<u32>,
+    in_fua: bool,
+    corrupted: bool,
     pub frames: u64,
     pub keyframes: u64,
+    pub dropped_frames: u64,
 }
 
 impl VideoFrameAssembler {
+    /// Descarta qualquer frame parcial em andamento (ex.: ao trocar de live).
+    pub fn reset(&mut self) {
+        self.current.clear();
+        self.current_keyframe = false;
+        self.current_timestamp = None;
+        self.in_fua = false;
+        self.corrupted = false;
+    }
+
     /// Alimenta um payload RTP; devolve o frame completo no marker.
     pub fn push(
         &mut self,
@@ -955,6 +1169,9 @@ impl VideoFrameAssembler {
         payload: &[u8],
         marker: bool,
     ) -> Option<(Vec<u8>, bool)> {
+        if payload.is_empty() {
+            return None;
+        }
         match codec_mime.to_ascii_lowercase().as_str() {
             "video/h264" => self.push_h264(payload),
             "video/vp8" => self.push_vp8(payload),
@@ -963,13 +1180,49 @@ impl VideoFrameAssembler {
         if !marker {
             return None;
         }
-        self.frames += 1;
-        if self.current_keyframe {
-            self.keyframes += 1;
-        }
+        self.current_timestamp = None;
+        self.in_fua = false;
         let frame = std::mem::take(&mut self.current);
         let keyframe = std::mem::replace(&mut self.current_keyframe, false);
-        (!frame.is_empty()).then_some((frame, keyframe))
+        let corrupted = std::mem::replace(&mut self.corrupted, false);
+        if corrupted || frame.is_empty() {
+            if corrupted {
+                self.dropped_frames += 1;
+            }
+            return None;
+        }
+        self.frames += 1;
+        if keyframe {
+            self.keyframes += 1;
+        }
+        Some((frame, keyframe))
+    }
+
+    /// Igual a [`Self::push`], mas acompanha o timestamp RTP e perdas de
+    /// sequência para nunca concatenar dois frames nem entregar fragmentos
+    /// truncados ao SFrame/decoder.
+    pub fn push_rtp(
+        &mut self,
+        codec_mime: &str,
+        timestamp: u32,
+        seq_gap: bool,
+        payload: &[u8],
+        marker: bool,
+    ) -> Option<(Vec<u8>, bool)> {
+        if payload.is_empty() {
+            return None;
+        }
+        if self.current_timestamp.is_some_and(|ts| ts != timestamp) {
+            if !self.current.is_empty() {
+                self.dropped_frames += 1;
+            }
+            self.reset();
+        }
+        self.current_timestamp = Some(timestamp);
+        if seq_gap && !self.current.is_empty() {
+            self.corrupted = true;
+        }
+        self.push(codec_mime, payload, marker)
     }
 
     fn push_h264(&mut self, payload: &[u8]) {
@@ -979,12 +1232,14 @@ impl VideoFrameAssembler {
         match first & 0x1F {
             // STAP-A: NALs com tamanho de 2 bytes.
             24 => {
+                self.in_fua = false;
                 let mut offset = 1;
                 while offset + 2 <= payload.len() {
                     let size =
                         usize::from(u16::from_be_bytes([payload[offset], payload[offset + 1]]));
                     offset += 2;
                     if size == 0 || offset + size > payload.len() {
+                        self.corrupted = true;
                         return;
                     }
                     self.push_nal(&payload[offset..offset + size]);
@@ -994,17 +1249,29 @@ impl VideoFrameAssembler {
             // FU-A: fragmentos de um NAL.
             28 if payload.len() >= 2 => {
                 let header = payload[1];
-                if header & 0x80 != 0 {
+                let start = header & 0x80 != 0;
+                let end = header & 0x40 != 0;
+                if start {
                     let nal_header = (first & 0xE0) | (header & 0x1F);
                     self.current.extend_from_slice(&[0, 0, 0, 1, nal_header]);
                     if header & 0x1F == 5 {
                         self.current_keyframe = true;
                     }
+                    self.in_fua = true;
+                } else if !self.in_fua {
+                    self.corrupted = true;
+                    return;
                 }
                 self.current.extend_from_slice(&payload[2..]);
+                if end {
+                    self.in_fua = false;
+                }
             }
             // NAL único.
-            _ => self.push_nal(payload),
+            _ => {
+                self.in_fua = false;
+                self.push_nal(payload);
+            }
         }
     }
 
@@ -1158,6 +1425,14 @@ mod tests {
         assert!(transformed.contains("a=maxptime:60"));
         // H264 primeiro, depois VP9, VP8; rtx mantém posição relativa.
         assert!(transformed.contains("m=video 9 UDP/TLS/RTP/SAVPF 102 98 96 97 103"));
+        assert!(transformed.contains("b=AS:15000"));
+        assert!(transformed.contains(
+            "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f;x-google-start-bitrate=8000;x-google-max-bitrate=15000"
+        ));
+        assert!(
+            transformed
+                .contains("a=fmtp:96 x-google-start-bitrate=8000;x-google-max-bitrate=15000")
+        );
     }
 
     #[test]
@@ -1488,6 +1763,98 @@ mod tests {
         );
         assert_eq!(assembler.frames, 1);
         assert_eq!(assembler.keyframes, 1);
+    }
+
+    #[test]
+    fn h264_rtp_drops_corrupted_frame_on_loss_and_recovers_on_new_timestamp() {
+        let mut assembler = VideoFrameAssembler::default();
+        // Frame 1 perdeu o marker (timestamp 1000) -> não deve contaminar frame 2 (timestamp 2500).
+        assert!(
+            assembler
+                .push_rtp("video/H264", 1000, false, &[0x7c, 0x85, 0x88], false)
+                .is_none()
+        );
+        let (frame, keyframe) = assembler
+            .push_rtp("video/H264", 2500, false, &[0x65, 0xaa, 0xbb], true)
+            .unwrap();
+        assert!(keyframe);
+        assert_eq!(frame, [0, 0, 0, 1, 0x65, 0xaa, 0xbb]);
+
+        // Frame 3 sofre perda no meio (seq_gap=true) -> descartado no marker.
+        assert!(
+            assembler
+                .push_rtp("video/H264", 4000, false, &[0x7c, 0x81, 0x11], false)
+                .is_none()
+        );
+        assert!(
+            assembler
+                .push_rtp("video/H264", 4000, true, &[0x7c, 0x41, 0x22], true)
+                .is_none()
+        );
+        // FU-A sem bit S (perdeu início) -> descartado no marker.
+        assert!(
+            assembler
+                .push_rtp("video/H264", 5500, true, &[0x7c, 0x41, 0x33], true)
+                .is_none()
+        );
+        assert_eq!(assembler.frames, 1);
+        assert_eq!(assembler.dropped_frames, 3);
+    }
+
+    #[test]
+    fn rtp_reorder_reorders_packets_across_wrap_and_ignores_late_retransmissions() {
+        let mut reorder = RtpReorderBuffer::default();
+        let t0 = Instant::now();
+        // Chegada fora de ordem atravessando wrap de 16 bits: 65534, 0, 65535, 1.
+        let p1 = reorder.push(65534, 1000, false, vec![1], t0);
+        assert_eq!(p1.len(), 1);
+        assert!(!p1[0].seq_gap);
+
+        // 0 chegou antes de 65535 -> fica no buffer aguardando 65535.
+        let p2 = reorder.push(0, 1000, false, vec![3], t0 + Duration::from_millis(1));
+        assert!(p2.is_empty());
+
+        // 65535 chega -> libera 65535 e 0 em ordem perfeita sem seq_gap.
+        let p3 = reorder.push(65535, 1000, false, vec![2], t0 + Duration::from_millis(2));
+        assert_eq!(p3.len(), 2);
+        assert_eq!(p3[0].payload, vec![2]);
+        assert_eq!(p3[1].payload, vec![3]);
+        assert!(!p3[0].seq_gap && !p3[1].seq_gap);
+
+        // Retransmissão atrasada antiga (65520) não corrompe nem muda a sequência esperada.
+        let late = reorder.push(65520, 500, true, vec![99], t0 + Duration::from_millis(3));
+        assert!(late.is_empty());
+
+        let p4 = reorder.push(1, 1000, true, vec![4], t0 + Duration::from_millis(4));
+        assert_eq!(p4.len(), 1);
+        assert_eq!(p4[0].payload, vec![4]);
+        assert!(!p4[0].seq_gap);
+    }
+
+    #[test]
+    fn rtp_reorder_advances_past_permanent_loss_with_seq_gap() {
+        let mut reorder = RtpReorderBuffer::default();
+        let t0 = Instant::now();
+        assert_eq!(reorder.push(10, 1000, true, vec![10], t0).len(), 1);
+        // Pacote 11 perdido; chegam pacotes 12 (ts=2000), 13 (ts=3000), 14 (ts=4000).
+        assert!(
+            reorder
+                .push(12, 2000, true, vec![12], t0 + Duration::from_millis(16))
+                .is_empty()
+        );
+        assert!(
+            reorder
+                .push(13, 3000, true, vec![13], t0 + Duration::from_millis(32))
+                .is_empty()
+        );
+        let flushed = reorder.push(14, 4000, true, vec![14], t0 + Duration::from_millis(48));
+        assert_eq!(flushed.len(), 3);
+        assert!(flushed[0].seq_gap);
+        assert_eq!(flushed[0].payload, vec![12]);
+        assert!(!flushed[1].seq_gap);
+        assert_eq!(flushed[1].payload, vec![13]);
+        assert!(!flushed[2].seq_gap);
+        assert_eq!(flushed[2].payload, vec![14]);
     }
 
     #[test]

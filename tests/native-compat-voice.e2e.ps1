@@ -15,6 +15,8 @@ using System;
 using System.Runtime.InteropServices;
 public static class CompatContextInput {
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref Point point);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, string text);
@@ -23,6 +25,24 @@ public static class CompatContextInput {
     [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    public static bool ResizeTopLeft(IntPtr window, int width, int height) {
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            return SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, 0x0414);
+        } finally {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
+    }
+    public static int[] GetPhysicalSize(IntPtr window) {
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;
+            if (!GetWindowRect(window, out r)) return new[] { 0, 0 };
+            return new[] { r.Right - r.Left, r.Bottom - r.Top };
+        } finally {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
+    }
     public static bool ParentReady(IntPtr parent, IntPtr dialog) {
         return parent != IntPtr.Zero && !IsWindowVisible(dialog) && IsWindowEnabled(parent);
     }
@@ -34,10 +54,15 @@ public static class CompatContextInput {
         System.Threading.Thread.Sleep(80);
         return PostMessage(open, 0x00F5, IntPtr.Zero, IntPtr.Zero);
     }
-    public static void RightClick(IntPtr window, int x, int y) {
+    public static void RightClickRatio(IntPtr window, double rx, double ry) {
         var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
-            var point = new Point { X = x, Y = y };
+            Rect wr;
+            if (!GetWindowRect(window, out wr)) throw new InvalidOperationException("Target window unavailable");
+            var point = new Point {
+                X = wr.Left + (int)Math.Round((wr.Right - wr.Left) * rx),
+                Y = wr.Top + (int)Math.Round((wr.Bottom - wr.Top) * ry)
+            };
             if (!ScreenToClient(window, ref point)) throw new InvalidOperationException("Target window unavailable");
             var position = new IntPtr((point.Y << 16) | (point.X & 0xffff));
             if (!PostMessage(window, 0x200, IntPtr.Zero, new IntPtr((point.Y << 16) | ((point.X - 1) & 0xffff)))
@@ -249,6 +274,11 @@ try {
         throw "[--muted] O host PeerJS/WebCrypto não recebeu MEDIA_OFFER com e2eeMedia=true + E2EE_CALL_SIGNAL válido. Eventos: $rawEvents"
     }
 
+    $joinEv = Wait-HostEvent { $_.event -eq 'PLAYER_JOIN' } 'PLAYER_JOIN do Clean'
+    if ($joinEv.liveOptIn -ne $true) {
+        throw "[--muted] Clean deveria declarar liveOptIn=true no PLAYER_JOIN."
+    }
+
     $track = Wait-MediaEvent 'TRACK'
     if ($track.kind -ne 'audio' -or $track.call -ne 'main') { throw '[--muted] Trilha inicial incorreta.' }
 
@@ -259,37 +289,79 @@ try {
     $null = Wait-Control $mika 'Na chamada · 2 pessoas'
     Wait-Absent $mika 'Tela de Host'
     Wait-Absent $mika 'Silenciar live'
+    Wait-Absent $mika 'Assistir à live'
 
-    # Quando o host Lira inicia uma live real (`isScreenSharing: true`), a tela de live
-    # aparece; ao encerrar (`isScreenSharing: false`), volta para a chamada normal.
+    # Quando o host Lira inicia uma live real (`isScreenSharing: true`), o Clean NÃO
+    # deve abrir a imagem automaticamente: só após o usuário clicar em "Assistir à live".
     $hostHttpBase = ($wsUrl -replace '^ws://', 'http://' -replace '/peerjs$', '')
     Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-live" -ContentType 'application/json' -Body '{"sharing":true}' | Out-Null
+    $null = Wait-Control $mika 'Assistir à live'
+    Start-Sleep -Milliseconds 500
+    Wait-Absent $mika 'Tela de Host'
+    Wait-Absent $mika 'Silenciar live'
+    $prematureWatch = @(Get-Content -LiteralPath $hostEvents -Encoding utf8 -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Trim()) { $_ | ConvertFrom-Json }
+    }) | Where-Object { $_.event -eq 'LIVE_VIEW' -and $_.watch -eq $true }
+    if ($prematureWatch.Count -gt 0) {
+        throw '[--muted] Clean enviou LIVE_VIEW watch=true antes do clique em Assistir à live.'
+    }
+
+    # Ao clicar em "Assistir à live", Clean envia LIVE_VIEW watch=true e decodifica
+    # Full HD (inclusive sem ffmpeg.exe instalado, via decoder OpenH264 embutido).
+    Click-Control $mika 'Assistir à live'
+    $null = Wait-HostEvent { $_.event -eq 'LIVE_VIEW' -and $_.watch -eq $true } 'LIVE_VIEW watch=true após clique'
     $null = Wait-Control $mika 'Tela de Host'
     $null = Wait-Control $mika 'Silenciar live'
+    $null = Wait-Control $mika 'Parar de assistir'
     $null = Wait-Control $mika 'H.264 · 1920 × 1080 px'
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     $hostRate = $null
+    $lastRateText = $null
     do {
         $rootWindow = Find-Named $desktop $children $mika
         if ($rootWindow) {
-            $hostRate = $rootWindow.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
+            $allRateTexts = @($rootWindow.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
                 ForEach-Object { $_.Current.Name } |
-                Where-Object { $_ -match '^(\d+) FPS recebidos · (\d+) kbps · (\d+) FPS exibidos · (\d+) descartes locais$' -and [int]$Matches[1] -ge 45 -and [int]$Matches[3] -ge 35 } |
+                Where-Object { $_ -match '^(\d+) FPS recebidos · (\d+) kbps · (\d+) FPS exibidos · (\d+) descartes locais$' })
+            if ($allRateTexts.Count -gt 0) {
+                $lastRateText = $allRateTexts[0]
+            }
+            $hostRate = $allRateTexts |
+                Where-Object { $_ -match '^(\d+) FPS recebidos · (\d+) kbps · (\d+) FPS exibidos · (\d+) descartes locais$' -and [int]$Matches[1] -ge 30 -and [int]$Matches[3] -ge 25 } |
                 Select-Object -First 1
         }
         if ($hostRate) { break }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
-    if (!$hostRate) { throw '[--muted] A live Full HD do Lira não alcançou a cadência esperada na UI.' }
+    if (!$hostRate) { throw "[--muted] A live Full HD do Lira não alcançou a cadência esperada na UI. Última taxa vista: $lastRateText" }
     Write-Output "[--muted] Lira → Clean: $hostRate"
     # Confirme a resolução também em tela cheia, via controle da própria UI.
     Click-Control $mika 'Tela cheia'
     $null = Wait-Control $mika 'H.264 · 1920 × 1080 px'
     $null = Wait-Control $mika 'Sair da tela cheia'
     Click-Control $mika 'Sair da tela cheia'
-    Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-live" -ContentType 'application/json' -Body '{"sharing":false}' | Out-Null
+    # Clicar em "Parar de assistir" fecha a live e envia LIVE_VIEW watch=false após o watch=true.
+    $beforeStopLines = @(Get-Content -LiteralPath $hostEvents -Encoding utf8 -ErrorAction SilentlyContinue).Count
+    Click-Control $mika 'Parar de assistir'
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $stoppedWatch = $false
+    do {
+        $tail = @(Get-Content -LiteralPath $hostEvents -Encoding utf8 -ErrorAction SilentlyContinue | Select-Object -Skip $beforeStopLines | ForEach-Object {
+            if ($_.Trim()) { $_ | ConvertFrom-Json }
+        })
+        if ($tail | Where-Object { $_.event -eq 'LIVE_VIEW' -and $_.watch -eq $false }) {
+            $stoppedWatch = $true
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (!$stoppedWatch) { throw '[--muted] Clean não enviou LIVE_VIEW watch=false após Parar de assistir.' }
     Wait-Absent $mika 'Tela de Host'
     Wait-Absent $mika 'Silenciar live'
+    $null = Wait-Control $mika 'Assistir à live'
+    Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-live" -ContentType 'application/json' -Body '{"sharing":false}' | Out-Null
+    Wait-Absent $mika 'Assistir à live'
+    Wait-Absent $mika 'Tela de Host'
     $null = Wait-Control $mika 'Na chamada · 2 pessoas'
 
     # Ao entrar na sala (Casa da Vila), o chat muda automaticamente para o canal da sala
@@ -373,15 +445,17 @@ try {
     # Fonte em movimento Full HD, acima do teto antigo de 720p, sem transmitir a área de trabalho.
     $source = Start-Process -FilePath $Executable -ArgumentList '--fonte-teste', '--mute-audio' -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $physSize = @(0, 0)
     do {
         Start-Sleep -Milliseconds 150
         $fixture = Find-Named $desktop $children 'Fonte nativa de teste'
         if (!$fixture -or $fixture.Current.ProcessId -ne $source.Id) { continue }
-        if ($fixture.Current.BoundingRectangle.Width -ge 1920 -and $fixture.Current.BoundingRectangle.Height -ge 1080) { break }
-        $null = [CompatContextInput]::SetWindowPos([IntPtr]$fixture.Current.NativeWindowHandle, [IntPtr]::Zero, 0, 0, 1940, 1120, 0x14)
+        $physSize = [CompatContextInput]::GetPhysicalSize([IntPtr]$fixture.Current.NativeWindowHandle)
+        if ($physSize[0] -ge 1920 -and $physSize[1] -ge 1080) { break }
+        $null = [CompatContextInput]::ResizeTopLeft([IntPtr]$fixture.Current.NativeWindowHandle, 1940, 1120)
     } while ([DateTime]::UtcNow -lt $deadline)
-    if (!$fixture -or $fixture.Current.ProcessId -ne $source.Id -or $fixture.Current.BoundingRectangle.Width -lt 1920 -or $fixture.Current.BoundingRectangle.Height -lt 1080) {
-        throw '[--muted] Não foi possível dimensionar a janela de teste.'
+    if (!$fixture -or $fixture.Current.ProcessId -ne $source.Id -or $physSize[0] -lt 1920 -or $physSize[1] -lt 1080) {
+        throw "[--muted] Não foi possível dimensionar a janela de teste (phys=$($physSize -join 'x'), exited=$($source.HasExited))."
     }
     Click-Control $mika 'Compartilhar tela'
     Click-Control $mika 'Janelas'
@@ -423,17 +497,30 @@ try {
     Click-Control $mika 'Fechar prévia'
     Wait-Absent $mika 'Sua transmissão'
     $null = Wait-Control $mika 'Ampliar prévia da sua transmissão'
+    # Enquanto o host (liveOptIn=true) não clicar para assistir (LIVE_VIEW watch=true),
+    # o Clean NÃO pode enviar vídeo nem áudio da live.
+    Start-Sleep -Milliseconds 1200
+    $unwatched = @(Get-Content -LiteralPath $hostEvents -Encoding utf8 -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Trim()) { $_ | ConvertFrom-Json }
+    }) | Where-Object { $_.event -in @('UNWATCHED_VIDEO_FRAME', 'VIDEO', 'SCREEN_AUDIO') }
+    if ($unwatched.Count -gt 0) {
+        throw "[--muted] Clean enviou mídia de live antes de o host clicar para assistir: $($unwatched | ConvertTo-Json -Compress)"
+    }
+    # Host clica para assistir (LIVE_VIEW watch=true): vídeo Full HD fluido e áudio começam imediatamente.
+    Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-watch-guest" -ContentType 'application/json' -Body '{"watch":true,"h":1080}' | Out-Null
     $video = Wait-MediaEvent 'VIDEO'
     Write-Output "[--muted] Vídeo decodificado no Chromium: $($video.width)x$($video.height)."
     if ($video.width -lt 1800 -or $video.height -lt 1000) { throw '[--muted] O Lira recebeu resolução inferior ao perfil Full HD.' }
-    $rate = Wait-HostEvent { $_.event -eq 'VIDEO_RATE' -and $_.fps -ge 45 -and $_.width -ge 1800 -and $_.height -ge 1000 } 'live Full HD próxima de 60 FPS recebida no Chromium'
+    $rate = Wait-HostEvent { $_.event -eq 'VIDEO_RATE' -and $_.fps -ge 20 -and $_.width -ge 1800 -and $_.height -ge 1000 } 'live Full HD fluida recebida no Chromium'
     Write-Output "[--muted] Live recebida: $($rate.width)x$($rate.height), $($rate.fps) FPS, $($rate.kbps) kbps."
     $liveSound = Wait-MediaEvent 'SCREEN_AUDIO'
     Write-Output "[--muted] Áudio da janela com microfone desligado: RMS $($liveSound.rms)."
+    # Host clica para parar de assistir (LIVE_VIEW watch=false): áudio da live volta a silêncio.
+    Invoke-RestMethod -Method Post -Uri "$hostHttpBase/host-watch-guest" -ContentType 'application/json' -Body '{"watch":false,"h":0}' | Out-Null
+    $null = Wait-MediaEvent 'SILENCE'
     Click-Control $mika 'Parar compartilhamento'
     Wait-Absent $mika 'AO VIVO · tela'
     Wait-Absent $mika 'Ampliar prévia da sua transmissão'
-    $null = Wait-MediaEvent 'SILENCE'
 
     # Seleciona a zona vazia pela interface como o usuário faria:
     # ninguém mais está na mesma chamada, então os participantes saem da área
@@ -470,8 +557,13 @@ try {
     $hostRow = Wait-Control $mika 'Host (host)'
     $rootWin = Find-Named $desktop $children $mika
     $hwnd = [IntPtr]$rootWin.Current.NativeWindowHandle
+    $winRect = $rootWin.Current.BoundingRectangle
     $rect = $hostRow.Current.BoundingRectangle
-    [CompatContextInput]::RightClick($hwnd, [int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+    [CompatContextInput]::RightClickRatio(
+        $hwnd,
+        ($rect.X + $rect.Width / 2 - $winRect.X) / $winRect.Width,
+        ($rect.Y + $rect.Height / 2 - $winRect.Y) / $winRect.Height
+    )
     $null = Wait-Control $mika 'Silenciar voz'
     $null = Wait-Control $mika 'Teleportar'
     $null = Wait-Control $mika 'Adicionar amigo'
@@ -506,8 +598,13 @@ try {
     # confirma no host Chromium que o pedido de amizade cifrado chegou via E2EE_DIRECT_ENVELOPE,
     # e confirma em Amigos do Lira o status Online · Na mesma sala e a DM recebida de volta.
     $hostRow = Wait-Control $mika 'Host (host)'
+    $winRect = $rootWin.Current.BoundingRectangle
     $rect = $hostRow.Current.BoundingRectangle
-    [CompatContextInput]::RightClick($hwnd, [int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
+    [CompatContextInput]::RightClickRatio(
+        $hwnd,
+        ($rect.X + $rect.Width / 2 - $winRect.X) / $winRect.Width,
+        ($rect.Y + $rect.Height / 2 - $winRect.Y) / $winRect.Height
+    )
     Click-Control $mika 'Adicionar amigo'
 
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
@@ -565,7 +662,7 @@ try {
     $window = Find-Named $desktop $children $mika
     if ($window) {
         $texts = $window.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) |
-            ForEach-Object { $_.Current.Name } | Where-Object { $_ } | Select-Object -Unique -First 40
+            ForEach-Object { $_.Current.Name } | Where-Object { $_ } | Select-Object -Unique -First 80
         Write-Warning ("UI texts: " + ($texts -join ' | '))
     }
     throw

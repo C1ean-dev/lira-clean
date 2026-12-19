@@ -46,7 +46,7 @@ const MAX_CHANNELS: usize = 64;
 const MAX_MEDIA_PEERS: usize = 64;
 /// Frames de vídeo aguardando decodificação na UI (tempo real: o excesso
 /// descarta os mais antigos, mantendo o último keyframe quando possível).
-const MAX_PENDING_FRAMES: usize = 24;
+const MAX_PENDING_FRAMES: usize = 64;
 /// Teto do buffer de jitter de áudio por trilha: 240 ms a 48 kHz.
 const MAX_PLAYBACK_SAMPLES_PER_PEER: usize = 11_520;
 /// Pré-buffer inicial antes de iniciar reprodução (60 ms a 48 kHz).
@@ -253,13 +253,16 @@ pub struct State {
     pub media_peers: Vec<(String, String, bool)>,
     /// Nível de voz recebido por par (RMS + instante da última amostra).
     pub voice_levels: BTreeMap<String, (f64, Instant)>,
-    /// Quem está compartilhando tela segundo a mídia recebida.
+    /// Quem está compartilhando tela e sendo assistido explicitamente pelo usuário.
     pub screen_peer: Option<String>,
+    /// Live selecionada pelo usuário via botão "Assistir à live" (opt-in).
+    pub watched_screen_peer: Option<String>,
     pub screen_codec: Option<String>,
     /// Taxas medidas entre amostras de estatísticas da trilha RTP ativa.
     pub screen_rate: Option<(u32, u32)>, // FPS, kbps
     screen_rate_sample: Option<(Instant, u64, u64)>,
     pub screen_dropped: u64,
+    pub screen_needs_keyframe: bool,
     pub pending_frames: VecDeque<PendingFrame>,
     pub pending_dms: VecDeque<IncomingDirectMessage>,
     pub pending_receipts: VecDeque<IncomingDirectReceipt>,
@@ -416,6 +419,7 @@ struct Playback {
     peer_volumes: BTreeMap<String, f32>,
     live_volume: f32,
     screen_peer: Option<String>,
+    sharing_peers: BTreeSet<String>,
 }
 
 impl Default for Playback {
@@ -425,6 +429,7 @@ impl Default for Playback {
             peer_volumes: BTreeMap::new(),
             live_volume: 1.0,
             screen_peer: None,
+            sharing_peers: BTreeSet::new(),
         }
     }
 }
@@ -458,6 +463,10 @@ impl Playback {
         self.screen_peer = peer_id;
     }
 
+    fn set_sharing_peers(&mut self, peers: BTreeSet<String>) {
+        self.sharing_peers = peers;
+    }
+
     fn push(&mut self, stream_key: &str, samples: &[i16]) {
         if stream_key.is_empty() || stream_key.len() > 512 || samples.is_empty() {
             return;
@@ -480,12 +489,17 @@ impl Playback {
         let peer_volumes = self.peer_volumes.clone();
         let live_volume = self.live_volume;
         let screen_peer = self.screen_peer.clone();
+        let sharing_peers = self.sharing_peers.clone();
         for (stream_key, stream) in &mut self.peers {
             let gain = if let Some(base) = stream_key.strip_suffix("::live-voice") {
                 peer_volumes.get(base).copied().unwrap_or(1.0)
-            } else if screen_peer.as_deref() == Some(stream_key.as_str())
-                || live_voice_bases.contains(stream_key)
-            {
+            } else if screen_peer.as_deref() == Some(stream_key.as_str()) {
+                live_volume
+            } else if sharing_peers.contains(stream_key) {
+                // Live ativa ainda não assistida: mantém o som da live mudo
+                // sem afetar a voz do apresentador em `::live-voice`.
+                0.0
+            } else if live_voice_bases.contains(stream_key) {
                 live_volume
             } else {
                 peer_volumes.get(stream_key).copied().unwrap_or(1.0)
@@ -519,6 +533,7 @@ impl Playback {
     fn clear(&mut self) {
         self.peers.clear();
         self.screen_peer = None;
+        self.sharing_peers.clear();
     }
 }
 
@@ -529,37 +544,36 @@ fn is_peer_sharing(state: &State, peer_id: &str) -> bool {
         .any(|player| player.id == peer_id && player.is_screen_sharing)
 }
 
-fn has_main_media(state: &State, peer_id: &str) -> bool {
-    state
-        .media_peers
-        .iter()
-        .any(|(id, kind, _)| id == peer_id && kind == "main")
-}
-
 fn clear_screen(state: &mut State) {
     state.screen_peer = None;
     state.screen_codec = None;
     state.screen_rate = None;
     state.screen_rate_sample = None;
     state.screen_dropped = 0;
+    state.screen_needs_keyframe = false;
     state.pending_frames.clear();
 }
 
 fn sync_screen_peer(state: &mut State, playback: &mut Playback) {
-    let keep_current = state
-        .screen_peer
+    let sharing_peers: BTreeSet<String> = state
+        .roster
+        .iter()
+        .filter(|player| player.is_screen_sharing)
+        .map(|player| player.id.clone())
+        .collect();
+    playback.set_sharing_peers(sharing_peers);
+
+    let keep_watched = state
+        .watched_screen_peer
         .as_deref()
         .is_some_and(|peer_id| is_peer_sharing(state, peer_id));
-    if !keep_current {
+    if !keep_watched {
+        state.watched_screen_peer = None;
+    }
+    let next_screen = state.watched_screen_peer.clone();
+    if state.screen_peer != next_screen {
         clear_screen(state);
-        if let Some(peer_id) = state
-            .roster
-            .iter()
-            .find(|player| player.is_screen_sharing && has_main_media(state, &player.id))
-            .map(|player| player.id.clone())
-        {
-            state.screen_peer = Some(peer_id);
-        }
+        state.screen_peer = next_screen;
     }
     playback.set_screen_peer(state.screen_peer.clone());
 }
@@ -726,32 +740,40 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
             data,
         } => {
             let capped_peer = capped(&peer_id, 512);
-            // O Lira normal mantém uma faixa de vídeo dummy na chamada `main`
-            // mesmo sem live ativa; só exibe/decodifica quando o par declarou
-            // `isScreenSharing: true` no roster.
-            if !is_peer_sharing(state, &capped_peer) {
+            // Só aceita frames da live que o usuário clicou para assistir
+            // (e enquanto o par ainda declara `isScreenSharing: true`).
+            if state.watched_screen_peer.as_deref() != Some(capped_peer.as_str())
+                || !is_peer_sharing(state, &capped_peer)
+            {
                 return;
             }
-            match state.screen_peer.as_deref() {
-                None => {
-                    state.screen_peer = Some(capped_peer.clone());
-                    playback.set_screen_peer(Some(capped_peer));
-                }
-                Some(current) if current != capped_peer.as_str() => {
-                    return;
-                }
-                Some(_) => {}
+            if state.screen_peer.as_deref() != Some(capped_peer.as_str()) {
+                state.screen_peer = Some(capped_peer.clone());
+                playback.set_screen_peer(Some(capped_peer));
             }
             state.screen_codec = Some(capped(&codec, 64));
+            if state.screen_needs_keyframe {
+                if !keyframe {
+                    return;
+                }
+                state.screen_needs_keyframe = false;
+            }
             if state.pending_frames.len() >= MAX_PENDING_FRAMES {
                 // Tempo real: descarta até o próximo keyframe (ou tudo,
-                // se não houver) em vez de acumular atraso.
+                // se não houver) em vez de acumular atraso nem entregar
+                // P-frames órfãos sem pedir IDR ao remetente.
+                let mut kept_keyframe = false;
                 while let Some(front) = state.pending_frames.front() {
                     if front.keyframe && state.pending_frames.len() <= MAX_PENDING_FRAMES / 2 {
+                        kept_keyframe = true;
                         break;
                     }
                     state.pending_frames.pop_front();
                     state.screen_dropped += 1;
+                }
+                if !kept_keyframe && !keyframe {
+                    state.screen_needs_keyframe = true;
+                    return;
                 }
             }
             state.pending_frames.push_back(PendingFrame {
@@ -773,8 +795,13 @@ fn apply_event(state: &mut State, playback: &mut Playback, event: GuestEvent) {
             state
                 .media_peers
                 .retain(|peer| !(peer.0 == peer_id && peer.1 == kind));
-            if kind == "main" && state.screen_peer.as_deref() == Some(peer_id.as_str()) {
-                clear_screen(state);
+            if kind == "main" {
+                if state.watched_screen_peer.as_deref() == Some(peer_id.as_str()) {
+                    state.watched_screen_peer = None;
+                }
+                if state.screen_peer.as_deref() == Some(peer_id.as_str()) {
+                    clear_screen(state);
+                }
             }
             if !state.media_peers.iter().any(|peer| peer.0 == peer_id) {
                 state.voice_levels.remove(&peer_id);
@@ -851,6 +878,7 @@ pub struct Session {
     state: Arc<Mutex<State>>,
     playback: Arc<Mutex<Playback>>,
     handle: Arc<Mutex<Option<GuestHandle>>>,
+    repaint: Arc<Mutex<Option<eframe::egui::Context>>>,
     voice: VoicePcmSource,
     generation: Arc<AtomicU64>,
     overrides: Overrides,
@@ -863,9 +891,17 @@ impl Session {
             state: Arc::new(Mutex::new(State::default())),
             playback: Arc::new(Mutex::new(Playback::default())),
             handle: Arc::new(Mutex::new(None)),
+            repaint: Arc::new(Mutex::new(None)),
             voice: VoicePcmSource::new(),
             generation: Arc::new(AtomicU64::new(0)),
             overrides,
+        }
+    }
+
+    pub fn set_repaint_context(&self, ctx: eframe::egui::Context) {
+        let mut guard = lock(&self.repaint);
+        if guard.is_none() {
+            *guard = Some(ctx);
         }
     }
 
@@ -956,6 +992,7 @@ impl Session {
         let state = Arc::clone(&self.state);
         let playback = Arc::clone(&self.playback);
         let handle_slot = Arc::clone(&self.handle);
+        let repaint = Arc::clone(&self.repaint);
         let voice = self.voice.clone();
         let generation_counter = Arc::clone(&self.generation);
         runtime.spawn(async move {
@@ -1011,7 +1048,30 @@ impl Session {
                             continue;
                         }
                         let closed = matches!(event, GuestEvent::Closed(_));
-                        apply_event(&mut lock(&state), &mut lock(&playback), event);
+                        let video_peer = match &event {
+                            GuestEvent::MediaVideoFrame { peer_id, .. } => Some(peer_id.clone()),
+                            _ => None,
+                        };
+                        let (needs_pli, wake_ui) = {
+                            let mut guard = lock(&state);
+                            let was_waiting = guard.screen_needs_keyframe;
+                            let was_empty = guard.pending_frames.is_empty();
+                            apply_event(&mut guard, &mut lock(&playback), event);
+                            (
+                                !was_waiting && guard.screen_needs_keyframe,
+                                was_empty && !guard.pending_frames.is_empty(),
+                            )
+                        };
+                        if let Some(peer_id) = video_peer {
+                            if needs_pli {
+                                let _ = handle.request_video_keyframe(peer_id);
+                            }
+                            if (wake_ui || needs_pli)
+                                && let Some(ctx) = lock(&repaint).as_ref()
+                            {
+                                ctx.request_repaint();
+                            }
+                        }
                         if closed {
                             break;
                         }
@@ -1276,6 +1336,7 @@ impl Session {
     }
 
     pub fn select_voice_area(&self, area: &VoiceArea) {
+        self.set_watch_screen(None);
         if let Some(handle) = lock(&self.handle).clone()
             && let Err(error) =
                 handle.select_voice_area(area.zone_id.clone(), area.house_id.clone())
@@ -1285,10 +1346,37 @@ impl Session {
     }
 
     pub fn teleport_to_peer(&self, peer_id: &str) {
+        self.set_watch_screen(None);
         if let Some(handle) = lock(&self.handle).clone()
             && let Err(error) = handle.teleport_to_peer(peer_id.to_string())
         {
             lock(&self.state).error = Some(error.to_string());
+        }
+    }
+
+    /// Inicia (`Some(peer_id)`) ou encerra (`None`) a visualização explícita da live
+    /// de um participante na sala, notificando o remetente via `LIVE_VIEW`.
+    pub fn set_watch_screen(&self, peer_id: Option<String>) {
+        let target = peer_id
+            .map(|id| capped(&id, 512))
+            .filter(|id| !id.is_empty());
+        {
+            let mut state = lock(&self.state);
+            let mut playback = lock(&self.playback);
+            state.watched_screen_peer = target.clone();
+            sync_screen_peer(&mut state, &mut playback);
+        }
+        if let Some(handle) = lock(&self.handle).clone()
+            && let Err(error) = handle.set_watch_screen(target)
+        {
+            lock(&self.state).error = Some(error.to_string());
+        }
+    }
+
+    /// Solicita um novo keyframe (RTCP PLI) para a live remota de `peer_id`.
+    pub fn request_video_keyframe(&self, peer_id: &str) {
+        if let Some(handle) = lock(&self.handle).clone() {
+            let _ = handle.request_video_keyframe(peer_id.to_string());
         }
     }
 
@@ -1494,6 +1582,7 @@ mod tests {
     fn pending_frames_drop_oldest_and_keep_keyframe() {
         let mut state = State {
             active: true,
+            watched_screen_peer: Some("host".into()),
             roster: vec![RosterEntry {
                 id: "host".into(),
                 name: "Host".into(),
@@ -1545,6 +1634,7 @@ mod tests {
             is_host: peer_id == "host",
             position: Default::default(),
             is_screen_sharing: sharing,
+            live_opt_in: true,
         };
 
         // Host conecta na chamada `main` sem live (Lira envia trilha dummy de vídeo),
@@ -1582,12 +1672,31 @@ mod tests {
         assert!(state.pending_frames.is_empty());
         assert!(playback.screen_peer.is_none());
 
-        // Host inicia uma live: palco e volume da live ativam e frames passam.
+        // Host inicia uma live: NÃO abre automaticamente nem enfileira vídeo
+        // antes de o usuário clicar em "Assistir à live".
         apply_event(
             &mut state,
             &mut playback,
             GuestEvent::Roster(vec![make_player("host", "Player", true)]),
         );
+        assert!(state.screen_peer.is_none());
+        assert!(playback.screen_peer.is_none());
+        apply_event(
+            &mut state,
+            &mut playback,
+            GuestEvent::MediaVideoFrame {
+                peer_id: "host".into(),
+                codec: "video/H264".into(),
+                keyframe: true,
+                data: vec![0, 0, 0, 1, 0x65, 0x88],
+            },
+        );
+        assert!(state.screen_peer.is_none());
+        assert!(state.pending_frames.is_empty());
+
+        // Usuário clica para assistir: palco e volume da live ativam e frames passam.
+        state.watched_screen_peer = Some("host".into());
+        sync_screen_peer(&mut state, &mut playback);
         assert_eq!(state.screen_peer.as_deref(), Some("host"));
         assert_eq!(playback.screen_peer.as_deref(), Some("host"));
         apply_event(
@@ -1610,6 +1719,7 @@ mod tests {
             GuestEvent::Roster(vec![make_player("host", "Player", false)]),
         );
         assert!(state.screen_peer.is_none());
+        assert!(state.watched_screen_peer.is_none());
         assert!(state.screen_codec.is_none());
         assert!(state.pending_frames.is_empty());
         assert!(playback.screen_peer.is_none());
@@ -1696,6 +1806,36 @@ mod tests {
         assert!(
             (out2[200] - 0.40).abs() < 0.02,
             "com live silenciada deve tocar só a voz (~0.40), veio {}",
+            out2[200]
+        );
+    }
+
+    #[test]
+    fn playback_mutes_unwatched_live_audio_but_keeps_sharer_voice() {
+        let mut playback = Playback::default();
+        let pcm = vec![8_192_i16; PLAYBACK_PRIME_SAMPLES]; // 0.25 amplitude
+        playback.set_sharing_peers(BTreeSet::from(["sharer".to_string()]));
+        playback.set_screen_peer(None);
+        playback.set_live_volume(1.0);
+        playback.set_peer_volume("sharer", 1.0);
+        playback.push("sharer", &pcm); // som da live (não assistida)
+        playback.push("sharer::live-voice", &pcm); // microfone do apresentador
+
+        let mut out = vec![0.0_f32; 480];
+        playback.mix_into(&mut out, false);
+        assert!(
+            (out[200] - 0.25).abs() < 0.02,
+            "live não assistida deve ficar muda enquanto a voz segue em ~0.25, veio {}",
+            out[200]
+        );
+
+        // Ao clicar para assistir, o som da live volta a mixar junto com a voz.
+        playback.set_screen_peer(Some("sharer".into()));
+        let mut out2 = vec![0.0_f32; 480];
+        playback.mix_into(&mut out2, false);
+        assert!(
+            (out2[200] - 0.50).abs() < 0.02,
+            "ao assistir à live, live + voz devem somar ~0.50, veio {}",
             out2[200]
         );
     }

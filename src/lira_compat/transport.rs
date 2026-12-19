@@ -16,10 +16,10 @@
 //! - mensagens pesadas sem uso no cliente leve (`CUSTOM_ASSETS_SYNC`,
 //!   `floors`/`walls` do `MAP_SYNC`) são puladas no decoder BinaryPack.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -27,12 +27,14 @@ use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_util::compat::TokioAsyncReadCompatExt;
-use webrtc::api::interceptor_registry::{configure_nack, configure_rtcp_reports};
+use webrtc::api::interceptor_registry::configure_rtcp_reports;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::{APIBuilder, setting_engine::SettingEngine};
 use webrtc::data_channel::{RTCDataChannel, data_channel_init::RTCDataChannelInit};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::nack::generator::Generator as NackGenerator;
+use webrtc::interceptor::nack::responder::Responder as NackResponder;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -51,8 +53,8 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 
 use super::binarypack::{self, ChunkAssembler, IncomingFrame};
 use super::media::{
-    AnnexBAccessUnits, VideoFrameAssembler, VoiceDecoder, VoiceEncoder, call_eligible,
-    drop_incoming_for_glare, embedded_signal, lira_media_sdp, media_answer_signal,
+    AnnexBAccessUnits, RtpReorderBuffer, VideoFrameAssembler, VoiceDecoder, VoiceEncoder,
+    call_eligible, drop_incoming_for_glare, embedded_signal, lira_media_sdp, media_answer_signal,
     media_candidate_signal, media_offer_signal_with_options, parse_embedded_signal, pcm_energy,
 };
 use super::sframe::{
@@ -126,6 +128,8 @@ pub struct PlayerInfo {
     /// Posição/zona publicadas no roster (elegibilidade de mídia).
     pub position: PlayerPosition,
     pub is_screen_sharing: bool,
+    /// `true` quando o cliente exige clique explícito antes de assistir à live (`LIVE_VIEW`).
+    pub live_opt_in: bool,
 }
 
 pub use super::media::PlayerPosition;
@@ -258,8 +262,9 @@ enum Command {
         peer_id: String,
         receipt: Value,
     },
-    SendScreenFrame(EncodedVideoFrame),
     SetScreenSharing(Option<VoicePcmSource>),
+    WatchScreen(Option<String>),
+    RequestVideoKeyframe(String),
     SetCamera(bool),
     SetMicrophone(bool),
     Close,
@@ -275,10 +280,12 @@ pub struct GuestHandle {
     host_peer_id: String,
     room: String,
     commands: mpsc::Sender<Command>,
+    video_frames: mpsc::Sender<EncodedVideoFrame>,
     voice_pcm: Option<VoicePcmSource>,
     screen_feedback: ScreenFeedback,
 }
 
+pub const SCREEN_MIN_BITRATE: u32 = 2_500_000;
 pub const SCREEN_MAX_BITRATE: u32 = 15_000_000;
 pub const SCREEN_DEFAULT_BITRATE: u32 = 8_000_000;
 pub const SCREEN_FPS: u32 = 60;
@@ -286,12 +293,16 @@ pub const SCREEN_FRAME_INTERVAL: Duration =
     Duration::from_nanos(1_000_000_000u64.div_ceil(SCREEN_FPS as u64));
 pub const SCREEN_WIDTH: usize = 1920;
 pub const SCREEN_HEIGHT: usize = 1080;
+const LIVE_VIEW_TTL: Duration = Duration::from_secs(30);
+const LIVE_VIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const SCREEN_REMB_HOLD: Duration = Duration::from_secs(4);
 
 /// Feedback do encoder compartilhado por todos os espectadores da live.
 #[derive(Clone)]
 pub struct ScreenFeedback {
     pub bitrate: Arc<AtomicU32>,
     pub keyframes: Arc<AtomicU64>,
+    pub watching: Arc<AtomicBool>,
     reports: Arc<std::sync::Mutex<BTreeMap<String, (u32, Instant)>>>,
 }
 
@@ -300,6 +311,7 @@ impl Default for ScreenFeedback {
         Self {
             bitrate: Arc::new(AtomicU32::new(SCREEN_DEFAULT_BITRATE)),
             keyframes: Arc::new(AtomicU64::new(0)),
+            watching: Arc::new(AtomicBool::new(true)),
             reports: Arc::default(),
         }
     }
@@ -331,10 +343,12 @@ impl ScreenFeedback {
                 .map(|(rate, _)| *rate)
                 .min()
                 .unwrap_or(SCREEN_DEFAULT_BITRATE)
-                .clamp(500_000, SCREEN_MAX_BITRATE);
+                .clamp(SCREEN_MIN_BITRATE, SCREEN_MAX_BITRATE);
             // Degraus evitam reiniciar o encoder para oscilações pequenas.
-            self.bitrate
-                .store(ceiling / 500_000 * 500_000, Ordering::Relaxed);
+            self.bitrate.store(
+                (ceiling / 500_000 * 500_000).max(SCREEN_MIN_BITRATE),
+                Ordering::Relaxed,
+            );
         }
     }
 }
@@ -344,11 +358,26 @@ impl GuestHandle {
         self.screen_feedback.clone()
     }
 
-    /// Captura em tempo real: mantém a ordem e não enfileira tasks ilimitadas.
+    /// Captura em tempo real: canal dedicado separado dos comandos de controle
+    /// para não bloquear ações da sala nem acumular atraso.
     pub fn try_send_screen_frame(&self, frame: EncodedVideoFrame) -> bool {
+        self.video_frames.try_send(frame).is_ok()
+    }
+
+    /// Declara qual live remota estamos assistindo explicitamente (`Some(peer_id)`)
+    /// ou encerra a visualização (`None`), enviando `LIVE_VIEW` ao apresentador.
+    pub fn set_watch_screen(&self, peer_id: Option<String>) -> Result<()> {
         self.commands
-            .try_send(Command::SendScreenFrame(frame))
-            .is_ok()
+            .try_send(Command::WatchScreen(peer_id))
+            .map_err(|_| TransportError("não foi possível atualizar a visualização da live".into()))
+    }
+
+    /// Solicita um novo keyframe (RTCP PLI) para a live remota de `peer_id`
+    /// quando o decodificador local perde referência (ex.: descarte ou erro H.264).
+    pub fn request_video_keyframe(&self, peer_id: String) -> Result<()> {
+        self.commands
+            .try_send(Command::RequestVideoKeyframe(peer_id))
+            .map_err(|_| TransportError("não foi possível solicitar keyframe da live".into()))
     }
     /// Seleciona uma área anunciada na sessão, sem alterar o canal de texto.
     pub fn select_voice_area(
@@ -539,8 +568,8 @@ impl GuestHandle {
     /// do native-prototype). Declare `set_screen_sharing(true)` antes
     /// para o Lira exibir a tela.
     pub async fn send_screen_frame(&self, frame: EncodedVideoFrame) -> Result<()> {
-        self.commands
-            .send(Command::SendScreenFrame(frame))
+        self.video_frames
+            .send(frame)
             .await
             .map_err(|_| TransportError("cliente encerrado".to_string()))
     }
@@ -1241,6 +1270,7 @@ async fn connect_guest_at_tier(
     let voice_pcm = config.media.voice_pcm.clone();
     let (events_tx, events_rx) = mpsc::channel::<GuestEvent>(512);
     let (commands_tx, commands_rx) = mpsc::channel::<Command>(32);
+    let (video_tx, video_rx) = mpsc::channel::<EncodedVideoFrame>(64);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
     let (media_internal_tx, media_internal_rx) = mpsc::channel::<MediaInternal>(64);
     let screen_feedback = ScreenFeedback::default();
@@ -1254,6 +1284,9 @@ async fn connect_guest_at_tier(
         sframe_contexts: BTreeMap::new(),
         pending_call_dtls: BTreeMap::new(),
         screen_audio: watch::Sender::new(config.media.screen_test.then(VoicePcmSource::new)),
+        watched_screen_peer: None,
+        live_viewers: BTreeMap::new(),
+        live_asking_peers: BTreeSet::new(),
         local_camera: false,
         local_position: PlayerPosition::default(),
         map_catalog: locations::MapVoiceCatalog::default(),
@@ -1285,6 +1318,7 @@ async fn connect_guest_at_tier(
         dc_rx,
         closed_rx,
         commands_rx,
+        video_rx,
         media_internal_rx,
     ));
     match tokio::time::timeout(Duration::from_secs(20), ready_rx).await {
@@ -1294,6 +1328,7 @@ async fn connect_guest_at_tier(
                 host_peer_id: invite.host_peer_id.clone(),
                 room: invite.room.clone(),
                 commands: commands_tx,
+                video_frames: video_tx,
                 voice_pcm,
                 screen_feedback,
             },
@@ -1327,6 +1362,10 @@ struct MediaCall {
     sframe: Option<Arc<std::sync::Mutex<SFrameContext>>>,
     pc: Arc<RTCPeerConnection>,
     video_track: Option<Arc<TrackLocalStaticSample>>,
+    rx_watching: Option<watch::Sender<bool>>,
+    rx_pli: Option<watch::Sender<u64>>,
+    tx_live_audio_gate: Option<watch::Sender<bool>>,
+    tx_watching_since: Arc<std::sync::Mutex<Option<Instant>>>,
     created: tokio::time::Instant,
     connected: bool,
     remote_set: bool,
@@ -1352,7 +1391,7 @@ const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-
 /// Bitrate anunciado por REMB ao remetente de tela (15 Mbps, mesmo teto
 /// `SCREEN_MAX_BITRATE` do Lira normal).
 const VIDEO_REMB_BITRATE_BPS: f32 = SCREEN_MAX_BITRATE as f32;
-const VIDEO_PLI_THROTTLE: Duration = Duration::from_millis(1200);
+const VIDEO_PLI_THROTTLE: Duration = Duration::from_millis(600);
 
 /// API WebRTC de mídia: Opus + H264 > VP9 > VP8 (ordem de registro é a
 /// preferência no SDP), com NACK/PLI/SR/RR e REMB explícito.
@@ -1443,11 +1482,37 @@ fn media_api() -> Result<webrtc::api::API> {
             .register_codec(codec, kind)
             .map_err(|error| TransportError(error.to_string()))?;
     }
-    let registry = configure_nack(Registry::new(), &mut media_engine);
+    media_engine.register_feedback(
+        webrtc::rtp_transceiver::RTCPFeedback {
+            typ: "nack".to_string(),
+            parameter: String::new(),
+        },
+        RTPCodecType::Video,
+    );
+    media_engine.register_feedback(
+        webrtc::rtp_transceiver::RTCPFeedback {
+            typ: "nack".to_string(),
+            parameter: "pli".to_string(),
+        },
+        RTPCodecType::Video,
+    );
+    let mut registry = Registry::new();
+    registry.add(Box::new(NackResponder::builder()));
+    // Intervalo curto (25 ms) + `skip_last_n(2)` para tolerar 1-2 pacotes
+    // fora de ordem na LAN sem NACK espúrio, mas recuperar perdas dentro da
+    // janela de reordenação (`RtpReorderBuffer`) e da janela SRTP (512).
+    registry.add(Box::new(
+        NackGenerator::builder()
+            .with_interval(Duration::from_millis(25))
+            .with_skip_last_n(2),
+    ));
     let registry = configure_rtcp_reports(registry);
     let mut settings = SettingEngine::default();
     settings.set_include_loopback_candidate(true);
     settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
+    // A 15 Mbps (~1500 pps), a janela padrão de 64 pacotes cobre só 42 ms e
+    // derrubava retransmissões NACK legítimas; 512 pacotes cobrem ~340 ms.
+    settings.set_srtp_replay_protection_window(512);
     Ok(APIBuilder::new()
         .with_setting_engine(settings)
         .with_media_engine(media_engine)
@@ -1517,15 +1582,27 @@ fn spawn_audio_sender(
     voice_pcm: Option<VoicePcmSource>,
     sframe: Option<Arc<std::sync::Mutex<SFrameContext>>>,
     mut screen_audio: Option<watch::Receiver<Option<VoicePcmSource>>>,
+    mut live_audio_allowed: Option<watch::Receiver<bool>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // Na live, a trilha principal muda para o som da fonte (ou silêncio).
-        // A auxiliar live-voice nunca troca seu microfone pelo som da tela.
-        let input = screen_audio
-            .as_mut()
-            .and_then(|rx| rx.borrow_and_update().clone())
-            .or_else(|| voice_pcm.clone());
-        let Ok(mut encoder) = VoiceEncoder::with_pcm(tone_hz, input) else {
+        // Na live, a trilha principal muda para o som da fonte (ou silêncio
+        // quando o espectador ainda não clicou para assistir). A auxiliar
+        // `live-voice` nunca troca seu microfone pelo som da tela.
+        let build_encoder =
+            |screen_rx: &mut Option<watch::Receiver<Option<VoicePcmSource>>>,
+             gate_rx: &mut Option<watch::Receiver<bool>>| {
+                let screen_src = screen_rx
+                    .as_mut()
+                    .and_then(|rx| rx.borrow_and_update().clone());
+                let allowed = gate_rx.as_mut().is_none_or(|rx| *rx.borrow_and_update());
+                let (effective_tone, input) = match screen_src {
+                    Some(_) if !allowed => (None, Some(VoicePcmSource::new())),
+                    Some(src) => (tone_hz, Some(src)),
+                    None => (tone_hz, voice_pcm.clone()),
+                };
+                VoiceEncoder::with_pcm(effective_tone, input)
+            };
+        let Ok(mut encoder) = build_encoder(&mut screen_audio, &mut live_audio_allowed) else {
             return;
         };
         let mut interval = tokio::time::interval(super::media::VOICE_FRAME_DURATION);
@@ -1533,20 +1610,38 @@ fn spawn_audio_sender(
         let mut consecutive_errors = 0_u32;
         loop {
             let next_frame = encoder.next_live_frame(&mut interval);
-            let frame = if let Some(rx) = &mut screen_audio {
-                tokio::select! {
-                    biased;
-                    updated = rx.changed() => {
-                        if updated.is_err() { return; }
-                        let input = rx.borrow_and_update().clone().or_else(|| voice_pcm.clone());
-                        let Ok(next) = VoiceEncoder::with_pcm(tone_hz, input) else { return };
-                        encoder = next;
-                        continue;
+            let frame = match (&mut screen_audio, &mut live_audio_allowed) {
+                (Some(srx), Some(grx)) => {
+                    tokio::select! {
+                        biased;
+                        updated = srx.changed() => {
+                            if updated.is_err() { return; }
+                            let Ok(next) = build_encoder(&mut screen_audio, &mut live_audio_allowed) else { return };
+                            encoder = next;
+                            continue;
+                        }
+                        updated = grx.changed() => {
+                            if updated.is_err() { return; }
+                            let Ok(next) = build_encoder(&mut screen_audio, &mut live_audio_allowed) else { return };
+                            encoder = next;
+                            continue;
+                        }
+                        frame = next_frame => frame,
                     }
-                    frame = next_frame => frame,
                 }
-            } else {
-                next_frame.await
+                (Some(srx), None) => {
+                    tokio::select! {
+                        biased;
+                        updated = srx.changed() => {
+                            if updated.is_err() { return; }
+                            let Ok(next) = build_encoder(&mut screen_audio, &mut live_audio_allowed) else { return };
+                            encoder = next;
+                            continue;
+                        }
+                        frame = next_frame => frame,
+                    }
+                }
+                _ => next_frame.await,
             };
             let Ok(frame) = frame else { return };
             let payload = if let Some(ctx) = &sframe {
@@ -1696,6 +1791,8 @@ fn spawn_media_receiver(
     events: mpsc::Sender<GuestEvent>,
     emit_video_frames: bool,
     emit_voice_pcm: bool,
+    mut rx_watching: Option<watch::Receiver<bool>>,
+    mut rx_pli: Option<watch::Receiver<u64>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let codec = track.codec().capability.mime_type.clone();
@@ -1723,6 +1820,7 @@ fn spawn_media_receiver(
             keyframes: 0,
         };
         let mut decoder = VoiceDecoder::new();
+        let mut reorder = RtpReorderBuffer::default();
         let mut assembler = VideoFrameAssembler::default();
         let mut energy_sum_squares = 0.0_f64;
         let mut energy_packets = 0_u64;
@@ -1730,11 +1828,94 @@ fn spawn_media_receiver(
         let mut last_emit = tokio::time::Instant::now();
         let mut last_remb: Option<tokio::time::Instant> = None;
         let mut last_pli: Option<tokio::time::Instant> = None;
-        let mut expected_seq: Option<u16> = None;
+        let mut watching_video = rx_watching
+            .as_mut()
+            .is_some_and(|rx| *rx.borrow_and_update());
+        let mut awaiting_watch_keyframe = watching_video;
+        let mut pli_retry = tokio::time::interval(VIDEO_PLI_THROTTLE);
+        pli_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let send_rtcp_feedback =
+            |pc: &Arc<RTCPeerConnection>, media_ssrc: u32, send_remb: bool, send_pli: bool| {
+                let pc = pc.clone();
+                async move {
+                    let mut rtcp_packets: Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>> =
+                        Vec::with_capacity(2);
+                    if send_remb {
+                        rtcp_packets.push(Box::new(ReceiverEstimatedMaximumBitrate {
+                            sender_ssrc: 0,
+                            bitrate: VIDEO_REMB_BITRATE_BPS,
+                            ssrcs: vec![media_ssrc],
+                        }));
+                    }
+                    if send_pli {
+                        rtcp_packets.push(Box::new(PictureLossIndication {
+                            sender_ssrc: 0,
+                            media_ssrc,
+                        }));
+                    }
+                    if !rtcp_packets.is_empty() {
+                        let _ = pc.write_rtcp(&rtcp_packets).await;
+                    }
+                }
+            };
         loop {
-            let packet = match track.read(&mut buffer).await {
-                Ok((packet, _)) => packet,
-                Err(_) => break,
+            let packet = if kind == "video"
+                && let (Some(watch_rx), Some(pli_rx)) = (&mut rx_watching, &mut rx_pli)
+            {
+                tokio::select! {
+                    changed = watch_rx.changed() => {
+                        if changed.is_ok() {
+                            let now_watching = *watch_rx.borrow_and_update();
+                            if now_watching && !watching_video {
+                                reorder.reset();
+                                assembler.reset();
+                                awaiting_watch_keyframe = true;
+                                last_pli = Some(tokio::time::Instant::now());
+                                last_remb = Some(tokio::time::Instant::now());
+                                send_rtcp_feedback(&pc, media_ssrc, true, true).await;
+                            } else if !now_watching {
+                                awaiting_watch_keyframe = false;
+                                reorder.reset();
+                                assembler.reset();
+                            }
+                            watching_video = now_watching;
+                        }
+                        continue;
+                    }
+                    changed = pli_rx.changed() => {
+                        if changed.is_ok() {
+                            let _ = *pli_rx.borrow_and_update();
+                            if watching_video {
+                                awaiting_watch_keyframe = true;
+                                if last_pli.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE) {
+                                    last_pli = Some(tokio::time::Instant::now());
+                                    last_remb = Some(tokio::time::Instant::now());
+                                    send_rtcp_feedback(&pc, media_ssrc, true, true).await;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ = pli_retry.tick(), if watching_video && awaiting_watch_keyframe => {
+                        if last_pli.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE) {
+                            last_pli = Some(tokio::time::Instant::now());
+                            last_remb = Some(tokio::time::Instant::now());
+                            send_rtcp_feedback(&pc, media_ssrc, true, true).await;
+                        }
+                        continue;
+                    }
+                    read = track.read(&mut buffer) => {
+                        match read {
+                            Ok((packet, _)) => packet,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            } else {
+                match track.read(&mut buffer).await {
+                    Ok((packet, _)) => packet,
+                    Err(_) => break,
+                }
             };
             stats.packets += 1;
             stats.bytes += packet.payload.len() as u64;
@@ -1776,16 +1957,42 @@ fn spawn_media_receiver(
                     stats.audio_peak = stats.audio_peak.max(peak);
                 }
             } else {
-                let seq = packet.header.sequence_number;
-                let seq_gap = expected_seq.is_some_and(|expected| seq != expected);
-                expected_seq = Some(seq.wrapping_add(1));
-
-                let mut need_pli = (last_pli.is_none() || (seq_gap && assembler.keyframes > 0))
+                let mut need_pli = (last_pli.is_none() || awaiting_watch_keyframe)
                     && last_pli.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE);
 
-                if let Some((frame, keyframe)) =
-                    assembler.push(&codec, &packet.payload, packet.header.marker)
-                {
+                let ordered = reorder.push(
+                    packet.header.sequence_number,
+                    packet.header.timestamp,
+                    packet.header.marker,
+                    packet.payload.to_vec(),
+                    Instant::now(),
+                );
+                for pkt in ordered {
+                    if pkt.seq_gap && (assembler.keyframes > 0 || watching_video) {
+                        if last_pli.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE) {
+                            need_pli = true;
+                        }
+                    }
+                    if pkt.payload.is_empty() {
+                        continue;
+                    }
+                    let prev_dropped = assembler.dropped_frames;
+                    let assembled = assembler.push_rtp(
+                        &codec,
+                        pkt.timestamp,
+                        pkt.seq_gap,
+                        &pkt.payload,
+                        pkt.marker,
+                    );
+                    if assembler.dropped_frames > prev_dropped && watching_video {
+                        awaiting_watch_keyframe = true;
+                        if last_pli.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE) {
+                            need_pli = true;
+                        }
+                    }
+                    let Some((frame, keyframe)) = assembled else {
+                        continue;
+                    };
                     let clear_frame = if let Some(ctx) = &sframe {
                         match ctx
                             .lock()
@@ -1794,6 +2001,9 @@ fn spawn_media_receiver(
                         {
                             Some(plain) => Some(plain),
                             None => {
+                                if watching_video {
+                                    awaiting_watch_keyframe = true;
+                                }
                                 if last_pli.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE) {
                                     need_pli = true;
                                 }
@@ -1803,39 +2013,42 @@ fn spawn_media_receiver(
                     } else {
                         Some(frame)
                     };
-                    if let Some(frame) = clear_frame
-                        && emit_video_frames
-                    {
-                        // Tempo real: nunca travar `track.read` se a UI atrasar.
-                        let _ = events.try_send(GuestEvent::MediaVideoFrame {
-                            peer_id: peer_id.clone(),
-                            codec: codec.clone(),
-                            keyframe,
-                            data: frame,
-                        });
+                    if let Some(frame) = clear_frame {
+                        if keyframe {
+                            awaiting_watch_keyframe = false;
+                        } else if watching_video && awaiting_watch_keyframe {
+                            // Aguardando IDR após perda/reentrada: não envia P-frames
+                            // órfãos que apenas provocariam `dsRefLost` no decoder.
+                            continue;
+                        }
+                        if emit_video_frames
+                            && events
+                                .try_send(GuestEvent::MediaVideoFrame {
+                                    peer_id: peer_id.clone(),
+                                    codec: codec.clone(),
+                                    keyframe,
+                                    data: frame,
+                                })
+                                .is_err()
+                            && watching_video
+                        {
+                            awaiting_watch_keyframe = true;
+                            if last_pli.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE) {
+                                need_pli = true;
+                            }
+                        }
                     }
                 }
 
                 let need_remb = last_remb.is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
                 if need_remb || need_pli {
-                    let mut rtcp_packets: Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>> =
-                        Vec::with_capacity(2);
                     if need_remb {
                         last_remb = Some(tokio::time::Instant::now());
-                        rtcp_packets.push(Box::new(ReceiverEstimatedMaximumBitrate {
-                            sender_ssrc: 0,
-                            bitrate: VIDEO_REMB_BITRATE_BPS,
-                            ssrcs: vec![media_ssrc],
-                        }));
                     }
                     if need_pli {
                         last_pli = Some(tokio::time::Instant::now());
-                        rtcp_packets.push(Box::new(PictureLossIndication {
-                            sender_ssrc: 0,
-                            media_ssrc,
-                        }));
                     }
-                    let _ = pc.write_rtcp(&rtcp_packets).await;
+                    send_rtcp_feedback(&pc, media_ssrc, need_remb, need_pli).await;
                 }
             }
             if kind == "video" {
@@ -1874,6 +2087,11 @@ struct PendingFileChunk {
     reply: oneshot::Sender<Result<Vec<u8>>>,
 }
 
+struct LiveViewerState {
+    watch: bool,
+    at: Instant,
+}
+
 struct GuestState {
     config: GuestConfig,
     screen_feedback: ScreenFeedback,
@@ -1885,6 +2103,9 @@ struct GuestState {
     sframe_contexts: BTreeMap<String, Arc<std::sync::Mutex<SFrameContext>>>,
     pending_call_dtls: BTreeMap<(String, String), String>,
     screen_audio: watch::Sender<Option<VoicePcmSource>>,
+    watched_screen_peer: Option<String>,
+    live_viewers: BTreeMap<String, LiveViewerState>,
+    live_asking_peers: BTreeSet<String>,
     local_camera: bool,
     local_position: PlayerPosition,
     map_catalog: locations::MapVoiceCatalog,
@@ -2397,6 +2618,12 @@ impl GuestState {
                                 .unwrap_or_else(|| {
                                     existing.as_ref().is_some_and(|p| p.is_screen_sharing)
                                 }),
+                            live_opt_in: player
+                                .get("liveOptIn")
+                                .and_then(Value::as_bool)
+                                .unwrap_or_else(|| {
+                                    existing.as_ref().is_some_and(|p| p.live_opt_in)
+                                }),
                             peer_id: peer_id.clone(),
                         };
                         let prev_zone = existing
@@ -2405,6 +2632,7 @@ impl GuestState {
                         let next_zone = info.position.zone_id.clone();
                         let was_sharing = existing.as_ref().is_some_and(|p| p.is_screen_sharing);
                         let started_sharing = !was_sharing && info.is_screen_sharing;
+                        let stopped_sharing = was_sharing && !info.is_screen_sharing;
                         let is_new = existing.is_none();
                         self.roster.insert(peer_id.clone(), info);
                         if prev_zone != next_zone
@@ -2415,16 +2643,30 @@ impl GuestState {
                             self.sender_keys.clear_remote_peer_scope(&peer_id, &scope);
                             let _ = self.sender_keys.rotate_scope(&scope);
                         }
+                        if stopped_sharing
+                            && self.watched_screen_peer.as_deref() == Some(peer_id.as_str())
+                        {
+                            self.watched_screen_peer = None;
+                            if let Some(call) =
+                                self.media_calls.get(&(peer_id.clone(), "main".to_string()))
+                                && let Some(tx) = &call.rx_watching
+                            {
+                                let _ = tx.send(false);
+                            }
+                        }
                         let roster: Vec<PlayerInfo> = self.roster.values().cloned().collect();
                         let _ = self.events.send(GuestEvent::Roster(roster)).await;
                         self.publish_voice_areas().await;
+                        self.sync_live_viewers();
                         if started_sharing
                             && self
                                 .media_calls
                                 .get(&(peer_id.clone(), "main".to_string()))
                                 .is_some_and(|call| call.connected)
                         {
-                            self.send_live_view(&peer_id).await;
+                            let watching =
+                                self.watched_screen_peer.as_deref() == Some(peer_id.as_str());
+                            self.send_live_view(&peer_id, watching).await;
                         }
                         if is_new
                             && peer_id != self.host_peer_id()
@@ -2494,6 +2736,12 @@ impl GuestState {
                     .await;
                 self.close_media_call(&peer_id, "live-voice", "participante saiu")
                     .await;
+                self.live_viewers.remove(&peer_id);
+                self.live_asking_peers.remove(&peer_id);
+                if self.watched_screen_peer.as_deref() == Some(peer_id.as_str()) {
+                    self.watched_screen_peer = None;
+                }
+                self.sync_live_viewers();
                 if self.roster.remove(&peer_id).is_some() {
                     self.sessions.remove_peer(&peer_id);
                     self.ratchets.remove_session(&peer_id);
@@ -2568,8 +2816,32 @@ impl GuestState {
                         .await;
                 }
             }
+            "LIVE_VIEW" => {
+                if !sender_id.is_empty()
+                    && sender_id != self.peer_id
+                    && payload.get("to").and_then(Value::as_str) == Some(self.peer_id.as_str())
+                {
+                    let watch = payload.get("watch").and_then(Value::as_bool) == Some(true);
+                    let was_watching = self.is_peer_watching_our_live(&sender_id);
+                    self.live_asking_peers.insert(sender_id.clone());
+                    self.live_viewers.insert(
+                        sender_id.clone(),
+                        LiveViewerState {
+                            watch,
+                            at: Instant::now(),
+                        },
+                    );
+                    let now_watching = self.is_peer_watching_our_live(&sender_id);
+                    self.sync_live_viewers();
+                    if !was_watching && now_watching && self.screen_audio.borrow().is_some() {
+                        self.screen_feedback
+                            .keyframes
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             // CUSTOM_ASSETS_*, INDIVIDUAL_LIBRARY, SPOTIFY_*,
-            // LIVE_*, HOST_TRANSFER etc.: cliente leve não renderiza mapa
+            // HOST_TRANSFER etc.: cliente leve não renderiza mapa
             // nem assets; ignorar é seguro porque nada é executado.
             _ => {}
         }
@@ -3014,8 +3286,12 @@ impl GuestState {
             .media_calls
             .remove(&(peer_id.to_string(), kind.to_string()))
         {
+            if kind == "main" && self.watched_screen_peer.as_deref() == Some(peer_id) {
+                self.watched_screen_peer = None;
+            }
             self.screen_feedback.remove(&call.connection_id);
             call.shutdown().await;
+            self.sync_live_viewers();
             let _ = self
                 .events
                 .send(GuestEvent::MediaClosed {
@@ -3099,6 +3375,27 @@ impl GuestState {
         pc.add_track(audio_track.clone())
             .await
             .map_err(|error| TransportError(error.to_string()))?;
+        let tx_watching_since: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
+        let (rx_watching_tx, rx_watching_rx) = if kind == "main" {
+            let initial = self.watched_screen_peer.as_deref() == Some(peer_id);
+            let (tx, rx) = watch::channel(initial);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (rx_pli_tx, rx_pli_rx) = if kind == "main" {
+            let (tx, rx) = watch::channel(0_u64);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (tx_live_audio_tx, tx_live_audio_rx) = if kind == "main" {
+            let initial = self.is_peer_watching_our_live(peer_id);
+            let (tx, rx) = watch::channel(initial);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let mut video_feedback_task = None;
         let video_track = if kind == "main" {
             let track = Arc::new(TrackLocalStaticSample::new(
@@ -3118,14 +3415,22 @@ impl GuestState {
                 .map_err(|error| TransportError(error.to_string()))?;
             let feedback = self.screen_feedback.clone();
             let connection = connection_id.clone();
+            let watching_since = tx_watching_since.clone();
             video_feedback_task = Some(tokio::spawn(async move {
                 let mut last_keyframe = None::<Instant>;
                 while let Ok((packets, _)) = sender.read_rtcp().await {
+                    let active_since = watching_since.lock().ok().and_then(|guard| *guard);
                     for packet in packets {
                         if let Some(remb) = packet.as_any().downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
-                            feedback.report(&connection, remb.bitrate);
+                            // Só aceite REMB de quem está assistindo à live há pelo menos
+                            // `SCREEN_REMB_HOLD` (espelhando `SCREEN_START_HOLD_MS` do Lira):
+                            // evita que o REMB inicial baixo (~300 kbps) estrangule o encoder.
+                            if active_since.is_some_and(|since| since.elapsed() >= SCREEN_REMB_HOLD) {
+                                feedback.report(&connection, remb.bitrate);
+                            }
                         } else if (packet.as_any().is::<PictureLossIndication>()
                             || packet.as_any().is::<webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest>())
+                            && active_since.is_some()
                             && last_keyframe.is_none_or(|at| at.elapsed() >= VIDEO_PLI_THROTTLE)
                         {
                             last_keyframe = Some(Instant::now());
@@ -3202,6 +3507,8 @@ impl GuestState {
             let emit_video_frames = self.config.media.emit_video_frames;
             let emit_voice_pcm = self.config.media.emit_voice_pcm;
             let pc_for_rtcp = pc.clone();
+            let rx_watching = rx_watching_rx.clone();
+            let rx_pli = rx_pli_rx.clone();
             pc.on_track(Box::new(move |track, _receiver, _transceiver| {
                 let codec = track.codec().capability.mime_type.to_ascii_lowercase();
                 // RTX/RED/ULPFEC não são mídia exibível; drena sem stats.
@@ -3218,6 +3525,8 @@ impl GuestState {
                         events.clone(),
                         emit_video_frames,
                         emit_voice_pcm,
+                        rx_watching.clone(),
+                        rx_pli.clone(),
                     );
                 }
                 Box::pin(async {})
@@ -3271,6 +3580,7 @@ impl GuestState {
             voice_pcm,
             sframe.clone(),
             screen_audio,
+            tx_live_audio_rx,
         ));
         if kind == "main" && self.config.media.screen_test {
             if let Some(track) = &video_track {
@@ -3290,6 +3600,10 @@ impl GuestState {
                 sframe,
                 pc,
                 video_track,
+                rx_watching: rx_watching_tx,
+                rx_pli: rx_pli_tx,
+                tx_live_audio_gate: tx_live_audio_tx,
+                tx_watching_since,
                 created: tokio::time::Instant::now(),
                 connected: false,
                 remote_set: false,
@@ -3298,6 +3612,7 @@ impl GuestState {
                 tasks,
             },
         );
+        self.sync_live_viewers();
         Ok(())
     }
 
@@ -3638,6 +3953,7 @@ impl GuestState {
             "isMuted": self.config.media.is_muted(),
             "isCameraOff": !self.config.media.screen_test,
             "isScreenSharing": self.config.media.screen_test,
+            "liveOptIn": true,
         });
         let _ = self
             .send_dc(&network_message(
@@ -3649,7 +3965,56 @@ impl GuestState {
             .await;
     }
 
-    async fn send_live_view(&self, sharer_id: &str) {
+    fn is_peer_watching_our_live(&self, peer_id: &str) -> bool {
+        if let Some(req) = self.live_viewers.get(peer_id) {
+            return req.watch && req.at.elapsed() <= LIVE_VIEW_TTL;
+        }
+        let opt_in = self.live_asking_peers.contains(peer_id)
+            || self
+                .roster
+                .get(peer_id)
+                .is_some_and(|player| player.live_opt_in);
+        !opt_in
+    }
+
+    fn sync_live_viewers(&mut self) {
+        let sharing = self.screen_audio.borrow().is_some();
+        let mut any_viewer = self.local_camera;
+        for ((peer_id, kind), call) in &self.media_calls {
+            if kind != "main" {
+                continue;
+            }
+            let watching = sharing && call.connected && self.is_peer_watching_our_live(peer_id);
+            if watching {
+                any_viewer = true;
+            }
+            if let Some(tx) = &call.tx_live_audio_gate {
+                tx.send_if_modified(|current| {
+                    if *current != watching {
+                        *current = watching;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            if let Ok(mut since) = call.tx_watching_since.lock() {
+                if watching || self.local_camera {
+                    if since.is_none() {
+                        *since = Some(Instant::now());
+                    }
+                } else {
+                    *since = None;
+                    self.screen_feedback.remove(&call.connection_id);
+                }
+            }
+        }
+        self.screen_feedback
+            .watching
+            .store(any_viewer, Ordering::Relaxed);
+    }
+
+    async fn send_live_view(&self, sharer_id: &str, watch: bool) {
         if !self.joined || sharer_id.is_empty() || sharer_id == self.peer_id {
             return;
         }
@@ -3659,8 +4024,8 @@ impl GuestState {
                 &self.peer_id,
                 serde_json::json!({
                     "to": sharer_id,
-                    "watch": true,
-                    "h": 1080,
+                    "watch": watch,
+                    "h": if watch { 1080 } else { 0 },
                 }),
                 now_ms(),
             ))
@@ -3668,7 +4033,7 @@ impl GuestState {
     }
 
     async fn refresh_live_views(&self) {
-        let sharers: Vec<String> = self
+        let sharers: Vec<(String, bool)> = self
             .roster
             .iter()
             .filter(|(peer_id, player)| {
@@ -3678,10 +4043,87 @@ impl GuestState {
                         .get(&((*peer_id).clone(), "main".to_string()))
                         .is_some_and(|call| call.connected)
             })
-            .map(|(peer_id, _)| peer_id.clone())
+            .map(|(peer_id, _)| {
+                let watching = self.watched_screen_peer.as_deref() == Some(peer_id.as_str());
+                (peer_id.clone(), watching)
+            })
             .collect();
-        for sharer in sharers {
-            self.send_live_view(&sharer).await;
+        for (sharer, watching) in sharers {
+            self.send_live_view(&sharer, watching).await;
+        }
+    }
+
+    async fn set_watch_screen(&mut self, target: Option<String>) {
+        let target = target.filter(|id| !id.is_empty() && id != &self.peer_id);
+        if self.watched_screen_peer == target {
+            if let Some(peer_id) = &target {
+                if let Some(call) = self.media_calls.get(&(peer_id.clone(), "main".to_string()))
+                    && let Some(tx) = &call.rx_watching
+                {
+                    let _ = tx.send(true);
+                }
+                self.send_live_view(peer_id, true).await;
+            }
+            return;
+        }
+        if let Some(previous) = self.watched_screen_peer.take() {
+            if let Some(call) = self
+                .media_calls
+                .get(&(previous.clone(), "main".to_string()))
+                && let Some(tx) = &call.rx_watching
+            {
+                let _ = tx.send(false);
+            }
+            if self
+                .roster
+                .get(&previous)
+                .is_some_and(|player| player.is_screen_sharing)
+            {
+                self.send_live_view(&previous, false).await;
+            }
+        }
+        if let Some(peer_id) = target {
+            self.watched_screen_peer = Some(peer_id.clone());
+            if let Some(call) = self.media_calls.get(&(peer_id.clone(), "main".to_string()))
+                && let Some(tx) = &call.rx_watching
+            {
+                let _ = tx.send(true);
+            }
+            self.send_live_view(&peer_id, true).await;
+        }
+    }
+
+    async fn send_encoded_screen_frame(&self, frame: EncodedVideoFrame) {
+        let sharing = self.screen_audio.borrow().is_some();
+        for ((peer_id, kind), call) in &self.media_calls {
+            if kind != "main" {
+                continue;
+            }
+            if sharing && !self.is_peer_watching_our_live(peer_id) {
+                continue;
+            }
+            if let Some(track) = &call.video_track {
+                let payload = if let Some(ctx) = &call.sframe {
+                    let normalized = normalize_h264_prefix_start_codes(&frame.data);
+                    let Ok(mut guard) = ctx.lock() else {
+                        continue;
+                    };
+                    let Ok(encrypted) =
+                        guard.encrypt_frame(&normalized, SFrameMediaKind::Video, frame.keyframe)
+                    else {
+                        continue;
+                    };
+                    encrypted
+                } else {
+                    frame.data.clone()
+                };
+                let sample = Sample {
+                    data: Bytes::from(payload),
+                    duration: frame.duration,
+                    ..Default::default()
+                };
+                let _ = track.write_sample(&sample).await;
+            }
         }
     }
 
@@ -3691,6 +4133,7 @@ impl GuestState {
         mut dc_incoming: mpsc::Receiver<Vec<u8>>,
         mut closed: mpsc::Receiver<String>,
         mut commands: mpsc::Receiver<Command>,
+        mut video_frames: mpsc::Receiver<EncodedVideoFrame>,
         mut media_internal: mpsc::Receiver<MediaInternal>,
     ) {
         // Registra o link de sinalização direta no host (sem o hello, o
@@ -3709,7 +4152,7 @@ impl GuestState {
             return;
         }
         let mut heartbeat = tokio::time::interval(Duration::from_secs(3));
-        let mut live_view_refresh = tokio::time::interval(Duration::from_secs(15));
+        let mut live_view_refresh = tokio::time::interval(LIVE_VIEW_REFRESH_INTERVAL);
         let mut ws_heartbeat = tokio::time::interval(Duration::from_secs(20));
         loop {
             tokio::select! {
@@ -3757,7 +4200,7 @@ impl GuestState {
                                     }
                                     self.media_attempts.remove(&peer_id);
                                     let direction = if call.outgoing { "out" } else { "in" };
-                                    let should_watch = kind == "main"
+                                    let peer_is_sharing = kind == "main"
                                         && self
                                             .roster
                                             .get(&peer_id)
@@ -3770,13 +4213,16 @@ impl GuestState {
                                         direction: direction.to_string(),
                                         e2ee_media,
                                     }).await;
+                                    self.sync_live_viewers();
                                     let needs_voice = key.1 == "main" && self.screen_audio.borrow().is_some()
                                         && self.config.media.voice_pcm.is_some();
                                     if needs_voice {
                                         self.dial_live_voice(&watch_peer).await;
                                     }
-                                    if should_watch {
-                                        self.send_live_view(&watch_peer).await;
+                                    if peer_is_sharing {
+                                        let watching =
+                                            self.watched_screen_peer.as_deref() == Some(watch_peer.as_str());
+                                        self.send_live_view(&watch_peer, watching).await;
                                     }
                                 }
                             }
@@ -3803,6 +4249,9 @@ impl GuestState {
                 Some(reason) = closed.recv() => {
                     let _ = self.events.send(GuestEvent::Closed(reason)).await;
                     break;
+                }
+                Some(frame) = video_frames.recv() => {
+                    self.send_encoded_screen_frame(frame).await;
                 }
                 Some(command) = commands.recv() => {
                     match command {
@@ -3881,44 +4330,31 @@ impl GuestState {
                                 )
                                 .await;
                         }
-                        Command::SendScreenFrame(frame) => {
-                            for ((_, kind), call) in &self.media_calls {
-                                if kind == "main" {
-                                    if let Some(track) = &call.video_track {
-                                        let payload = if let Some(ctx) = &call.sframe {
-                                            let normalized =
-                                                normalize_h264_prefix_start_codes(&frame.data);
-                                            let Ok(mut guard) = ctx.lock() else {
-                                                continue;
-                                            };
-                                            let Ok(encrypted) = guard.encrypt_frame(
-                                                &normalized,
-                                                SFrameMediaKind::Video,
-                                                frame.keyframe,
-                                            ) else {
-                                                continue;
-                                            };
-                                            encrypted
-                                        } else {
-                                            frame.data.clone()
-                                        };
-                                        let sample = Sample {
-                                            data: Bytes::from(payload),
-                                            duration: frame.duration,
-                                            ..Default::default()
-                                        };
-                                        let _ = track.write_sample(&sample).await;
-                                    }
-                                }
+                        Command::WatchScreen(peer_id) => {
+                            self.set_watch_screen(peer_id).await;
+                        }
+                        Command::RequestVideoKeyframe(peer_id) => {
+                            if let Some(call) = self.media_calls.get(&(peer_id, "main".to_string()))
+                                && let Some(tx) = &call.rx_pli
+                            {
+                                tx.send_modify(|seq| *seq = seq.wrapping_add(1));
                             }
                         }
                         Command::SetScreenSharing(source) => {
                             let sharing = source.is_some();
+                            if !sharing {
+                                self.live_viewers.clear();
+                            }
                             self.screen_audio.send_replace(source);
+                            self.sync_live_viewers();
+                            if sharing && self.screen_feedback.watching.load(Ordering::Relaxed) {
+                                self.screen_feedback.keyframes.fetch_add(1, Ordering::Relaxed);
+                            }
                             let player = serde_json::json!({
                                 "id": self.peer_id,
                                 "isCameraOff": !(sharing || self.local_camera),
                                 "isScreenSharing": sharing,
+                                "liveOptIn": true,
                             });
                             let _ = self.send_dc(&network_message(
                                 "PLAYER_UPDATE", &self.peer_id,
@@ -3947,6 +4383,7 @@ impl GuestState {
                         }
                         Command::SetCamera(camera) => {
                             self.local_camera = camera;
+                            self.sync_live_viewers();
                             if self.joined {
                                 let sharing =
                                     self.screen_audio.borrow().is_some();
@@ -3954,6 +4391,7 @@ impl GuestState {
                                     "id": self.peer_id,
                                     "isCameraOff": !(camera || sharing),
                                     "isScreenSharing": sharing,
+                                    "liveOptIn": true,
                                 });
                                 let _ = self.send_dc(&network_message(
                                     "PLAYER_UPDATE", &self.peer_id,
@@ -3981,6 +4419,7 @@ impl GuestState {
                 }
                 _ = heartbeat.tick() => {
                     self.screen_feedback.refresh();
+                    self.sync_live_viewers();
                     if self.joined {
                         let _ = self.send_dc(&network_message(
                             "HEARTBEAT", &self.peer_id, serde_json::json!({}), now_ms(),
@@ -4034,6 +4473,9 @@ mod tests {
         assert_eq!(feedback.bitrate.load(Ordering::Relaxed), SCREEN_MAX_BITRATE);
         feedback.report("slow", 3_800_000.0);
         assert_eq!(feedback.bitrate.load(Ordering::Relaxed), 3_500_000);
+        feedback.report("very-slow", 300_000.0);
+        assert_eq!(feedback.bitrate.load(Ordering::Relaxed), SCREEN_MIN_BITRATE);
+        feedback.remove("very-slow");
         feedback.report("slow", f32::NAN);
         assert_eq!(feedback.bitrate.load(Ordering::Relaxed), 3_500_000);
         feedback.remove("slow");
@@ -4762,6 +5204,8 @@ mod tests {
                                                 events.clone(),
                                                 false,
                                                 false,
+                                                None,
+                                                None,
                                             );
                                             Box::pin(async {})
                                         }));
@@ -4825,6 +5269,7 @@ mod tests {
                                         Some(660.0),
                                         None,
                                         host_sframe.clone(),
+                                        None,
                                         None,
                                     ));
                                     if !in_house {

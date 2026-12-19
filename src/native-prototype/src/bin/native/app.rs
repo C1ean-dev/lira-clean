@@ -95,6 +95,7 @@ struct CompatTile {
     name: String,
     is_host: bool,
     sharing: bool,
+    watching: bool,
     speaking: bool,
     /// Só o próprio microfone é conhecido; `None` para os demais.
     mic_on: Option<bool>,
@@ -109,6 +110,8 @@ enum CompatParticipantAction {
     AddFriend { game_id: String, name: String },
     CopyFriendCode(String),
     SetVolume { peer_id: String, percent: u16 },
+    WatchLive(String),
+    StopWatchingLive,
 }
 
 /// Retângulo centrado em `area` com a proporção de `image` preservada
@@ -467,6 +470,7 @@ pub struct App {
     compat_texture: Option<TextureHandle>,
     compat_texture_peer: Option<String>,
     compat_decoder: Option<avc::Decoder>,
+    compat_awaiting_keyframe: bool,
     compat_display_sample: Option<(Instant, u32)>,
     compat_display_fps: u32,
     compat_mic: Option<Recording>,
@@ -584,6 +588,7 @@ impl App {
             compat_texture: None,
             compat_texture_peer: None,
             compat_decoder: None,
+            compat_awaiting_keyframe: false,
             compat_display_sample: None,
             compat_display_fps: 0,
             compat_mic: None,
@@ -1007,6 +1012,7 @@ impl App {
                 keyframes: self.media.keyframe_requests(),
                 preview: Arc::clone(&self.live_preview.frame),
                 compat_bitrate: None,
+                compat_watching: None,
             }),
         ) {
             Ok(session) => {
@@ -1613,6 +1619,7 @@ impl App {
                 keyframes: Some(feedback.keyframes),
                 preview: Arc::clone(&self.live_preview.frame),
                 compat_bitrate: Some(feedback.bitrate),
+                compat_watching: Some(feedback.watching),
             }),
         ) {
             Ok(session) => {
@@ -1637,8 +1644,9 @@ impl App {
     }
 
     /// Decodifica os frames H.264 recebidos da sala do Lira para a
-    /// textura da prévia (FFmpeg, como na chamada do grupo).
+    /// textura da prévia (FFmpeg ou OpenH264 embutido).
     fn process_compat_video(&mut self, ctx: &egui::Context) {
+        self.compat.set_repaint_context(ctx.clone());
         let (frames, active_screen_peer) = {
             let mut state = self.compat.state();
             (
@@ -1650,6 +1658,7 @@ impl App {
             self.compat_texture = None;
             self.compat_texture_peer = None;
             self.compat_decoder = None;
+            self.compat_awaiting_keyframe = false;
             self.compat_display_sample = None;
             self.compat_display_fps = 0;
             return;
@@ -1657,49 +1666,63 @@ impl App {
         if self.compat_texture_peer.as_deref() != active_screen_peer.as_deref() {
             self.compat_texture = None;
             self.compat_decoder = None;
-            self.compat_texture_peer = active_screen_peer;
+            self.compat_awaiting_keyframe = false;
+            self.compat_texture_peer = active_screen_peer.clone();
             self.compat_display_sample = None;
             self.compat_display_fps = 0;
         }
         let mut dropped = 0;
+        let mut need_pli = false;
         for frame in frames {
             if !frame.codec.to_ascii_lowercase().contains("h264") {
                 continue;
             }
-            if frame.keyframe
-                && let Some([width, height]) =
+            if frame.keyframe {
+                self.compat_awaiting_keyframe = false;
+                if let Some([width, height]) =
                     lira_native_prototype::avc::h264_dimensions(&frame.data)
-                && self
-                    .compat_decoder
-                    .as_ref()
-                    .is_none_or(|decoder| decoder.source_size() != [width, height])
-            {
-                self.compat_decoder =
-                    avc::Decoder::new_annex_b_with_repaint(width, height, Some(ctx.clone()));
+                {
+                    if self
+                        .compat_decoder
+                        .as_ref()
+                        .is_none_or(|decoder| decoder.source_size() != [width, height])
+                    {
+                        self.compat_decoder = avc::Decoder::new_annex_b_with_repaint(
+                            width,
+                            height,
+                            Some(ctx.clone()),
+                        );
+                    }
+                } else if self.compat_decoder.is_none() {
+                    self.compat_decoder =
+                        avc::Decoder::new_annex_b_with_repaint(1920, 1080, Some(ctx.clone()));
+                }
+            } else if self.compat_awaiting_keyframe {
+                continue;
             }
             if let Some(decoder) = &self.compat_decoder {
                 if !decoder.submit_annex_b(&frame.data) {
                     dropped += 1;
+                    self.compat_awaiting_keyframe = true;
+                    need_pli = true;
                 }
             }
         }
         if let Some(decoder) = &self.compat_decoder {
             dropped += decoder.take_dropped();
-            let mut latest = None;
-            loop {
-                match decoder.picture() {
-                    Ok(Some(image)) => {
-                        if latest.replace(image).is_some() {
-                            dropped += 1;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        self.compat_decoder = None;
-                        break;
-                    }
-                }
+            if decoder.take_keyframe_requests() > 0 {
+                self.compat_awaiting_keyframe = true;
+                need_pli = true;
             }
+            let latest = match decoder.picture() {
+                Ok(image) => image,
+                Err(_) => {
+                    self.compat_decoder = None;
+                    self.compat_awaiting_keyframe = true;
+                    need_pli = true;
+                    None
+                }
+            };
             if let Some(image) = latest {
                 let (_, count) = self
                     .compat_display_sample
@@ -1712,6 +1735,9 @@ impl App {
                         Some(ctx.load_texture("tela do Lira", image, TextureOptions::LINEAR));
                 }
             }
+        }
+        if need_pli && let Some(peer_id) = active_screen_peer.as_deref() {
+            self.compat.request_video_keyframe(peer_id);
         }
         if let Some((at, count)) = &mut self.compat_display_sample {
             let elapsed = at.elapsed().as_secs_f64();
@@ -1819,6 +1845,16 @@ impl App {
         });
     }
 
+    fn stop_watching_compat_live(&mut self) {
+        self.compat_fullscreen = false;
+        self.compat_texture = None;
+        self.compat_texture_peer = None;
+        self.compat_decoder = None;
+        self.compat_display_sample = None;
+        self.compat_display_fps = 0;
+        self.compat.set_watch_screen(None);
+    }
+
     fn apply_compat_participant_action(
         &mut self,
         ctx: &egui::Context,
@@ -1849,6 +1885,18 @@ impl App {
             }
             CompatParticipantAction::SetVolume { peer_id, percent } => {
                 self.compat.set_peer_volume(&peer_id, percent);
+            }
+            CompatParticipantAction::WatchLive(peer_id) => {
+                self.compat_fullscreen = false;
+                self.compat_texture = None;
+                self.compat_texture_peer = None;
+                self.compat_decoder = None;
+                self.compat_display_sample = None;
+                self.compat_display_fps = 0;
+                self.compat.set_watch_screen(Some(peer_id));
+            }
+            CompatParticipantAction::StopWatchingLive => {
+                self.stop_watching_compat_live();
             }
         }
     }
@@ -2283,6 +2331,7 @@ impl App {
                 name: player.name.clone(),
                 is_host: player.is_host,
                 sharing: player.is_screen_sharing || screen_peer == Some(player.id.as_str()),
+                watching: screen_peer == Some(player.id.as_str()),
                 speaking: voice_levels
                     .get(&player.id)
                     .is_some_and(|(rms, at)| *rms > 0.02 && at.elapsed() < Duration::from_secs(2)),
@@ -2297,6 +2346,7 @@ impl App {
             name: self.snapshot.local.name.clone(),
             is_host: false,
             sharing: self.compat_sharing,
+            watching: false,
             speaking: false,
             mic_on: Some(self.compat_mic.is_some()),
             is_self: true,
@@ -2332,9 +2382,9 @@ impl App {
             .roster_entry
             .as_ref()
             .map(|player| self.compat.peer_volume(&player.id));
-        let (frame_rect, slider_rect) = ui
+        let (frame_rect, controls_top) = ui
             .allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
-                let mut vol_rect = None;
+                let mut controls_top: Option<f32> = None;
                 let rect = egui::Frame::new()
                     .fill(style::CONTROL)
                     .stroke(stroke)
@@ -2346,7 +2396,11 @@ impl App {
                             (size.y - 18.0).max(40.0),
                         ));
                         ui.vertical_centered(|ui| {
-                            let avatar_size = if size.y >= 150.0 { 48.0 } else { 30.0 };
+                            let avatar_size = if size.y >= 170.0 && !tile.sharing {
+                                44.0
+                            } else {
+                                30.0
+                            };
                             style::avatar(ui, &tile.name, avatar_size, theme);
                             let mut label = tile.name.clone();
                             if tile.is_self {
@@ -2388,6 +2442,36 @@ impl App {
                                     None => {}
                                 }
                             });
+                            if !tile.is_self
+                                && tile.sharing
+                                && let Some(player) = &tile.roster_entry
+                            {
+                                ui.add_space(2.0);
+                                let btn_rect = ui
+                                    .push_id(("compat-tile-watch", &player.id), |ui| {
+                                        if tile.watching {
+                                            let resp = ui.small_button("Parar de assistir");
+                                            if resp.clicked() {
+                                                *action =
+                                                    Some(CompatParticipantAction::StopWatchingLive);
+                                            }
+                                            resp.rect
+                                        } else {
+                                            let resp = ui.button("Assistir à live");
+                                            if resp.clicked() {
+                                                *action = Some(CompatParticipantAction::WatchLive(
+                                                    player.id.clone(),
+                                                ));
+                                            }
+                                            resp.rect
+                                        }
+                                    })
+                                    .inner;
+                                controls_top = Some(
+                                    controls_top
+                                        .map_or(btn_rect.top(), |top| top.min(btn_rect.top())),
+                                );
+                            }
                             if let (Some(player), Some(mut vol)) =
                                 (&tile.roster_entry, remote_volume)
                             {
@@ -2419,19 +2503,20 @@ impl App {
                                         .rect
                                     })
                                     .inner;
-                                vol_rect = Some(row);
+                                controls_top =
+                                    Some(controls_top.map_or(row.top(), |top| top.min(row.top())));
                             }
                         });
                     })
                     .response
                     .rect;
-                (rect, vol_rect)
+                (rect, controls_top)
             })
             .inner;
         if let Some(player) = &tile.roster_entry {
-            let menu_rect = match slider_rect {
-                Some(sr) if sr.top() > frame_rect.top() + 8.0 => {
-                    egui::Rect::from_min_max(frame_rect.min, egui::pos2(frame_rect.max.x, sr.top()))
+            let menu_rect = match controls_top {
+                Some(top) if top > frame_rect.top() + 8.0 => {
+                    egui::Rect::from_min_max(frame_rect.min, egui::pos2(frame_rect.max.x, top))
                 }
                 _ => frame_rect,
             };
@@ -2545,14 +2630,23 @@ impl App {
             .map(|player| player.name.as_str())
             .unwrap_or("Participante");
         style::panel(style::CHAT, 12, 8).show(ui, |ui| {
+            let mut stop_watching = false;
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("Tela de {name}"));
                 style::status_dot(ui, 3.5, style::ERROR);
                 ui.small(RichText::new("AO VIVO").color(style::ERROR).strong());
                 ui.separator();
                 self.compat_live_volume_controls(ui, theme);
+                if ui.small_button("Parar de assistir").clicked() {
+                    stop_watching = true;
+                }
                 self.compat_live_stats(ui, theme);
             });
+            if stop_watching {
+                self.stop_watching_compat_live();
+                ui.ctx().request_repaint();
+                return;
+            }
             let area = ui.available_size();
             let (rect, _) = ui.allocate_exact_size(area, egui::Sense::hover());
             ui.painter().rect_filled(rect, 10.0, style::RAIL);
@@ -2634,6 +2728,10 @@ impl App {
                     ui.small(RichText::new("AO VIVO").color(style::ERROR).strong());
                     ui.separator();
                     self.compat_live_volume_controls(ui, theme);
+                    if ui.small_button("Parar de assistir").clicked() {
+                        self.stop_watching_compat_live();
+                        ui.ctx().request_repaint();
+                    }
                     self.compat_live_stats(ui, theme);
                     if Icon::Expand(true)
                         .call_button(ui, "Sair da tela cheia", theme, true, false)
@@ -2789,12 +2887,14 @@ impl App {
             // Há pessoas na mesma chamada (sem tela compartilhada) com chat aberto:
             // faixa redimensionável no topo com apenas quem está na mesma chamada
             // e o chat de texto ocupando o restante da tela.
+            let any_remote_sharing = call_peers.iter().any(|player| player.is_screen_sharing);
+            let expanded_strip = self.compat_sharing || any_remote_sharing;
             let max_stage = (ui.available_height() * 0.55).max(150.0);
             egui::Panel::top("lira_call_stage")
                 .resizable(true)
-                .default_size(if self.compat_sharing { 216.0 } else { 168.0 })
-                .min_size(if self.compat_sharing {
-                    180.0_f32.min(max_stage)
+                .default_size(if expanded_strip { 224.0 } else { 168.0 })
+                .min_size(if expanded_strip {
+                    184.0_f32.min(max_stage)
                 } else {
                     124.0
                 })
@@ -2804,7 +2904,7 @@ impl App {
                 .show_inside(ui, |ui| {
                     // Preserve a altura escolhida mesmo quando só há a prévia:
                     // a margem abaixo dos cartões não deve encolher o painel a cada quadro.
-                    if self.compat_sharing {
+                    if expanded_strip {
                         ui.set_min_height(ui.available_height());
                     }
                     let tiles = self.compat_tiles(&call_peers, &voice_levels, None);
@@ -2827,7 +2927,7 @@ impl App {
                             );
                         });
                         ui.add_space(6.0);
-                        let tile_height = (ui.available_height() - 4.0).clamp(72.0, 180.0);
+                        let tile_height = (ui.available_height() - 4.0).clamp(72.0, 190.0);
                         let tile_width = ((ui.available_width()
                             - 10.0 * (tiles.len() as f32 - 1.0))
                             / tiles.len().max(1) as f32)
@@ -6656,6 +6756,7 @@ mod tests {
                 house_id: Some("a".into()),
             }];
             state.media_peers = vec![("host-1".into(), "main".into(), false)];
+            state.watched_screen_peer = Some("host-1".into());
             state.screen_peer = Some("host-1".into());
             state.screen_codec = Some("video/H264".into());
             state.screen_rate = Some((60, 12_000));
@@ -6879,9 +6980,23 @@ mod tests {
         );
         assert!(!app.compat_fullscreen);
 
+        // Parar de assistir volta para a grade de chamada com botão "Assistir à live";
+        // clicar em "Assistir à live" reabre o palco da transmissão.
+        let stop_watch = accesskit_button(&output, "Parar de assistir")
+            .expect("botão Parar de assistir na barra da prévia");
+        let _ = run_app(&mut app, vec![accesskit_click(stop_watch)]);
+        let output = run_app(&mut app, vec![]);
+        assert!(app.compat.state().screen_peer.is_none());
+        let watch_again = accesskit_button(&output, "Assistir à live")
+            .expect("botão Assistir à live deve aparecer enquanto o par transmite");
+        let _ = run_app(&mut app, vec![accesskit_click(watch_again)]);
+        let _ = run_app(&mut app, vec![]);
+        assert_eq!(app.compat.state().screen_peer.as_deref(), Some("host-1"));
+
         // Sem tela compartilhada: grade de participantes, sem fullscreen.
         {
             let mut state = app.compat.state();
+            state.watched_screen_peer = None;
             state.screen_peer = None;
             state.roster[0].is_screen_sharing = false;
         }
